@@ -1,12 +1,18 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { symlink, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { withTmpDir } from './test-utils';
 
 test('config hook registers agents and MCPs without a Bun global', async () => {
-  // Keep the bundle under the repository so Node can resolve its dependencies.
-  const root = await mkdtemp(join(process.cwd(), '.omos-node-config-'));
-  try {
+  await withTmpDir(async (root) => {
+    // The bundle externalizes dependencies; keep its probe isolated while Node
+    // resolves those dependencies from this checkout.
+    await symlink(
+      resolve(import.meta.dir, '..', 'node_modules'),
+      join(root, 'node_modules'),
+      'junction',
+    );
     const build = await Bun.build({
       entrypoints: [join(import.meta.dir, 'index.ts')],
       outdir: root,
@@ -58,7 +64,5 @@ test('config hook registers agents and MCPs without a Bun global', async () => {
       timeout: 60_000,
     });
     expect(result.status, `${result.error ?? ''}\n${result.stderr}`).toBe(0);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  });
 });
