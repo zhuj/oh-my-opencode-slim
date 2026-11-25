@@ -278,7 +278,9 @@ has no cwd flag (the split inherits the anchor's working directory).
   for v2 mini and avoids its invalid positional directory.
   Windows and remote v2 viewers fail closed
   because this CLI path needs POSIX `env` and remote credential injection.
-  Desktop does not apply configured layout, size panes, or rebalance them.
+  With managed placement support and an owned target tab, Desktop applies the
+  configured `main-*` layout and pane size when `equalize_panes` is enabled.
+  Automatic labelled adoption does not resize panes.
 - Detection `HERDR_PANE_ID` (required; no `--current` fallback).
 - `pane split --direction`, `pane rename` (label) for FR-8 metadata,
   `pane run` for the attach command; spawns are serialized to protect the
