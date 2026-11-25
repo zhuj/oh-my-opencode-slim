@@ -11,7 +11,14 @@ import {
 import { basename, join, relative } from 'node:path';
 import { matchesListFilter, splitListFilter } from '../config/list-filter';
 import { getConfigDir } from '../config/paths';
+import {
+  assertSkillIdentifier,
+  assertSkillNames,
+  InvalidSkillPolicyError,
+} from '../utils/skill-policy-validation';
 import { CUSTOM_SKILLS } from './custom-skills-registry';
+
+export { CUSTOM_SKILLS };
 
 export interface BundledSkillInfo {
   id: string;
@@ -81,6 +88,9 @@ export function buildBundledSkillInfos(
   disabled: readonly string[],
   autoinvoke?: SkillAutoinvokeConfig,
 ): BundledSkillInfo[] {
+  assertSkillNames(disabled, 'disabled bundled skill names');
+  for (const skill of CUSTOM_SKILLS)
+    assertSkillIdentifier(skill.name, 'bundled skill registry');
   const skip = new Set(disabled);
   const filter = Array.isArray(autoinvoke)
     ? splitListFilter(autoinvoke)
@@ -93,6 +103,7 @@ export function buildBundledSkillInfos(
       if (!existsSync(mdPath)) continue;
       const raw = readFileSync(mdPath, 'utf-8').replace(/^\uFEFF/, '');
       const fm = parseFrontmatter(raw);
+      if (fm.name !== undefined) assertSkillIdentifier(fm.name, mdPath);
       const resolvedAutoinvoke = resolveSkillAutoinvoke(
         skill.name,
         autoinvoke,
@@ -108,7 +119,8 @@ export function buildBundledSkillInfos(
         path: mdPath,
         content: stripFrontmatter(raw).trim(),
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof InvalidSkillPolicyError) throw error;
       // Unreadable skill source: skip rather than break registration.
     }
   }
