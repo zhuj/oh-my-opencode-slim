@@ -343,6 +343,7 @@ export interface V2Context {
     list?(input: {
       directory?: string;
       parentID?: string | null;
+      order?: 'asc' | 'desc';
       limit?: number;
       cursor?: string;
     }): Promise<unknown>;
