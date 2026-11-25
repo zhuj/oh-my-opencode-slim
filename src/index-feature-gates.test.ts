@@ -7,9 +7,7 @@ import {
   spyOn,
   test,
 } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import os from 'node:os';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { withTuiAttachment } from './companion/attachment-test-helper';
 import {
@@ -17,14 +15,22 @@ import {
   companionSessionIdForDirectory,
   stateFilePath,
 } from './companion/manager';
+import { isTaggedPart } from './hooks/cache-safe-injection';
+import { COUNCIL_INJECT_METADATA_KEY } from './hooks/council-inject';
 import * as foregroundFallbackFactories from './hooks/foreground-fallback';
 import { OhMyOpenCodeLite as plugin } from './index';
 import * as interviewFactories from './interview';
+import { createTmpDir, removeTmpDir } from './test-utils';
 import * as interviewSubmitStateFactories from './tools/interview-submit-state';
 import * as nativeTaskControlFactories from './tools/native-task-control';
 import * as taskReportFactories from './tools/task-report';
 import { getTuiStatePath } from './tui-state';
 import * as jsdom from './utils/jsdom';
+import {
+  createSessionCompactionBridge,
+  createSessionContextHandler,
+} from './v2/setup';
+import type { V2SessionContextEvent } from './v2/types';
 
 type PluginHooks = Awaited<ReturnType<typeof plugin>>;
 
@@ -57,9 +63,7 @@ describe('plugin feature gates through exported hooks', () => {
 
   beforeEach(async () => {
     originalEnv = { ...process.env };
-    projectDir = await mkdtemp(
-      path.join(os.tmpdir(), 'oh-my-opencode-slim-feature-gates-'),
-    );
+    projectDir = createTmpDir('oh-my-opencode-slim-feature-gates-');
     process.env = {
       ...originalEnv,
       OPENCODE_CONFIG_DIR: projectDir,
@@ -73,7 +77,7 @@ describe('plugin feature gates through exported hooks', () => {
 
   afterEach(async () => {
     process.env = originalEnv;
-    await rm(projectDir, { recursive: true, force: true });
+    removeTmpDir(projectDir);
   });
 
   const configure = async (overrides: Record<string, unknown>) => {
@@ -96,6 +100,16 @@ describe('plugin feature gates through exported hooks', () => {
       serverUrl: new URL('http://127.0.0.1:4096'),
       ...(hostFlavor ? { hostFlavor } : {}),
     } as never);
+
+  test('leaves system prompt assembly to the native host', async () => {
+    await configure({ marketplace: false });
+    const hooks = await createHooks('v2');
+    try {
+      expect(hooks['experimental.chat.system.transform']).toBeUndefined();
+    } finally {
+      await hooks.dispose?.();
+    }
+  });
 
   test.each([
     [[], true],
@@ -140,6 +154,7 @@ describe('plugin feature gates through exported hooks', () => {
       });
       const hooks = await createHooks('v2', client);
       try {
+        await hooks.config?.({});
         const messages = [
           {
             info: {
@@ -174,6 +189,176 @@ describe('plugin feature gates through exported hooks', () => {
       }
     },
   );
+
+  test.each([
+    [['judge', 'councillor-red'], ['councillor-red']],
+    [['councillor-red'], []],
+    [['judge'], []],
+  ])(
+    'Council keyword disclosure follows the projected scope %j',
+    async (subagents, expectedSeats) => {
+      await configure({
+        agents: {
+          orchestrator: { subagents },
+          council: { displayName: 'judge' },
+        },
+        council: {
+          presets: {
+            default: {
+              red: { model: 'test/red' },
+              blue: { model: 'test/blue' },
+            },
+          },
+        },
+        backgroundJobs: { mode: 'off' },
+        disabled_hooks: ['phase-reminder'],
+      });
+      const hooks = await createHooks('v2');
+      try {
+        await hooks.config?.({});
+        const messages = [
+          {
+            info: {
+              role: 'user',
+              agent: 'orchestrator',
+              sessionID: 'ses_parent',
+              id: 'msg_council',
+            },
+            parts: [{ type: 'text', text: 'run a council on this design' }],
+          },
+        ];
+        await hooks['experimental.chat.messages.transform']?.(
+          {} as never,
+          { messages } as never,
+        );
+        const disclosure = JSON.stringify(messages).match(/councillor-[a-z]+/g);
+        expect(disclosure ?? []).toEqual(expectedSeats);
+      } finally {
+        await hooks.dispose?.();
+      }
+    },
+  );
+
+  test('Council disclosure follows the finalized native orchestrator through attribution and compaction', async () => {
+    await configure({
+      agents: {
+        orchestrator: { displayName: 'Lead' },
+        council: { displayName: 'Judge' },
+      },
+      council: {
+        presets: {
+          default: {
+            red: { model: 'test/red' },
+            blue: { model: 'test/blue' },
+          },
+        },
+      },
+      backgroundJobs: { mode: 'off' },
+      disabled_hooks: ['phase-reminder', 'deepwork-goal'],
+      marketplace: false,
+    });
+    const hooks = await createHooks('v2');
+    try {
+      const hostConfig = {
+        agent: {
+          orchestrator: { permission: { task: 'deny' } },
+          Lead: {
+            permission: {
+              task: { '*': 'deny', Judge: 'allow', 'councillor-red': 'allow' },
+            },
+          },
+          Planner: { mode: 'primary' },
+        },
+      };
+      await hooks.config?.(hostConfig);
+      expect(hostConfig).toHaveProperty('default_agent', 'Lead');
+      const transform = hooks['experimental.chat.messages.transform'];
+      if (!transform) throw new Error('Expected the shared message transform');
+      const context = createSessionContextHandler({
+        interviewHandleContext: async () => {},
+        messagesTransform: async (_input, output) =>
+          transform({}, output as never),
+        sessionContext: async () => [
+          { id: 'planner', type: 'user' },
+          { type: 'agent-switched', previous: 'Planner', agent: 'Lead' },
+          { id: 'ordinary', type: 'user' },
+          { id: 'trigger', type: 'user' },
+        ],
+      });
+      const user = (id: string, text: string, agent?: string) => ({
+        id,
+        role: 'user',
+        ...(agent === undefined ? {} : { agent }),
+        content: [{ type: 'text', text }],
+      });
+      const event: V2SessionContextEvent = {
+        sessionID: 'ses_parent',
+        agent: 'Lead',
+        model: {},
+        system: [{ type: 'text', text: 'Native instructions for @Lead.' }],
+        messages: [
+          user('planner', 'run a council'),
+          user('ordinary', 'Keep @orchestrator literal.'),
+          user('lookalike', 'run a council', 'lead'),
+        ],
+      };
+      await context(event);
+      expect(event.messages.map(({ agent }) => agent)).toEqual([
+        'Planner',
+        'Lead',
+        'lead',
+      ]);
+      expect(event.messages.map(({ content }) => content.length)).toEqual([
+        1, 1, 1,
+      ]);
+
+      event.messages.push(user('trigger', 'run a council with @Judge'));
+      await context(event);
+      const tagged = event.messages.flatMap(({ id, content }) =>
+        content
+          .filter((part) => isTaggedPart(part, COUNCIL_INJECT_METADATA_KEY))
+          .map((part) => ({ id, part })),
+      );
+      expect(tagged.map(({ id }) => id)).toEqual(['trigger']);
+      expect(tagged[0]?.part.text).toContain('councillor-red');
+      expect(tagged[0]?.part.text).not.toContain('councillor-blue');
+      expect(event.messages.at(-1)?.agent).toBe('Lead');
+      expect(event.messages.map(({ content }) => content[0]?.text)).toEqual([
+        'run a council',
+        'Keep @orchestrator literal.',
+        'run a council',
+        'run a council with @Judge',
+      ]);
+      expect(event.system).toEqual([
+        { type: 'text', text: 'Native instructions for @Lead.' },
+      ]);
+
+      const rendered = structuredClone(event.messages);
+      await context(event);
+      expect(event.messages).toEqual(rendered);
+
+      const compacted = { ...event, tools: {} };
+      await createSessionCompactionBridge()(compacted);
+      expect(compacted.messages.map(({ content }) => content.length)).toEqual([
+        1, 1, 1, 1,
+      ]);
+      event.messages = compacted.messages;
+      await context(event);
+      expect(event.messages).toEqual(rendered);
+
+      const denied: V2SessionContextEvent = {
+        ...event,
+        agent: 'orchestrator',
+        messages: [user('hidden', 'run a council', 'orchestrator')],
+      };
+      await context(denied);
+      expect(denied.messages[0]?.content).toEqual([
+        { type: 'text', text: 'run a council' },
+      ]);
+    } finally {
+      await hooks.dispose?.();
+    }
+  });
 
   for (const [label, options, enabled] of [
     ['enabled', { disabled_tools: [] }, true],
@@ -660,20 +845,44 @@ describe('plugin feature gates through exported hooks', () => {
     });
   });
 
-  for (const flavor of ['v2'] as const) {
-    test(`${flavor}: no post-tool consumers means no v1 after hook`, async () => {
+  test('rules result processing stays available with task controls and the loop guard off', async () => {
+    await configure({
+      backgroundJobs: { mode: 'off' },
+      disabled_hooks: ['tool-loop-guard'],
+    });
+    const hooks = await createHooks('v2');
+    try {
+      expect(hooks['tool.execute.after']).toBeFunction();
+      expect(hooks.tool?.task_cancel).toBeUndefined();
+      expect(hooks.tool?.task_report).toBeUndefined();
+    } finally {
+      await hooks.dispose?.();
+    }
+  });
+
+  test.each(['current_datetime', 'get_session_id', 'resolve_model'])(
+    'the %s utility has its own tool gate even with task controls off',
+    async (disabled) => {
       await configure({
         backgroundJobs: { mode: 'off' },
-        disabled_hooks: ['tool-loop-guard'],
+        disabled_tools: ['webfetch', disabled],
       });
-      const hooks = await createHooks(flavor);
+      const hooks = await createHooks('v2');
       try {
-        expect(hooks['tool.execute.after']).toBeUndefined();
+        expect(hooks.tool?.[disabled]).toBeUndefined();
+        for (const enabled of [
+          'current_datetime',
+          'get_session_id',
+          'resolve_model',
+        ]) {
+          if (enabled !== disabled)
+            expect(hooks.tool?.[enabled]?.execute).toBeFunction();
+        }
       } finally {
         await hooks.dispose?.();
       }
-    });
-  }
+    },
+  );
 
   async function exerciseSidebar(hooks: PluginHooks, externalDir: string) {
     const call = { tool: 'task', sessionID: 'ses_p', callID: 'call_1' };
@@ -729,7 +938,8 @@ describe('plugin feature gates through exported hooks', () => {
   }
 
   test('tui false overrides sidebar true: no server state writes or parent hydration', async () => {
-    const externalDir = await mkdtemp(path.join(projectDir, 'external-'));
+    const externalDir = path.join(projectDir, 'external');
+    mkdirSync(externalDir);
     await configure({
       tui: false,
       sidebar: true,

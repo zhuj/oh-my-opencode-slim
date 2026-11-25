@@ -31,15 +31,17 @@ import {
 } from 'bun:test';
 import * as fs from 'node:fs';
 import { existsSync, readdirSync as readDirSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
-import type { BundledSkillInfo } from '../cli/custom-skills';
+import { Schema } from 'effect';
+import { type BundledSkillInfo, CUSTOM_SKILLS } from '../cli/custom-skills';
 import { withTuiAttachment } from '../companion/attachment-test-helper';
 import { stateFilePath } from '../companion/manager';
 import { RuntimeConfig } from '../config/runtime';
+import * as runtimePackage from '../hooks/auto-update-checker/runtime-package';
 import { acquireMarketplaceLease } from '../marketplace/lease';
 import { MarketplaceStore } from '../marketplace/store';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import { flushLoggerForTesting } from '../utils/logger';
 import { FRESH_DELEGATION_POLICY } from './fresh-delegation';
 import { compilePermissionPolicy } from './permissions';
@@ -47,6 +49,7 @@ import { createV2Setup } from './setup';
 import type {
   V2Context,
   V2PermissionRule,
+  V2ProjectSkillInfo,
   V2SessionPresetRpcHandlers,
 } from './types';
 
@@ -455,7 +458,7 @@ describe('createV2Setup e2e', () => {
 
   beforeEach(async () => {
     originalEnv = { ...process.env };
-    fixtureRoot = await mkdtemp(path.join(tmpdir(), 'omo-v2-setup-e2e-'));
+    fixtureRoot = createTmpDir('omo-v2-setup-e2e-');
     projectDir = path.join(fixtureRoot, 'project');
     configDir = path.join(fixtureRoot, 'config');
     logDir = path.join(fixtureRoot, 'logs');
@@ -465,6 +468,13 @@ describe('createV2Setup e2e', () => {
       // Minimal fixture: empty plugin config with the companion disabled so
       // factory init stays hermetic (no user config, no side processes).
       JSON.stringify({ companion: { enabled: false } }),
+    );
+    // This suite exercises the upstream native-mode baseline. Queue-specific
+    // cases explicitly enable admission and use a complete native tool schema.
+    await mkdir(configDir, { recursive: true });
+    await Bun.write(
+      path.join(configDir, 'oh-my-opencode-slim.json'),
+      JSON.stringify({ backgroundJobs: { mode: 'native' } }),
     );
     process.env.OPENCODE_CONFIG_DIR = configDir;
     process.env.XDG_CONFIG_HOME = path.join(fixtureRoot, 'xdg-config');
@@ -479,7 +489,7 @@ describe('createV2Setup e2e', () => {
       if (!(key in originalEnv)) delete process.env[key];
     }
     Object.assign(process.env, originalEnv);
-    await rm(fixtureRoot, { recursive: true, force: true });
+    removeTmpDir(fixtureRoot);
   });
 
   test('registers agents, tools, commands, mcp, and hooks on a full ctx', async () => {
@@ -524,6 +534,210 @@ describe('createV2Setup e2e', () => {
 
     await cleanup();
     expect(calls.disposed.length).toBeGreaterThan(0);
+  }, 20_000);
+
+  test('native admission gates dependencies and preserves native prompts and results', async () => {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        companion: { enabled: false },
+        interview: { enabled: false },
+        sidebar: false,
+        sessionPresetRouting: false,
+        freshForIndependentWork: true,
+        backgroundJobs: {
+          mode: 'native',
+          queue: { enabled: true },
+          concurrency: { defaultConcurrency: 1 },
+        },
+      }),
+    );
+    const { ctx, calls, events, nativeSubagent } =
+      makeMockV2Context(projectDir);
+    const parentID = 'ses_queue_parent';
+    const admitted: Array<{ sessionID: string; prompt: string }> = [];
+    const promptHooks: Array<(event: never) => Promise<void>> = [];
+    const originalHook = ctx.session.hook.bind(ctx.session);
+    ctx.session.hook = (async (
+      name: string,
+      callback: (event: never) => Promise<void>,
+    ) => {
+      if (name === 'prompt') promptHooks.push(callback);
+      return originalHook(name as never, callback);
+    }) as typeof ctx.session.hook;
+    ctx.agent.list = async () => ({
+      data: [
+        {
+          id: 'explorer',
+          model: { providerID: 'ollama', id: 'qwen:latest' },
+          permissions: [{ action: 'read', resource: '*', effect: 'allow' }],
+        },
+      ],
+    });
+    ctx.session.get = async ({ sessionID }) => ({
+      id: sessionID,
+      directory: projectDir,
+      agent: sessionID === parentID ? 'orchestrator' : 'explorer',
+      ...(sessionID === parentID ? {} : { parentID }),
+      model: { providerID: 'ollama', id: 'qwen:latest' },
+    });
+    ctx.session.list = async () => ({ data: [], cursor: {} });
+    const updatedPermissions: string[] = [];
+    ctx.session.update = async ({ sessionID }) => {
+      updatedPermissions.push(sessionID);
+    };
+    const native = nativeSubagent as typeof nativeSubagent & { input: unknown };
+    native.input = Schema.Struct({
+      agent: Schema.String,
+      description: Schema.String,
+      prompt: Schema.String,
+      model: Schema.optionalKey(Schema.String),
+      sessionID: Schema.optionalKey(
+        Schema.String.check(Schema.isStartingWith('ses')),
+      ),
+    });
+    const emit = (
+      sessionID: string,
+      seq: number,
+      type: string,
+      data: Record<string, unknown> = {},
+    ) => {
+      events.push({
+        type,
+        created: seq,
+        location: ctx.location,
+        durable: { aggregateID: sessionID, seq },
+        data: { sessionID, ...data },
+      });
+    };
+    native.execute = async (input, context) => {
+      const args = input as Record<string, unknown>;
+      expect(args.id).toBeUndefined();
+      expect(args.depends_on).toBeUndefined();
+      const sessionID = `ses_queue_child_${admitted.length + 1}`;
+      await (
+        context as { progress: (update: unknown) => Promise<void> }
+      ).progress({ sessionID });
+      const messageID = `msg_queue_${sessionID}`;
+      const prompt = { text: args.prompt as string };
+      for (const callback of promptHooks) {
+        await callback({ sessionID, messageID, prompt } as never);
+      }
+      expect(updatedPermissions).toContain(sessionID);
+      admitted.push({ sessionID, prompt: prompt.text });
+      emit(sessionID, 1, 'session.inbox.enqueued', { inboxID: messageID });
+      emit(sessionID, 2, 'session.inbox.delivered', { inboxID: messageID });
+      emit(sessionID, 3, 'session.execution.started');
+      return {
+        output: {
+          sessionID,
+          status: 'running',
+          output: 'Native background work',
+        },
+        content: 'Native background work',
+        metadata: { sessionID, status: 'running' },
+      };
+    };
+    const cleanup = await createV2Setup()(ctx);
+    const { acquireNativeAdmissionRuntime } = await import(
+      './native-admission'
+    );
+    const lease = acquireNativeAdmissionRuntime(projectDir, {
+      defaultConcurrency: 1,
+    });
+    const originalAcquire = lease.scheduler.acquire.bind(lease.scheduler);
+    const queued = Promise.withResolvers<void>();
+    const acquisition = spyOn(lease.scheduler, 'acquire').mockImplementation(
+      (request) => {
+        const ticket = originalAcquire(request);
+        if (request.id === 'verify') queued.resolve();
+        return ticket;
+      },
+    );
+    const context = {
+      sessionID: parentID,
+      id: 'call_queue',
+      signal: new AbortController().signal,
+      progress: async () => {},
+    };
+    const execute = async (args: Record<string, unknown>) => {
+      const schema = native.input as {
+        '~standard': {
+          validate: (
+            input: unknown,
+          ) => Promise<{ value: unknown; issues?: unknown }>;
+        };
+      };
+      const checked = await schema['~standard'].validate(args);
+      expect(checked.issues).toBeUndefined();
+      return native.execute(checked.value, context) as Promise<
+        Record<string, unknown>
+      >;
+    };
+    try {
+      expect(promptHooks).toHaveLength(1);
+      expect(native.description).toBe(
+        `Native subagent\n\n${FRESH_DELEGATION_POLICY}`,
+      );
+      const first = await execute({
+        agent: 'explorer',
+        description: 'Build',
+        prompt: 'Build the feature.',
+        id: 'build',
+      });
+      expect(first.output).toEqual({
+        sessionID: 'ses_queue_child_1',
+        status: 'running',
+        output: 'Native background work',
+      });
+      expect(first.metadata).toEqual(
+        expect.objectContaining({
+          id: 'build',
+          sessionID: 'ses_queue_child_1',
+        }),
+      );
+      const second = execute({
+        agent: 'explorer',
+        description: 'Verify',
+        prompt: 'Check the feature.',
+        id: 'verify',
+        depends_on: ['build'],
+      });
+      void second.catch(() => undefined);
+      await queued.promise;
+      expect(admitted).toEqual([
+        { sessionID: 'ses_queue_child_1', prompt: 'Build the feature.' },
+      ]);
+      const queueList = calls.toolAdds.find(
+        (tool) => tool.name === 'task_queue_list',
+      );
+      if (!queueList) throw new Error('task_queue_list was not registered');
+      const page = (await queueList.execute({}, context)) as {
+        content: string;
+      };
+      expect(JSON.parse(page.content).admissions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'verify', lifecycle_state: 'queued' }),
+        ]),
+      );
+      emit('ses_queue_child_1', 4, 'session.execution.succeeded');
+      await second;
+      expect(admitted[1]).toEqual({
+        sessionID: 'ses_queue_child_2',
+        prompt: 'Check the feature.',
+      });
+      const wait = calls.toolAdds.find((tool) => tool.name === 'task_wait');
+      if (!wait) throw new Error('task_wait was not registered');
+      const waited = wait.execute({ ids: ['verify'] }, context);
+      emit('ses_queue_child_2', 4, 'session.execution.succeeded');
+      expect(
+        JSON.parse(((await waited) as { content: string }).content),
+      ).toEqual(expect.objectContaining({ state: 'completed' }));
+    } finally {
+      acquisition.mockRestore();
+      await lease.release();
+      await cleanup();
+    }
   }, 20_000);
 
   test('session preset RPC and native execute bind one captured team before progress and first prompt', async () => {
@@ -577,6 +791,7 @@ describe('createV2Setup e2e', () => {
     );
     const config = JSON.stringify({
       companion: { enabled: false },
+      backgroundJobs: { mode: 'native' },
       preset: 'A',
       agents: {
         orchestrator: { displayName: 'lead-team' },
@@ -2164,7 +2379,10 @@ describe('createV2Setup e2e', () => {
 
     for (const version of [
       '1.0.0',
+      'v2.2.7',
+      '2.2.9',
       'v2.3.2',
+      '2.4.0',
       '2.4.2',
       '2.4.3-dev',
       '2.4.3-rc.1+build',
@@ -2258,14 +2476,27 @@ describe('createV2Setup e2e', () => {
     expect(calls.disposed).toContain('skill.transform');
   }, 20_000);
 
-  test('bundled skills forward configured autoinvoke_skills to ctx.skill.transform', async () => {
+  test('bundled autoinvoke and supplemental project skills share the native draft', async () => {
     await Bun.write(
       path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
       JSON.stringify({
         autoinvoke_skills: ['*', '!deepwork'],
       }),
     );
+    const projectSkill = path.join(
+      projectDir,
+      '.local',
+      'skills',
+      'extra-skill',
+    );
+    await mkdir(projectSkill, { recursive: true });
+    await Bun.write(
+      path.join(projectSkill, 'SKILL.md'),
+      '---\nname: extra-skill\ndescription: Local fixture\n---\nLocal instructions.',
+    );
     const { ctx, calls } = makeMockV2Context(projectDir);
+    if (!ctx.skill) throw new Error('missing host skill domain');
+    ctx.skill.list = async () => ({ location: ctx.location, data: [] });
     const cleanup = await createV2Setup()(ctx);
     try {
       calls.rebuildSkills();
@@ -2273,10 +2504,259 @@ describe('createV2Setup e2e', () => {
       const reflect = calls.skillAdds.find((skill) => skill.id === 'reflect');
       expect(deepwork?.autoinvoke).toBe(false);
       expect(reflect?.autoinvoke).toBe(true);
+      expect(calls.skillAdds).toContainEqual(
+        expect.objectContaining({
+          id: 'extra-skill',
+          content: 'Local instructions.',
+        }),
+      );
     } finally {
       await cleanup();
     }
   }, 20_000);
+
+  test.each([
+    ['qualified', true],
+    ['unresolved', false],
+  ] as const)(
+    'migrates disabled legacy skills only for a qualified package (%s)',
+    async (_packageState, qualified) => {
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          companion: { enabled: false },
+          disabled_skills: CUSTOM_SKILLS.map(({ name }) => name),
+        }),
+      );
+      const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
+      const manifest = path.join(legacyDir, 'skills-manifest.json');
+      const oldDir = path.join(configDir, 'skills', 'deepwork');
+      const oldCopy = path.join(oldDir, 'SKILL.md');
+      const backup = path.join(
+        configDir,
+        '.oh-my-opencode-slim-skill-backups',
+        'deepwork',
+        'SKILL.md',
+      );
+      const customized = '---\nname: deepwork\n---\nUser edits.';
+      await Promise.all([
+        mkdir(legacyDir, { recursive: true }),
+        mkdir(oldDir, { recursive: true }),
+      ]);
+      await Bun.write(oldCopy, customized);
+      await Bun.write(
+        manifest,
+        JSON.stringify({
+          schemaVersion: 1,
+          skills: { deepwork: { status: 'customized' } },
+        }),
+      );
+      const projectSkill = path.join(
+        projectDir,
+        '.local',
+        'skills',
+        'extra-skill',
+      );
+      await mkdir(projectSkill, { recursive: true });
+      await Bun.write(
+        path.join(projectSkill, 'SKILL.md'),
+        '---\nname: extra-skill\ndescription: Local fixture\n---\nLocal instructions.',
+      );
+      const { ctx, calls } = makeMockV2Context(projectDir);
+      if (!ctx.skill) throw new Error('missing host skill domain');
+      ctx.skill.list = async () => ({ location: ctx.location, data: [] });
+      expect(runtimePackage.getCurrentRuntimePackageJsonPath()).toBeString();
+      const unresolved = qualified
+        ? undefined
+        : spyOn(
+            runtimePackage,
+            'getCurrentRuntimePackageJsonPath',
+          ).mockReturnValue(null);
+      const cleanup = await createV2Setup()(ctx).finally(() =>
+        unresolved?.mockRestore(),
+      );
+      try {
+        expect(await Bun.file(oldCopy).exists()).toBe(true);
+        calls.rebuildSkills();
+        expect(calls.skillAdds.map(({ id }) => id)).toEqual(['extra-skill']);
+        expect(await Bun.file(oldCopy).exists()).toBe(!qualified);
+        expect(await Bun.file(manifest).exists()).toBe(!qualified);
+        if (qualified) {
+          expect(await Bun.file(backup).text()).toBe(customized);
+        } else {
+          expect(await Bun.file(backup).exists()).toBe(false);
+          expect(await Bun.file(oldCopy).text()).toBe(customized);
+        }
+      } finally {
+        await cleanup();
+      }
+    },
+    20_000,
+  );
+
+  test.each([
+    'preceding native',
+    'bundled',
+    'accepted',
+    'accepted alongside virtual host skill',
+    'virtual display-name collision',
+    'same source',
+    'no transform',
+    'no list',
+    'failed inventory',
+    'existing host display name',
+  ] as const)(
+    'supplemental discovery does not grant skill access, including after refresh (%s)',
+    async (scenario) => {
+      const id = scenario === 'bundled' ? 'deepwork' : 'extra-skill';
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          companion: { enabled: false },
+          agents: {
+            explorer: { skills_include_local: true },
+            oracle: { skills: [id] },
+            designer: {
+              skills_include_local: true,
+              permission: { skill: { [id]: 'deny' } },
+            },
+          },
+        }),
+      );
+      const localDir = path.join(projectDir, '.local', 'skills', id);
+      const nativeDir = path.join(
+        projectDir,
+        '.opencode',
+        'skills',
+        'native-local',
+      );
+      await Promise.all([
+        mkdir(localDir, { recursive: true }),
+        mkdir(nativeDir, { recursive: true }),
+      ]);
+      const source = path.join(localDir, 'SKILL.md');
+      await Bun.write(source, `---\nname: ${id}\n---\nSupplemental source.`);
+      await Bun.write(
+        path.join(nativeDir, 'SKILL.md'),
+        '---\nname: native-local\n---\nNative project skill.',
+      );
+      const { ctx, calls } = makeMockV2Context(projectDir);
+      const skill = ctx.skill;
+      if (!skill) throw new Error('missing host skill domain');
+      const nativeWinner: V2ProjectSkillInfo = {
+        id,
+        name: id,
+        path: path.join(configDir, 'other', 'SKILL.md'),
+        content: 'Different source.',
+      };
+      const originalSource = {
+        ...nativeWinner,
+        path: source,
+        content: 'Supplemental source.',
+      };
+      const virtualEntry: V2ProjectSkillInfo = {
+        id: 'docs:getting-started',
+        name: 'docs:getting-started',
+        path: 'skill://docs/getting-started',
+        content: 'Host MCP skill.',
+      };
+      const alias = { ...virtualEntry, name: id };
+      const inventory: V2ProjectSkillInfo[] = [];
+      if (scenario === 'accepted alongside virtual host skill')
+        inventory.push(virtualEntry);
+      if (scenario === 'same source') inventory.push(originalSource);
+      if (scenario === 'existing host display name') inventory.push(alias);
+      let applyDraft: Parameters<typeof skill.transform>[0] | undefined;
+      let winners = new Map<string, V2ProjectSkillInfo>();
+      let refreshed = false;
+      const materialize = () => {
+        winners = new Map(inventory.map((entry) => [entry.id, entry]));
+        if (refreshed || scenario === 'preceding native')
+          winners.set(id, nativeWinner);
+        applyDraft?.({
+          add: (entry) => winners.set(entry.id, entry),
+          list: () => [...winners.values()],
+          get: (name) => winners.get(name),
+          update: () => {},
+          remove: () => {},
+        });
+        if (scenario === 'virtual display-name collision') {
+          winners.set(alias.id, alias);
+        }
+        return [...winners.values()];
+      };
+      if (scenario === 'no transform') {
+        Object.defineProperty(skill, 'transform', { value: undefined });
+      } else {
+        skill.transform = async (callback) => {
+          applyDraft = callback;
+          return {
+            dispose: () => {
+              applyDraft = undefined;
+            },
+          };
+        };
+      }
+      if (scenario === 'no list') {
+        skill.list = undefined;
+      } else {
+        skill.list = async () => {
+          if (scenario === 'failed inventory')
+            throw new Error('inventory unavailable');
+          return {
+            location: ctx.location,
+            data: applyDraft ? materialize() : inventory,
+          };
+        };
+      }
+      const cleanup = await createV2Setup()(ctx);
+      try {
+        materialize();
+        const effect = (agent: string, target: string) =>
+          compilePermissionPolicy({
+            baselineRules: [],
+            hostRules: (calls.agentDrafts.get(agent)?.permissions ??
+              []) as V2PermissionRule[],
+          }).decide('skill', target);
+        if (scenario === 'accepted alongside virtual host skill') {
+          expect(winners.get(virtualEntry.id)).toEqual(virtualEntry);
+          expect(effect('explorer', virtualEntry.id)).toBe('deny');
+        }
+        if (scenario === 'preceding native') {
+          expect(winners.get(id)).toEqual(nativeWinner);
+        } else if (scenario === 'bundled') {
+          expect(winners.get(id)?.path).not.toBe(source);
+          expect(winners.get(id)?.path).toEndWith(`/src/skills/${id}/SKILL.md`);
+        } else if (
+          scenario === 'existing host display name' ||
+          scenario === 'failed inventory' ||
+          scenario === 'no transform'
+        ) {
+          expect(winners.has(id)).toBe(false);
+          if (scenario === 'existing host display name')
+            expect(winners.get(alias.id)).toEqual(alias);
+        } else {
+          expect(winners.get(id)?.path).toBe(source);
+        }
+        const assertPolicy = () => {
+          expect(effect('explorer', id)).toBe('deny');
+          expect(effect('explorer', 'native-local')).toBe('allow');
+          expect(effect('oracle', id)).toBe('allow');
+          expect(effect('designer', id)).toBe('deny');
+        };
+        assertPolicy();
+        if (scenario === 'accepted') {
+          refreshed = true;
+          materialize();
+          expect(winners.get(id)).toEqual(nativeWinner);
+          assertPolicy();
+        }
+      } finally {
+        await cleanup();
+      }
+    },
+    20_000,
+  );
 
   test('retries a throwing legacy skill cleanup on a later rebuild', async () => {
     const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
@@ -3933,7 +4413,8 @@ describe('createV2Setup e2e', () => {
 
     const cleanup = await createV2Setup()(ctx);
     try {
-      expect(skillReads).toBe(0);
+      // No supplemental skills need a collision scan in this fixture.
+      expect(skillReads).toBe(1); // initial isolated command inventory
       calls.rebuildSkills();
       expect(calls.skillAdds.map(({ id }) => id)).toContain('deepwork');
       await calls.activatePlugins();
@@ -3946,8 +4427,9 @@ describe('createV2Setup e2e', () => {
         headers: {},
         body: {},
       };
+      const readsBeforeRequest = skillReads;
       await calls.modelRequestHookCb?.(request);
-      expect(skillReads).toBe(1);
+      expect(skillReads).toBe(readsBeforeRequest + 1);
       inventory = [];
       includeBundled = false;
       await expect(calls.modelRequestHookCb?.(request)).rejects.toThrow(
@@ -4683,7 +5165,9 @@ describe('createV2Setup e2e', () => {
         expect.objectContaining({ action: 'host-only_*', effect: 'deny' }),
       );
       await flushLoggerForTesting();
-      expect(readPluginLog()).toContain('[v2] agents registered {"count":5}');
+      expect(readPluginLog()).toContain(
+        '[v2] agent draft applied {"count":5,"names":[',
+      );
       expect(await earlyPrompt).toMatchObject({
         message: 'transient inference refresh',
       });
@@ -5047,6 +5531,39 @@ describe('createV2Setup e2e', () => {
     }
   }, 20_000);
 
+  test('fresh delegation applies through an object-only tool draft without touching the executor', async () => {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        companion: { enabled: false },
+        backgroundJobs: { mode: 'off' },
+        freshForIndependentWork: true,
+      }),
+    );
+    const { ctx, nativeSubagent } = makeMockV2Context(projectDir);
+    const originalExecute = nativeSubagent.execute;
+    ctx.tool.transform = async (transform) => {
+      transform({
+        add: () => {},
+        get: (id) => (id === 'subagent' ? nativeSubagent : undefined),
+        update: (id, patch) => {
+          if (typeof patch === 'function') return;
+          if (id === 'subagent') Object.assign(nativeSubagent, patch);
+        },
+      });
+      return { dispose: () => {} };
+    };
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(nativeSubagent.description).toBe(
+        `Native subagent\n\n${FRESH_DELEGATION_POLICY}`,
+      );
+      expect(nativeSubagent.execute).toBe(originalExecute);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
   test.each(['off', 'native'] as const)(
     'an unknown continuation session in lifecycle %s reaches the host refusal with a readable message',
     async (mode) => {
@@ -5179,7 +5696,10 @@ describe('createV2Setup e2e', () => {
       path.join(configDir, 'oh-my-opencode-slim.json'),
       JSON.stringify({
         companion: { enabled: false },
-        backgroundJobs: { sameProviderPolicy: { openai: 'foreground' } },
+        backgroundJobs: {
+          mode: 'native',
+          sameProviderPolicy: { openai: 'foreground' },
+        },
       }),
     );
     const { ctx, calls } = makeMockV2Context(projectDir);

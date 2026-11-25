@@ -38,6 +38,7 @@ import {
 } from '../cache-safe-injection';
 import type { MessageTransformView } from '../message-transform-view';
 import { resolveView } from '../message-transform-view';
+import type { MessageWithParts } from '../types';
 
 export const COUNCIL_INJECT_METADATA_KEY = 'oh-my-opencode-slim.councilInject';
 
@@ -135,7 +136,13 @@ export function buildCouncilModeBlock(options: CouncilModeOptions): string {
  * `resolveView` rebuilds when the view's identity or length no longer
  * matches the array.
  */
-export function createCouncilInjectHook(options: CouncilModeOptions) {
+export function createCouncilInjectHook(
+  options: CouncilModeOptions & {
+    /** Exact native orchestrator ID whose policy supplied the seat list. */
+    readonly orchestratorAgent?: string;
+  },
+) {
+  const { orchestratorAgent = 'orchestrator' } = options;
   const block = formatSystemReminder(buildCouncilModeBlock(options));
 
   return {
@@ -154,13 +161,14 @@ export function createCouncilInjectHook(options: CouncilModeOptions) {
       }
 
       const { sessionID } = lastUserMessage.info;
+      const isOrchestratorMessage = ({ info }: MessageWithParts) =>
+        info.agent === orchestratorAgent && info.sessionID === sessionID;
 
       // First-hit dedupe: if this payload already carries a block (e.g. the
       // same output object transformed twice), add nothing anywhere.
       const alreadyInjected = resolved.userMessages.some(
         (message) =>
-          message.info.agent === 'orchestrator' &&
-          message.info.sessionID === sessionID &&
+          isOrchestratorMessage(message) &&
           hasTaggedPart(message, COUNCIL_INJECT_METADATA_KEY),
       );
       if (alreadyInjected) {
@@ -172,10 +180,7 @@ export function createCouncilInjectHook(options: CouncilModeOptions) {
         if (injected) {
           break;
         }
-        if (
-          message.info.agent !== 'orchestrator' ||
-          message.info.sessionID !== sessionID
-        ) {
+        if (!isOrchestratorMessage(message)) {
           continue;
         }
 
