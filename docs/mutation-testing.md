@@ -25,9 +25,8 @@ retry deduplication. It uses [Stryker](https://stryker-mutator.io/).
   `tsconfigFile` back at it in `stryker.foreground-fallback.conf.mjs`. The TypeScript 7 skip only
   holds while nothing needs the tsconfig rewrite, and that rewrite needs
   Stryker's upstream fix on TypeScript 7.
-- Requires Bun >= 1.4.0 (the runner refuses older) and Node >= 22
-  (`@stryker-mutator/core` engines). The repo's `packageManager` pin
-  (`bun@1.3.14`) is below that floor, so run sweeps with a newer Bun.
+- Use Bun 1.4.5 or newer locally and Node 22 or newer. The mutation and
+  regular test jobs both use the Bun version pinned in `package.json`.
 - `bunfig.toml` `[test].preload` lists the literal
   `./node_modules/@opentui/solid/scripts/preload.js` path because the bun
   test runner's bunfig sanitizer resolves every preload entry against the
