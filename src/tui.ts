@@ -1454,7 +1454,7 @@ interface AgentRowOptions {
   active: boolean;
   now: () => number;
   theme: AgentRowTheme;
-  sessionCount?: number;
+  sessionCount: number;
   expanded: boolean;
   annotation?: string;
   onClick?: () => void;
@@ -1498,7 +1498,7 @@ function agentHeaderCells({
           ),
         ]
       : []),
-    ...(sessionCount !== undefined && sessionCount > 0
+    ...(sessionCount > 0
       ? [
           text({ fg: theme.textMuted, wrapMode: 'none', flexShrink: 0 }, [
             ` ${expanded ? '▾' : '▸'}${sessionCount}`,
@@ -2007,8 +2007,6 @@ export function renderSidebar(
               (target) =>
                 target.status === 'reusable' || target.status === 'stopped',
             );
-            const clickable =
-              interaction?.navigate !== undefined && mergedTargets.length > 0;
             const runningTargets = [
               ...sessions,
               ...reusableTargets.filter((target) => target.status === 'busy'),
@@ -2024,23 +2022,17 @@ export function renderSidebar(
                     ),
                   ]
                 : mergedTargets;
-            const canExpand =
-              runningTargets.length > 0 || disclosedTargets.length > 1;
-            const expanded =
-              canExpand && clickable && expandedAgents.has(agentName);
+            const sessionCount =
+              runningTargets.length || disclosedTargets.length;
+            const canExpand = navigate !== undefined && sessionCount > 0;
+            const expanded = canExpand && expandedAgents.has(agentName);
             // Only annotate disclosed rows. Terminal history never joins the
             // running sibling count, but nested rows retain their via marker.
             const annotatedTargets = expanded
               ? annotateSiblingAttribution(snapshot, disclosedTargets)
               : disclosedTargets;
-            const onAgentClick = clickable
-              ? () => {
-                  if (canExpand) {
-                    interaction?.toggleAgent(agentName);
-                  } else if (mergedTargets.length > 0) {
-                    interaction?.navigate?.(mergedTargets[0].sessionID);
-                  }
-                }
+            const onAgentClick = canExpand
+              ? () => interaction?.toggleAgent(agentName)
               : undefined;
             const singleAnnotation =
               !expanded && mergedTargets.length === 1 && sessions.length === 1
@@ -2078,9 +2070,7 @@ export function renderSidebar(
               active,
               now,
               theme,
-              sessionCount:
-                runningTargets.length ||
-                (clickable && canExpand ? disclosedTargets.length : undefined),
+              sessionCount,
               expanded,
               onClick: onAgentClick,
               hoverBackground,

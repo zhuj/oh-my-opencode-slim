@@ -2858,7 +2858,7 @@ describe('clickable sidebar sessions', () => {
     }
   });
 
-  test('host finished child shows history and its row navigates', async () => {
+  test('host finished child expands before navigation', async () => {
     const root = createTmpDir('omos-host-finished-');
     const restore = withIsolatedDataHome(root);
     const navigated: unknown[] = [];
@@ -2895,7 +2895,15 @@ describe('clickable sidebar sessions', () => {
       const lines = screen.captureCharFrame().split('\n');
       const row = lines.findIndex((line) => line.includes('oracle'));
       expect(lines[row]).toContain('✦');
+      expect(lines[row]).toContain('▸1');
       await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
+      expect(navigated).toEqual([]);
+      await screen.renderOnce();
+      const expanded = screen.captureCharFrame().split('\n');
+      expect(expanded[row]).toContain('▾1');
+      const child = expanded.findIndex((line) => line.includes('ora-1'));
+      expect(child).toBeGreaterThan(-1);
+      await screen.mockMouse.click(expanded[child].indexOf('ora-1'), child);
       expect(navigated).toEqual([['session', { sessionID: 'child' }]]);
     } finally {
       screen?.renderer.destroy();
@@ -2970,7 +2978,7 @@ describe('clickable sidebar sessions', () => {
     }
   });
 
-  test('host running to idle event preserves a clickable row', async () => {
+  test('host running to idle keeps the single child expanded', async () => {
     const root = createTmpDir('omos-host-transition-');
     const restore = withIsolatedDataHome(root);
     const navigated: unknown[] = [];
@@ -3007,6 +3015,7 @@ describe('clickable sidebar sessions', () => {
       let lines = screen.captureCharFrame().split('\n');
       let row = lines.findIndex((line) => line.includes('oracle'));
       expect(lines[row]).toMatch(ACTIVITY_FRAME_PATTERN);
+      expect(lines[row]).toContain('▸1');
       await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
       expect(navigated).toEqual([]);
       await screen.renderOnce();
@@ -3039,7 +3048,9 @@ describe('clickable sidebar sessions', () => {
       lines = screen.captureCharFrame().split('\n');
       row = lines.findIndex((line) => line.includes('oracle'));
       expect(lines[row]).toContain('✦');
-      await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
+      expect(lines[row]).toContain('▾1');
+      expect(lines[childRow]).toContain('ora-1');
+      await screen.mockMouse.click(lines[childRow].indexOf('ora-1'), childRow);
       expect(navigated).toEqual([
         ['session', { sessionID: 'child' }],
         ['session', { sessionID: 'child' }],
@@ -3654,7 +3665,7 @@ describe('clickable sidebar sessions', () => {
     }
   });
 
-  test('mounted sidebar: idle row with history is clickable on the whole line', async () => {
+  test('mounted sidebar: the whole idle row toggles a single past run', async () => {
     const root = createTmpDir('omos-dot-');
     const projectDir = path.join(root, 'project');
     fs.mkdirSync(projectDir, { recursive: true });
@@ -3668,8 +3679,7 @@ describe('clickable sidebar sessions', () => {
         { agentModels: { oracle: 'openai/gpt-6' } },
         projectDir,
       );
-      // Idle history only: no live session. The whole highlighted row
-      // must navigate, not just the glyph.
+      // With no live session, the agent name and arrow both toggle history.
       updateSnapshot(projectDir, (snapshot) => {
         snapshot.reusableByAgent = {
           'conv-1': {
@@ -3705,9 +3715,23 @@ describe('clickable sidebar sessions', () => {
       const starCol = lines[oracleRow].indexOf('✦');
       expect(starCol).toBeGreaterThanOrEqual(0);
       expect(starCol).toBeLessThan(nameCol);
+      expect(lines[oracleRow]).toContain('▸1');
 
       await setup.mockMouse.click(nameCol + 1, oracleRow);
+      expect(navigated).toEqual([]);
+      await setup.renderOnce();
+      const expanded = setup.captureCharFrame().split('\n');
+      expect(expanded[oracleRow]).toContain('▾1');
+      const child = expanded.findIndex((line) => line.includes('ora-1'));
+      expect(child).toBeGreaterThan(-1);
+      await setup.mockMouse.click(expanded[child].indexOf('ora-1'), child);
       expect(navigated).toEqual([['session', { sessionID: 'ora-latest' }]]);
+
+      await setup.mockMouse.click(expanded[oracleRow].indexOf('▾'), oracleRow);
+      await setup.renderOnce();
+      expect(setup.captureCharFrame()).toContain('oracle ▸1');
+      expect(setup.captureCharFrame()).not.toContain('ora-1');
+      expect(navigated).toHaveLength(1);
     } finally {
       setup?.renderer.destroy();
       for (const dispose of mounted?.disposers ?? []) dispose();
@@ -3775,6 +3799,7 @@ describe('clickable sidebar sessions', () => {
       expect(oracleRow).toBeGreaterThan(-1);
       expect(fixerRow).toBeGreaterThan(-1);
       expect(lines[fixerRow]).toContain('✦');
+      expect(lines[fixerRow]).toContain('▸1');
       expect(lines[fixerRow]).not.toContain('⚰');
       expect(lines[oracleRow]).toContain('✦');
       expect(lines[oracleRow]).not.toContain('⚰');
@@ -3782,6 +3807,16 @@ describe('clickable sidebar sessions', () => {
       await setup.mockMouse.click(
         lines[fixerRow].indexOf('fixer') + 1,
         fixerRow,
+      );
+      expect(navigated).toEqual([]);
+      await setup.renderOnce();
+      lines = setup.captureCharFrame().split('\n');
+      expect(lines[fixerRow]).toContain('▾1');
+      const onlyStopped = lines.findIndex((line) => line.includes('fix-1'));
+      expect(lines[onlyStopped]).toContain('⚰ fix-1');
+      await setup.mockMouse.click(
+        lines[onlyStopped].indexOf('fix-1'),
+        onlyStopped,
       );
       expect(navigated).toEqual([
         ['session', { sessionID: 'ses_only_stopped' }],

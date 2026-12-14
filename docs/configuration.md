@@ -142,6 +142,10 @@ active, or as an explicit veto against a nearer layer enabling that feature.
 | `multiplexer.type` | `"none"` | Select an optional child-pane backend |
 | `multiplexer.agents` | `["*"]` | Filter which subagents open panes, not which can run; see [Multiplexer Configuration](multiplexer-integration.md#configuration) |
 
+In both sidebar layouts, click an agent row to expand (`▸`) or collapse (`▾`)
+its sessions, even for a single running, completed, or stopped session. Click
+a session row to open it. Agents without sessions have no arrow.
+
 `questionTimeoutMs` requires an attached Slim TUI with `tui` enabled. It answers
 questions that permit custom responses, never permissions or closed-choice
 requests. Restart the TUI after changing it; an already-open question is not
