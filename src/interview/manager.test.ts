@@ -2,9 +2,9 @@ import { afterEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PluginConfig } from '../config';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import { DEFAULT_DASHBOARD_PORT, readDashboardAuthFile } from './dashboard';
 import { createDashboardManager } from './dashboard-manager';
 import {
@@ -12,7 +12,6 @@ import {
   createInterviewManager as createInterviewManagerImpl,
 } from './manager';
 import { bindFreePort } from './test-port';
-
 import { createMockContext } from './test-runtime';
 
 const managers = new Set<ReturnType<typeof createInterviewManagerImpl>>();
@@ -20,8 +19,8 @@ const managers = new Set<ReturnType<typeof createInterviewManagerImpl>>();
 const heldServers = new Set<Server>();
 const tempDirs = new Set<string>();
 
-async function makeTempDir(prefix = 'manager-test-'): Promise<string> {
-  const dir = await fs.mkdtemp(join(tmpdir(), prefix));
+function makeTempDir(prefix = 'manager-test-'): string {
+  const dir = createTmpDir(prefix);
   tempDirs.add(dir);
   return dir;
 }
@@ -40,21 +39,23 @@ function createInterviewManager(
 }
 
 afterEach(async () => {
-  const pending = [...managers];
-  managers.clear();
-  await Promise.all(pending.map((manager) => manager.dispose()));
-  // Safety net: close held-port servers no manager adopted. Adopted ones
-  // are already closed by their manager's dispose() above.
-  for (const server of heldServers) {
-    heldServers.delete(server);
-    if (server.listening) {
-      server.closeAllConnections();
-      server.close();
+  try {
+    const pending = [...managers];
+    managers.clear();
+    await Promise.all(pending.map((manager) => manager.dispose()));
+  } finally {
+    // Close held ports no manager adopted before releasing scratch leases.
+    for (const server of heldServers) {
+      if (server.listening) {
+        server.closeAllConnections();
+        server.close();
+      }
     }
-  }
-  for (const dir of tempDirs) {
-    tempDirs.delete(dir);
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    heldServers.clear();
+    for (const directory of tempDirs) {
+      removeTmpDir(directory);
+    }
+    tempDirs.clear();
   }
 });
 
@@ -94,7 +95,7 @@ describe('interview manager - per-session mode', () => {
     });
 
     test('creates interview with /interview command', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
       const config = createTestConfig({ port: 0 });
 
@@ -114,13 +115,10 @@ describe('interview manager - per-session mode', () => {
       expect(output.parts[0].type).toBe('text');
       expect(output.parts[0].text).toContain('My App Idea');
       expect(output.parts[0].text).toContain('<interview_state>');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('marks interview as abandoned on session.deleted event', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
       const config = createTestConfig({ port: 0 });
 
@@ -146,41 +144,34 @@ describe('interview manager - per-session mode', () => {
       });
 
       // Interview should still exist (file not deleted)
-      const interviewDir = `${tempDir}/interview`;
+      const interviewDir = `${tempDir}/.local/interview`;
       const remainingFiles = await fs.readdir(interviewDir);
       expect(remainingFiles.length).toBe(1);
       // Status is only tracked in memory, not written to markdown
       // We verify the session deletion handler doesn't throw
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('disposes the per-session server idempotently', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const manager = createInterviewManager(
         createMockContext({ directory: tempDir }),
         createTestConfig({ port: 0 }),
       );
 
-      try {
-        await manager.handleCommandExecuteBefore(
-          {
-            command: 'interview',
-            sessionID: 'session-dispose-local',
-            arguments: 'Dispose Local Test',
-          },
-          { parts: [] },
-        );
-        expect(manager.dispose()).toBeUndefined();
-        expect(manager.dispose()).toBeUndefined();
-      } finally {
-        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-      }
+      await manager.handleCommandExecuteBefore(
+        {
+          command: 'interview',
+          sessionID: 'session-dispose-local',
+          arguments: 'Dispose Local Test',
+        },
+        { parts: [] },
+      );
+      expect(manager.dispose()).toBeUndefined();
+      expect(manager.dispose()).toBeUndefined();
     });
 
     test('registers session when interview is created', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const { port: freePort, server } = await bindFreePort();
@@ -192,42 +183,38 @@ describe('interview manager - per-session mode', () => {
 
       const manager = createInterviewManager(ctx, config, { server });
 
-      try {
-        // Create interview (should trigger session registration)
-        const output = { parts: [] as Array<{ type: string; text?: string }> };
-        await manager.handleCommandExecuteBefore(
-          {
-            command: 'interview',
-            sessionID: 'session-reg-after-cmd',
-            arguments: 'Register After Cmd',
-          },
-          output,
-        );
+      // Create interview (should trigger session registration)
+      const output = { parts: [] as Array<{ type: string; text?: string }> };
+      await manager.handleCommandExecuteBefore(
+        {
+          command: 'interview',
+          sessionID: 'session-reg-after-cmd',
+          arguments: 'Register After Cmd',
+        },
+        output,
+      );
 
-        // Extract interview ID
-        const promptCalls = ctx.runtime.notify.mock.calls;
-        expect(promptCalls.length).toBeGreaterThan(0);
-        const text = promptCalls[promptCalls.length - 1][1] ?? '';
-        const match = text.match(/interview\/([^\s]+)/);
-        expect(match).not.toBeNull();
-        const interviewId = match?.[1];
+      // Extract interview ID
+      const promptCalls = ctx.runtime.notify.mock.calls;
+      expect(promptCalls.length).toBeGreaterThan(0);
+      const text = promptCalls[promptCalls.length - 1][1] ?? '';
+      const match = text.match(/interview\/([^\s]+)/);
+      expect(match).not.toBeNull();
+      const interviewId = match?.[1];
 
-        // Give registration a moment
-        await new Promise((r) => setTimeout(r, 100));
+      // Give registration a moment
+      await new Promise((r) => setTimeout(r, 100));
 
-        // Read auth token
-        const auth = await readDashboardAuthFile(freePort);
-        expect(auth).not.toBeNull();
+      // Read auth token
+      const auth = await readDashboardAuthFile(freePort);
+      expect(auth).not.toBeNull();
 
-        // Verify session is registered (interview exists in cache)
-        const listResponse = await fetch(
-          `http://127.0.0.1:${freePort}/api/interviews/${interviewId}/state?token=${auth?.token}`,
-          { signal: AbortSignal.timeout(2000) },
-        );
-        expect(listResponse.status).toBe(200);
-      } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-      }
+      // Verify session is registered (interview exists in cache)
+      const listResponse = await fetch(
+        `http://127.0.0.1:${freePort}/api/interviews/${interviewId}/state?token=${auth?.token}`,
+        { signal: AbortSignal.timeout(2000) },
+      );
+      expect(listResponse.status).toBe(200);
     });
   });
 
@@ -235,7 +222,7 @@ describe('interview manager - per-session mode', () => {
     test('activates dashboard mode and creates interview', async () => {
       const { port: freePort, server } = await bindFreePort();
       heldServers.add(server);
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const config = createTestConfig({
@@ -248,22 +235,18 @@ describe('interview manager - per-session mode', () => {
       // Wait for async init
       await new Promise((r) => setTimeout(r, 100));
 
-      try {
-        const output = { parts: [] as Array<{ type: string; text?: string }> };
-        await manager.handleCommandExecuteBefore(
-          {
-            command: 'interview',
-            sessionID: 'session-dashboard-bool',
-            arguments: 'Dashboard Bool Test',
-          },
-          output,
-        );
+      const output = { parts: [] as Array<{ type: string; text?: string }> };
+      await manager.handleCommandExecuteBefore(
+        {
+          command: 'interview',
+          sessionID: 'session-dashboard-bool',
+          arguments: 'Dashboard Bool Test',
+        },
+        output,
+      );
 
-        expect(output.parts.length).toBe(1);
-        expect(output.parts[0].text).toContain('Dashboard Bool Test');
-      } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-      }
+      expect(output.parts.length).toBe(1);
+      expect(output.parts[0].text).toContain('Dashboard Bool Test');
     });
   });
 });
@@ -273,7 +256,7 @@ test('falls back to a local server after the dashboard stops', async () => {
   heldServers.add(server);
   const config = createTestConfig({ dashboard: true, port });
   const owner = createInterviewManager(
-    createMockContext({ directory: await makeTempDir() }),
+    createMockContext({ directory: makeTempDir() }),
     config,
     { server },
   );
@@ -283,7 +266,7 @@ test('falls back to a local server after the dashboard stops', async () => {
   );
   const notifications: string[] = [];
   const client = createInterviewManager(
-    createMockContext({ directory: await makeTempDir() }),
+    createMockContext({ directory: makeTempDir() }),
     config,
     {
       runtime: {
@@ -325,7 +308,7 @@ test('falls back to a local server after the dashboard stops', async () => {
 
 describe('interview manager - state push callback wiring', () => {
   test('in dashboard mode, state push callback is wired', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
 
     const { port: freePort, server } = await bindFreePort();
@@ -337,82 +320,74 @@ describe('interview manager - state push callback wiring', () => {
 
     const manager = createInterviewManager(ctx, config, { server });
 
-    try {
-      // Create interview
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-state-callback',
-          arguments: 'State Callback Test',
-        },
-        output,
-      );
+    // Create interview
+    const output = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-state-callback',
+        arguments: 'State Callback Test',
+      },
+      output,
+    );
 
-      // Extract interview ID from prompt calls
-      const promptCalls = ctx.runtime.notify.mock.calls;
-      expect(promptCalls.length).toBeGreaterThan(0);
-      const text = promptCalls[promptCalls.length - 1][1] ?? '';
-      const match = text.match(/interview\/([^\s]+)/);
-      expect(match).not.toBeNull();
-      const interviewId = match?.[1];
+    // Extract interview ID from prompt calls
+    const promptCalls = ctx.runtime.notify.mock.calls;
+    expect(promptCalls.length).toBeGreaterThan(0);
+    const text = promptCalls[promptCalls.length - 1][1] ?? '';
+    const match = text.match(/interview\/([^\s]+)/);
+    expect(match).not.toBeNull();
+    const interviewId = match?.[1];
 
-      // Give state push a moment
-      await new Promise((r) => setTimeout(r, 100));
+    // Give state push a moment
+    await new Promise((r) => setTimeout(r, 100));
 
-      // Read auth token
-      const auth = await readDashboardAuthFile(freePort);
-      expect(auth).not.toBeNull();
+    // Read auth token
+    const auth = await readDashboardAuthFile(freePort);
+    expect(auth).not.toBeNull();
 
-      // Verify state was pushed to dashboard cache
-      const stateResponse = await fetch(
-        `http://127.0.0.1:${freePort}/api/interviews/${interviewId}/state?token=${auth?.token}`,
-        { signal: AbortSignal.timeout(2000) },
-      );
-      expect(stateResponse.status).toBe(200);
+    // Verify state was pushed to dashboard cache
+    const stateResponse = await fetch(
+      `http://127.0.0.1:${freePort}/api/interviews/${interviewId}/state?token=${auth?.token}`,
+      { signal: AbortSignal.timeout(2000) },
+    );
+    expect(stateResponse.status).toBe(200);
 
-      const stateData = (await stateResponse.json()) as {
-        interview: { idea: string };
-        mode: string;
-      };
-      expect(stateData.interview.idea).toBe('State Callback Test');
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    const stateData = (await stateResponse.json()) as {
+      interview: { idea: string };
+      mode: string;
+    };
+    expect(stateData.interview.idea).toBe('State Callback Test');
   });
 
   test('in per-session mode, setBaseUrlResolver is called', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const config = createTestConfig({ port: 0 });
 
     const manager = createInterviewManager(ctx, config);
 
-    try {
-      // Create interview (this triggers server start via setBaseUrlResolver)
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-base-url',
-          arguments: 'Base URL Test',
-        },
-        output,
-      );
+    // Create interview (this triggers server start via setBaseUrlResolver)
+    const output = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-base-url',
+        arguments: 'Base URL Test',
+      },
+      output,
+    );
 
-      // Should create a markdown file (proof that server was initialized)
-      const interviewDir = `${tempDir}/interview`;
-      const files = await fs.readdir(interviewDir);
-      expect(files.length).toBe(1);
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    // Should create a markdown file (proof that server was initialized)
+    const interviewDir = `${tempDir}/.local/interview`;
+    const files = await fs.readdir(interviewDir);
+    expect(files.length).toBe(1);
   });
 });
 
 describe('interview manager - session registration', () => {
   test('registers session after handleCommandExecuteBefore in dashboard mode', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
 
     const { port: freePort, server } = await bindFreePort();
@@ -424,46 +399,42 @@ describe('interview manager - session registration', () => {
 
     const manager = createInterviewManager(ctx, config, { server });
 
-    try {
-      // Create interview (should trigger session registration)
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-reg-after-cmd',
-          arguments: 'Register After Cmd',
-        },
-        output,
-      );
+    // Create interview (should trigger session registration)
+    const output = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-reg-after-cmd',
+        arguments: 'Register After Cmd',
+      },
+      output,
+    );
 
-      // Extract interview ID
-      const promptCalls = ctx.runtime.notify.mock.calls;
-      expect(promptCalls.length).toBeGreaterThan(0);
-      const text = promptCalls[promptCalls.length - 1][1] ?? '';
-      const match = text.match(/interview\/([^\s]+)/);
-      expect(match).not.toBeNull();
-      const interviewId = match?.[1];
+    // Extract interview ID
+    const promptCalls = ctx.runtime.notify.mock.calls;
+    expect(promptCalls.length).toBeGreaterThan(0);
+    const text = promptCalls[promptCalls.length - 1][1] ?? '';
+    const match = text.match(/interview\/([^\s]+)/);
+    expect(match).not.toBeNull();
+    const interviewId = match?.[1];
 
-      // Give registration a moment
-      await new Promise((r) => setTimeout(r, 100));
+    // Give registration a moment
+    await new Promise((r) => setTimeout(r, 100));
 
-      // Read auth token
-      const auth = await readDashboardAuthFile(freePort);
-      expect(auth).not.toBeNull();
+    // Read auth token
+    const auth = await readDashboardAuthFile(freePort);
+    expect(auth).not.toBeNull();
 
-      // Verify session was registered by checking the interview state
-      const stateResponse = await fetch(
-        `http://127.0.0.1:${freePort}/api/interviews/${interviewId}/state?token=${auth?.token}`,
-        { signal: AbortSignal.timeout(2000) },
-      );
-      expect(stateResponse.status).toBe(200);
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    // Verify session was registered by checking the interview state
+    const stateResponse = await fetch(
+      `http://127.0.0.1:${freePort}/api/interviews/${interviewId}/state?token=${auth?.token}`,
+      { signal: AbortSignal.timeout(2000) },
+    );
+    expect(stateResponse.status).toBe(200);
   });
 
   test('removes session on session.deleted event', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
 
     const { port: freePort, server } = await bindFreePort();
@@ -475,62 +446,58 @@ describe('interview manager - session registration', () => {
 
     const manager = createInterviewManager(ctx, config, { server });
 
-    try {
-      // Create interview
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-delete-reg',
-          arguments: 'Delete Register Test',
-        },
-        output,
-      );
+    // Create interview
+    const output = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-delete-reg',
+        arguments: 'Delete Register Test',
+      },
+      output,
+    );
 
-      // Extract interview ID
-      const promptCalls = ctx.runtime.notify.mock.calls;
-      expect(promptCalls.length).toBeGreaterThan(0);
-      const text = promptCalls[promptCalls.length - 1][1] ?? '';
-      const match = text.match(/interview\/([^\s]+)/);
-      expect(match).not.toBeNull();
-      const _interviewId = match?.[1];
+    // Extract interview ID
+    const promptCalls = ctx.runtime.notify.mock.calls;
+    expect(promptCalls.length).toBeGreaterThan(0);
+    const text = promptCalls[promptCalls.length - 1][1] ?? '';
+    const match = text.match(/interview\/([^\s]+)/);
+    expect(match).not.toBeNull();
+    const _interviewId = match?.[1];
 
-      // Give registration a moment
-      await new Promise((r) => setTimeout(r, 100));
-      const auth = await readDashboardAuthFile(freePort);
-      expect(auth).not.toBeNull();
+    // Give registration a moment
+    await new Promise((r) => setTimeout(r, 100));
+    const auth = await readDashboardAuthFile(freePort);
+    expect(auth).not.toBeNull();
 
-      // Delete session
-      await manager.handleEvent({
-        event: {
-          type: 'session.deleted',
-          properties: { info: { id: 'session-delete-reg' } },
-        },
-      });
+    // Delete session
+    await manager.handleEvent({
+      event: {
+        type: 'session.deleted',
+        properties: { info: { id: 'session-delete-reg' } },
+      },
+    });
 
-      // Give cleanup a moment
-      await new Promise((r) => setTimeout(r, 50));
+    // Give cleanup a moment
+    await new Promise((r) => setTimeout(r, 50));
 
-      const stateResponse = await fetch(
-        `http://127.0.0.1:${freePort}/api/interviews/${_interviewId}` +
-          `/state?token=${auth?.token}`,
-        { signal: AbortSignal.timeout(2000) },
-      );
-      expect(stateResponse.status).toBe(404);
+    const stateResponse = await fetch(
+      `http://127.0.0.1:${freePort}/api/interviews/${_interviewId}` +
+        `/state?token=${auth?.token}`,
+      { signal: AbortSignal.timeout(2000) },
+    );
+    expect(stateResponse.status).toBe(404);
 
-      // Interview file should still exist
-      const interviewDir = `${tempDir}/interview`;
-      const files = await fs.readdir(interviewDir);
-      expect(files.length).toBe(1);
-      // Status is only tracked in memory, not written to markdown
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    // Interview file should still exist
+    const interviewDir = `${tempDir}/.local/interview`;
+    const files = await fs.readdir(interviewDir);
+    expect(files.length).toBe(1);
+    // Status is only tracked in memory, not written to markdown
   });
 
   test('clears fallback timer when last registered session is deleted', async () => {
-    const dashboardDir = await makeTempDir();
-    const clientDir = await makeTempDir();
+    const dashboardDir = makeTempDir();
+    const clientDir = makeTempDir();
     const dashboardCtx = createMockContext({ directory: dashboardDir });
     const clientCtx = createMockContext({ directory: clientDir });
 
@@ -595,13 +562,11 @@ describe('interview manager - session registration', () => {
     } finally {
       (globalThis as any).setInterval = originalSetInterval;
       (globalThis as any).clearInterval = originalClearInterval;
-      await fs.rm(dashboardDir, { recursive: true, force: true });
-      await fs.rm(clientDir, { recursive: true, force: true });
     }
   });
 
   test('disposes dashboard resources idempotently', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const { port: freePort, server } = await bindFreePort();
     heldServers.add(server);
@@ -611,29 +576,25 @@ describe('interview manager - session registration', () => {
       { server },
     );
 
-    try {
-      await manager.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-dispose',
-          arguments: 'Dispose Test',
-        },
-        { parts: [] },
-      );
+    await manager.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-dispose',
+        arguments: 'Dispose Test',
+      },
+      { parts: [] },
+    );
 
-      expect(await readDashboardAuthFile(freePort)).not.toBeNull();
-      await manager.dispose();
-      await manager.dispose();
-      expect(await readDashboardAuthFile(freePort)).toBeNull();
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    expect(await readDashboardAuthFile(freePort)).not.toBeNull();
+    await manager.dispose();
+    await manager.dispose();
+    expect(await readDashboardAuthFile(freePort)).toBeNull();
   });
 });
 
 describe('interview manager - edge cases', () => {
   test('delivers dashboard answers submitted after the session becomes idle', async () => {
-    const directory = await makeTempDir();
+    const directory = makeTempDir();
     const { port, server } = await bindFreePort();
     heldServers.add(server);
     let delivered!: (args: string) => void;
@@ -695,7 +656,7 @@ describe('interview manager - edge cases', () => {
   });
 
   test('does not roll back a claim during an overlapping in-process delivery', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const { port: freePort, server } = await bindFreePort();
     heldServers.add(server);
@@ -801,14 +762,13 @@ describe('interview manager - edge cases', () => {
     } finally {
       releaseFirstDelivery();
       await manager.dispose();
-      await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
   test.skipIf(process.platform === 'win32' || (process.getuid?.() ?? 0) === 0)(
     'acknowledges delivered answers when history save fails',
     async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
       const { port: freePort, server } = await bindFreePort();
       heldServers.add(server);
@@ -911,13 +871,12 @@ describe('interview manager - edge cases', () => {
         expect(answerSends).toBe(1);
       } finally {
         await manager.dispose();
-        await fs.rm(tempDir, { recursive: true, force: true });
       }
     },
   );
 
   test('waits for accepted delivery before disposal and replacement polling', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const { port: freePort, server } = await bindFreePort();
     heldServers.add(server);
@@ -1017,8 +976,8 @@ describe('interview manager - edge cases', () => {
       await disposal;
       expect(submitAttempts).toBe(1);
 
-      const files = await fs.readdir(`${tempDir}/interview`);
-      const documentPath = `${tempDir}/interview/${files.find((file) => file.endsWith('.md'))}`;
+      const files = await fs.readdir(`${tempDir}/.local/interview`);
+      const documentPath = `${tempDir}/.local/interview/${files.find((file) => file.endsWith('.md'))}`;
       const replacement = createDashboardManager(
         ctx,
         config,
@@ -1044,122 +1003,105 @@ describe('interview manager - edge cases', () => {
     } finally {
       releaseFirstDelivery();
       await manager.dispose();
-      await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
 
   test('handles session.status event with idle status', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const config = createTestConfig({ port: 0 });
 
     const manager = createInterviewManager(ctx, config);
 
-    try {
-      // Create interview
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-idle',
-          arguments: 'Idle Event Test',
-        },
-        output,
-      );
+    // Create interview
+    const output = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-idle',
+        arguments: 'Idle Event Test',
+      },
+      output,
+    );
 
-      // Send idle status event and verify it resolves cleanly without throwing
-      await expect(
-        manager.handleEvent({
-          event: {
-            type: 'session.status',
-            properties: {
-              sessionID: 'session-idle',
-              status: { type: 'idle' },
-            },
+    // Send idle status event and verify it resolves cleanly without throwing
+    await expect(
+      manager.handleEvent({
+        event: {
+          type: 'session.status',
+          properties: {
+            sessionID: 'session-idle',
+            status: { type: 'idle' },
           },
-        }),
-      ).resolves.toBeUndefined();
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+        },
+      }),
+    ).resolves.toBeUndefined();
   });
 
   test('handles session.status event without sessionID in properties', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const config = createTestConfig({ port: 0 });
 
     const manager = createInterviewManager(ctx, config);
 
-    try {
-      // Send idle status event without sessionID
-      await expect(
-        manager.handleEvent({
-          event: {
-            type: 'session.status',
-            properties: {
-              status: { type: 'idle' },
-            },
+    // Send idle status event without sessionID
+    await expect(
+      manager.handleEvent({
+        event: {
+          type: 'session.status',
+          properties: {
+            status: { type: 'idle' },
           },
-        }),
-      ).resolves.toBeUndefined();
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+        },
+      }),
+    ).resolves.toBeUndefined();
   });
 
   test('handles unknown event types', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const config = createTestConfig({ port: 0 });
 
     const manager = createInterviewManager(ctx, config);
 
-    try {
-      // Send unknown event type
-      await expect(
-        manager.handleEvent({
-          event: {
-            type: 'unknown.event',
-            properties: { sessionID: 'session-unknown' },
-          },
-        }),
-      ).resolves.toBeUndefined();
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    // Send unknown event type
+    await expect(
+      manager.handleEvent({
+        event: {
+          type: 'unknown.event',
+          properties: { sessionID: 'session-unknown' },
+        },
+      }),
+    ).resolves.toBeUndefined();
   });
 
   test('handles handleCommandExecuteBefore without sessionID', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const config = createTestConfig({ port: 0 });
 
     const manager = createInterviewManager(ctx, config);
 
-    try {
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: '',
-          arguments: 'No Session Test',
-        },
-        output,
-      );
+    const output = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: '',
+        arguments: 'No Session Test',
+      },
+      output,
+    );
 
-      // Should create interview (sessionID is optional in per-session mode)
-      expect(output.parts.length).toBe(1);
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    // Should create interview (sessionID is optional in per-session mode)
+    expect(output.parts.length).toBe(1);
   });
 });
 
 describe('interview manager - integration with real dashboard', () => {
   test('two managers on same port: first becomes dashboard, second becomes session', async () => {
-    const tempDir1 = await makeTempDir();
-    const tempDir2 = await makeTempDir();
+    const tempDir1 = makeTempDir();
+    const tempDir2 = makeTempDir();
 
     const ctx1 = createMockContext({ directory: tempDir1 });
     const ctx2 = createMockContext({ directory: tempDir2 });
@@ -1176,93 +1118,88 @@ describe('interview manager - integration with real dashboard', () => {
     // Wait for manager1 to become dashboard
     await new Promise((r) => setTimeout(r, 100));
 
-    try {
-      // Manager1 should be the dashboard
-      const healthResponse = await fetch(
-        `http://127.0.0.1:${freePort}/api/health`,
-        { signal: AbortSignal.timeout(2000) },
-      );
-      expect(healthResponse.status).toBe(200);
+    // Manager1 should be the dashboard
+    const healthResponse = await fetch(
+      `http://127.0.0.1:${freePort}/api/health`,
+      { signal: AbortSignal.timeout(2000) },
+    );
+    expect(healthResponse.status).toBe(200);
 
-      // Manager2 should become a session (not throw when dashboard is found)
-      const manager2 = createInterviewManager(ctx2, config);
+    // Manager2 should become a session (not throw when dashboard is found)
+    const manager2 = createInterviewManager(ctx2, config);
 
-      // Wait for manager2 init (probes dashboard)
-      await new Promise((r) => setTimeout(r, 100));
+    // Wait for manager2 init (probes dashboard)
+    await new Promise((r) => setTimeout(r, 100));
 
-      // Both managers should work
-      const output1 = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager1.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-1',
-          arguments: 'Manager 1 Test',
-        },
-        output1,
-      );
+    // Both managers should work
+    const output1 = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager1.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-1',
+        arguments: 'Manager 1 Test',
+      },
+      output1,
+    );
 
-      const output2 = { parts: [] as Array<{ type: string; text?: string }> };
-      await manager2.handleCommandExecuteBefore(
-        {
-          command: 'interview',
+    const output2 = { parts: [] as Array<{ type: string; text?: string }> };
+    await manager2.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'session-2',
+        arguments: 'Manager 2 Test',
+      },
+      output2,
+    );
+
+    // Give state pushes a moment
+    await new Promise((r) => setTimeout(r, 100));
+
+    // Extract interview IDs
+    const promptCalls1 = ctx1.runtime.notify.mock.calls;
+    const text1 = promptCalls1[promptCalls1.length - 1][1] ?? '';
+    const match1 = text1.match(/interview\/([^\s]+)/);
+    expect(match1).not.toBeNull();
+    const interviewId1 = match1?.[1];
+
+    const promptCalls2 = ctx2.runtime.notify.mock.calls;
+    const text2 = promptCalls2[promptCalls2.length - 1][1] ?? '';
+    const match2 = text2.match(/interview\/([^\s]+)/);
+    expect(match2).not.toBeNull();
+    const interviewId2 = match2?.[1];
+
+    // Read auth token
+    const auth = await readDashboardAuthFile(freePort);
+    expect(auth).not.toBeNull();
+
+    // Both interviews should be in dashboard cache
+    const state1Response = await fetch(
+      `http://127.0.0.1:${freePort}/api/interviews/${interviewId1}/state?token=${auth?.token}`,
+      { signal: AbortSignal.timeout(2000) },
+    );
+    expect(state1Response.status).toBe(200);
+
+    // Trigger active event poll to register session2/interviewId2 explicitly in dashboard
+    await manager2.handleEvent({
+      event: {
+        type: 'session.status',
+        properties: {
           sessionID: 'session-2',
-          arguments: 'Manager 2 Test',
+          status: { type: 'idle' },
         },
-        output2,
-      );
+      },
+    });
 
-      // Give state pushes a moment
-      await new Promise((r) => setTimeout(r, 100));
-
-      // Extract interview IDs
-      const promptCalls1 = ctx1.runtime.notify.mock.calls;
-      const text1 = promptCalls1[promptCalls1.length - 1][1] ?? '';
-      const match1 = text1.match(/interview\/([^\s]+)/);
-      expect(match1).not.toBeNull();
-      const interviewId1 = match1?.[1];
-
-      const promptCalls2 = ctx2.runtime.notify.mock.calls;
-      const text2 = promptCalls2[promptCalls2.length - 1][1] ?? '';
-      const match2 = text2.match(/interview\/([^\s]+)/);
-      expect(match2).not.toBeNull();
-      const interviewId2 = match2?.[1];
-
-      // Read auth token
-      const auth = await readDashboardAuthFile(freePort);
-      expect(auth).not.toBeNull();
-
-      // Both interviews should be in dashboard cache
-      const state1Response = await fetch(
-        `http://127.0.0.1:${freePort}/api/interviews/${interviewId1}/state?token=${auth?.token}`,
-        { signal: AbortSignal.timeout(2000) },
-      );
-      expect(state1Response.status).toBe(200);
-
-      // Trigger active event poll to register session2/interviewId2 explicitly in dashboard
-      await manager2.handleEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: 'session-2',
-            status: { type: 'idle' },
-          },
-        },
-      });
-
-      const state2Response = await fetch(
-        `http://127.0.0.1:${freePort}/api/interviews/${interviewId2}/state?token=${auth?.token}`,
-        { signal: AbortSignal.timeout(2000) },
-      );
-      expect(state2Response.status).toBe(200);
-    } finally {
-      await fs.rm(tempDir1, { recursive: true, force: true });
-      await fs.rm(tempDir2, { recursive: true, force: true });
-    }
+    const state2Response = await fetch(
+      `http://127.0.0.1:${freePort}/api/interviews/${interviewId2}/state?token=${auth?.token}`,
+      { signal: AbortSignal.timeout(2000) },
+    );
+    expect(state2Response.status).toBe(200);
   });
 
   test('does not redeliver after a successful delivery loses its ACK response', async () => {
-    const tempDir1 = await makeTempDir();
-    const tempDir2 = await makeTempDir();
+    const tempDir1 = makeTempDir();
+    const tempDir2 = makeTempDir();
     const { port, server } = await bindFreePort();
     heldServers.add(server);
     const config = createTestConfig({ port, dashboard: true });
@@ -1343,14 +1280,12 @@ describe('interview manager - integration with real dashboard', () => {
       );
     } finally {
       globalThis.fetch = originalFetch;
-      await fs.rm(tempDir1, { recursive: true, force: true });
-      await fs.rm(tempDir2, { recursive: true, force: true });
     }
   });
 
   test('delivers a new answer claim after an earlier claim ACK is uncertain', async () => {
-    const tempDir1 = await makeTempDir();
-    const tempDir2 = await makeTempDir();
+    const tempDir1 = makeTempDir();
+    const tempDir2 = makeTempDir();
     const { port, server } = await bindFreePort();
     heldServers.add(server);
     const config = createTestConfig({ port, dashboard: true });
@@ -1493,8 +1428,6 @@ describe('interview manager - integration with real dashboard', () => {
       );
     } finally {
       globalThis.fetch = originalFetch;
-      await fs.rm(tempDir1, { recursive: true, force: true });
-      await fs.rm(tempDir2, { recursive: true, force: true });
     }
   });
 });
@@ -1523,7 +1456,7 @@ describe('interview manager - dashboard election failure fallback', () => {
       });
     });
 
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const ctx = createMockContext({ directory: tempDir });
     const config = createTestConfig({
       port,
@@ -1555,11 +1488,10 @@ describe('interview manager - dashboard election failure fallback', () => {
       expect(output.parts[0].text).toContain('<interview_state>');
 
       // Verify interview file was created (per-session mode writes markdown)
-      const interviewDir = `${tempDir}/interview`;
+      const interviewDir = `${tempDir}/.local/interview`;
       const files = await fs.readdir(interviewDir);
       expect(files.length).toBe(1);
     } finally {
-      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       tcpServer.close();
     }
   });
@@ -1569,7 +1501,7 @@ describe('computeInterviewMode', () => {
   test('undefined config resolves to per-session defaults', () => {
     expect(computeInterviewMode(undefined)).toEqual({
       dashboardEnabled: false,
-      outputFolder: 'interview',
+      outputFolder: join('.local', 'interview'),
       dashboardPort: DEFAULT_DASHBOARD_PORT,
     });
   });
@@ -1585,7 +1517,7 @@ describe('computeInterviewMode', () => {
       }),
     ).toEqual({
       dashboardEnabled: true,
-      outputFolder: 'interview',
+      outputFolder: join('.local', 'interview'),
       dashboardPort: DEFAULT_DASHBOARD_PORT,
     });
   });
@@ -1601,12 +1533,12 @@ describe('computeInterviewMode', () => {
       }),
     ).toEqual({
       dashboardEnabled: true,
-      outputFolder: 'interview',
+      outputFolder: join('.local', 'interview'),
       dashboardPort: 4321,
     });
   });
 
-  test('a custom output folder is passed through untouched', () => {
+  test('places a custom output folder under .local', () => {
     expect(
       computeInterviewMode({
         maxQuestions: 3,
@@ -1617,7 +1549,7 @@ describe('computeInterviewMode', () => {
       }),
     ).toEqual({
       dashboardEnabled: false,
-      outputFolder: 'specs/interviews',
+      outputFolder: join('.local', 'specs', 'interviews'),
       dashboardPort: DEFAULT_DASHBOARD_PORT,
     });
   });

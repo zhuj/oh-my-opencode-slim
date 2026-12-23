@@ -2,6 +2,7 @@ import type { Server } from 'node:http';
 import type { InterviewConfig, PluginConfig } from '../config';
 import { type DashboardConfig, DEFAULT_DASHBOARD_PORT } from './dashboard';
 import { createDashboardManager } from './dashboard-manager';
+import { DEFAULT_OUTPUT_FOLDER, normalizeOutputFolder } from './document';
 import type { InterviewSessionRuntime } from './runtime';
 import type { createInterviewService } from './service';
 import { createPerSessionInterviewServer } from './session-server';
@@ -19,7 +20,9 @@ export function computeInterviewMode(config: InterviewConfig | undefined): {
   const effectivePort = config?.port ?? 0;
   return {
     dashboardEnabled: config?.dashboard === true || effectivePort > 0,
-    outputFolder: config?.outputFolder ?? 'interview',
+    outputFolder: normalizeOutputFolder(
+      config?.outputFolder ?? DEFAULT_OUTPUT_FOLDER,
+    ),
     dashboardPort: effectivePort > 0 ? effectivePort : DEFAULT_DASHBOARD_PORT,
   };
 }

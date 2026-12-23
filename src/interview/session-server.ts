@@ -1,5 +1,5 @@
-import path from 'node:path';
 import type { InterviewConfig } from '../config';
+import { createInterviewDirectoryPath } from './document';
 import type { InterviewSessionRuntime } from './runtime';
 import { createInterviewServer, createInterviewServerDeps } from './server';
 import { createInterviewService } from './service';
@@ -25,7 +25,10 @@ export function createPerSessionInterviewServer(
   dispose: () => void;
 } {
   const service = createInterviewService(ctx, interviewConfig, { runtime });
-  const resolvedOutputPath = path.join(ctx.directory, outputFolder);
+  const resolvedOutputPath = createInterviewDirectoryPath(
+    ctx.directory,
+    outputFolder,
+  );
   const server = createInterviewServer(
     createInterviewServerDeps(service, resolvedOutputPath, 0),
   );

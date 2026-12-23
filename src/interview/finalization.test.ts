@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import type { InterviewSessionRuntime } from './runtime';
 import { createInterviewService } from './service';
 import type { InterviewMessage } from './types';
@@ -9,25 +9,20 @@ import type { InterviewMessage } from './types';
 describe('interview finalization', () => {
   const tempDirs: string[] = [];
 
-  afterEach(async () => {
-    while (tempDirs.length > 0) {
-      const dir = tempDirs.pop();
-      if (dir) {
-        await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
-      }
+  afterEach(() => {
+    for (const directory of tempDirs.splice(0)) {
+      removeTmpDir(directory);
     }
   });
 
-  async function createTempDir(prefix: string): Promise<string> {
-    const dir = await fs.mkdtemp(prefix);
+  function createTempDir(prefix: string): string {
+    const dir = createTmpDir(prefix);
     tempDirs.push(dir);
     return dir;
   }
 
   test('resumes the same session and idea after a service restart', async () => {
-    const directory = await createTempDir(
-      path.join(os.tmpdir(), 'interview-restart-'),
-    );
+    const directory = createTempDir('interview-restart-');
     const runtime: InterviewSessionRuntime = {
       messages: async () => [],
       notify: async () => {},
@@ -78,9 +73,7 @@ describe('interview finalization', () => {
   });
 
   test('preserves the accepted specification and answers when completing', async () => {
-    const directory = await createTempDir(
-      path.join(os.tmpdir(), 'interview-finalization-'),
-    );
+    const directory = createTempDir('interview-finalization-');
     const messages: InterviewMessage[] = [];
     const continued: string[] = [];
     const runtime: InterviewSessionRuntime = {
@@ -155,14 +148,10 @@ describe('interview finalization', () => {
     expect(
       continued.some((text) => text.includes('finishing the interview')),
     ).toBe(false);
-
-    await fs.rm(directory, { recursive: true, force: true });
   });
 
   test('isolates concurrent interviews with the same slug through finalization', async () => {
-    const directory = await createTempDir(
-      path.join(os.tmpdir(), 'interview-collision-'),
-    );
+    const directory = createTempDir('interview-collision-');
     const scenarios = await Promise.all(
       ['alpha', 'beta'].map(async (label) => {
         const messages: InterviewMessage[] = [];
@@ -275,14 +264,10 @@ describe('interview finalization', () => {
     expect(documents[1]).toContain('A: beta answer');
     expect(documents[1]).not.toContain('beta final specification.');
     expect(documents[1]).not.toContain('alpha');
-
-    await fs.rm(directory, { recursive: true, force: true });
   });
 
   test('concurrent confirm-complete clicks publish one completion notice', async () => {
-    const directory = await createTempDir(
-      path.join(os.tmpdir(), 'interview-finalization-race-'),
-    );
+    const directory = createTempDir('interview-finalization-race-');
     const messages: InterviewMessage[] = [
       { info: { role: 'assistant' }, parts: [{ type: 'text', text: 'Draft' }] },
     ];
@@ -316,14 +301,11 @@ describe('interview finalization', () => {
     ).toHaveLength(1);
     const state = await service.getInterviewState(interviewID as string);
     expect(state.document.match(/status: complete/g)).toHaveLength(1);
-    await fs.rm(directory, { recursive: true, force: true });
   });
 
   test('prevents a second session from resuming the owned document', async () => {
-    const directory = await createTempDir(
-      path.join(os.tmpdir(), 'interview-resume-lock-'),
-    );
-    const documentPath = path.join(directory, 'interview', 'shared.md');
+    const directory = createTempDir('interview-resume-lock-');
+    const documentPath = path.join(directory, '.local/interview', 'shared.md');
     await fs.mkdir(path.dirname(documentPath), { recursive: true });
     await fs.writeFile(
       documentPath,
@@ -411,15 +393,11 @@ describe('interview finalization', () => {
       'sessionID: ses_two',
     );
     expect(await fs.readFile(documentPath, 'utf8')).toContain('Draft.');
-
-    await fs.rm(directory, { recursive: true, force: true });
   });
 
   test('allows the owning session to resume through another service instance', async () => {
-    const directory = await createTempDir(
-      path.join(os.tmpdir(), 'interview-owner-resume-'),
-    );
-    const documentPath = path.join(directory, 'interview', 'owned.md');
+    const directory = createTempDir('interview-owner-resume-');
+    const documentPath = path.join(directory, '.local/interview', 'owned.md');
     await fs.mkdir(path.dirname(documentPath), { recursive: true });
     await fs.writeFile(
       documentPath,
@@ -463,7 +441,5 @@ describe('interview finalization', () => {
     expect(await fs.readFile(documentPath, 'utf8')).toContain(
       'sessionID: same-session',
     );
-
-    await fs.rm(directory, { recursive: true, force: true });
   });
 });

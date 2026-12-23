@@ -1,9 +1,9 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { afterEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'node:fs/promises';
 import { createServer } from 'node:http';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { InterviewConfigSchema } from '../config/schema';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import { INTERNAL_INITIATOR_METADATA_KEY } from '../utils';
 import { TOOL_FALLBACK_HINT } from './prompts';
 import { createInterviewServer } from './server';
@@ -16,10 +16,20 @@ import { createMockContext } from './test-runtime';
 import type { InterviewAnswer } from './types';
 import { renderInterviewPage } from './ui';
 
-/** Unique temp dir under the platform tmpdir (cross-platform). */
-async function makeTempDir(prefix = 'interview-test-'): Promise<string> {
-  return fs.mkdtemp(path.join(os.tmpdir(), prefix));
+const tempDirs = new Set<string>();
+
+function makeTempDir(prefix = 'interview-test-'): string {
+  const directory = createTmpDir(prefix);
+  tempDirs.add(directory);
+  return directory;
 }
+
+afterEach(() => {
+  for (const directory of tempDirs) {
+    removeTmpDir(directory);
+  }
+  tempDirs.clear();
+});
 
 type PromptMock = ReturnType<typeof createMockContext>['runtime']['notify'];
 function getPromptTexts(promptMock: PromptMock): string[] {
@@ -91,49 +101,43 @@ function createRuntimeEnv(
 
 describe('interview service', () => {
   test('reads new state after older messages are compacted', async () => {
-    const tempDir = await makeTempDir();
+    const tempDir = makeTempDir();
     const id = (counter: string) => `msg_00000000000${counter}AAAAAAAAAAAAAA`;
     const messages = ['1', '2', '3'].map((counter) => ({
       info: { role: 'user', id: id(counter) },
       parts: [{ type: 'text', text: 'Earlier message' }],
     }));
-    try {
-      const service = createInterviewService(
-        createMockContext({ directory: tempDir, messagesData: messages }),
-        { printState: true },
-      );
-      service.setBaseUrlResolver(async () => 'http://localhost:9999');
-      await service.handleCommandExecuteBefore(
+    const service = createInterviewService(
+      createMockContext({ directory: tempDir, messagesData: messages }),
+      { printState: true },
+    );
+    service.setBaseUrlResolver(async () => 'http://localhost:9999');
+    await service.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'ses-compacted',
+        arguments: 'Compacted interview',
+      },
+      { parts: [] },
+    );
+    messages.splice(0, 2);
+    messages.push({
+      info: { role: 'assistant', id: id('4') },
+      parts: [
         {
-          command: 'interview',
-          sessionID: 'ses-compacted',
-          arguments: 'Compacted interview',
+          type: 'text',
+          text: '<interview_state>{"summary":"New specification","questions":[{"id":"q-1","question":"Which platform?","options":[]}]}</interview_state>',
         },
-        { parts: [] },
-      );
-      messages.splice(0, 2);
-      messages.push({
-        info: { role: 'assistant', id: id('4') },
-        parts: [
-          {
-            type: 'text',
-            text: '<interview_state>{"summary":"New specification","questions":[{"id":"q-1","question":"Which platform?","options":[]}]}</interview_state>',
-          },
-        ],
-      });
-      const interviewId = service.getActiveInterviewId(
-        'ses-compacted',
-      ) as string;
-      expect(
-        (await service.getInterviewState(interviewId)).questions[0]?.question,
-      ).toBe('Which platform?');
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+      ],
+    });
+    const interviewId = service.getActiveInterviewId('ses-compacted') as string;
+    expect(
+      (await service.getInterviewState(interviewId)).questions[0]?.question,
+    ).toBe('Which platform?');
   });
   describe('/interview <idea> command', () => {
     test('creates interview and sends kickoff prompt with UI notification', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
       const service = createInterviewService(ctx);
       // Set up base URL resolver to avoid server error
@@ -174,13 +178,10 @@ describe('interview service', () => {
       expect(promptTexts.some((text) => text.includes('/interview/'))).toBe(
         true,
       );
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('renames session with interview title on creation', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
       const service = createInterviewService(ctx);
       service.setBaseUrlResolver(async () => 'http://localhost:9999');
@@ -200,12 +201,10 @@ describe('interview service', () => {
         'session-rename',
         'Interview: build a task manager',
       );
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('truncates session title to 50 chars with ellipsis', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
       const service = createInterviewService(ctx);
       service.setBaseUrlResolver(async () => 'http://localhost:9999');
@@ -224,12 +223,10 @@ describe('interview service', () => {
       const title = ctx.runtime.rename.mock.calls[0][1];
       expect(title.length).toBe(50);
       expect(title.endsWith('…')).toBe(true);
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('creates markdown file with readable unique filename', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const service = createInterviewService(ctx);
@@ -246,7 +243,7 @@ describe('interview service', () => {
       );
 
       // Check that interview directory and file were created
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       const files = await fs.readdir(interviewDir);
       expect(files.length).toBe(1);
       // The readable slug is followed by a UUID so concurrent interviews
@@ -263,15 +260,12 @@ describe('interview service', () => {
       expect(content).toContain('# Test Idea');
       expect(content).toContain('## Current spec');
       expect(content).toContain('## Q&A history');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('answer submission', () => {
     test('appends only Q/A history to markdown document', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with empty messages, then add questions after interview creation
       const messagesData: Array<{
@@ -318,7 +312,7 @@ describe('interview service', () => {
       await service.submitAnswers(requiredInterviewId, answers);
 
       // Read the markdown file
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       const files = await fs.readdir(interviewDir);
       const content = await fs.readFile(
         path.join(interviewDir, files[0]),
@@ -332,13 +326,10 @@ describe('interview service', () => {
 
       // Verify the Current spec section exists (even if empty after submission)
       expect(content).toContain('## Current spec');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('preserves existing history when appending new answers', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with messages that include one answered question and one pending
       const messagesData: Array<{
@@ -409,7 +400,7 @@ describe('interview service', () => {
       ]);
 
       // Read file after submission
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       const files = await fs.readdir(interviewDir);
       const content = await fs.readFile(
         path.join(interviewDir, files[0]),
@@ -419,13 +410,10 @@ describe('interview service', () => {
       // Verify Q/A is in history
       expect(content).toContain('Q: What color?');
       expect(content).toContain('A: Blue');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('replaces placeholder history on first answer submission', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       const messagesData: Array<{
         info?: { role: string };
@@ -467,7 +455,7 @@ describe('interview service', () => {
         { questionId: 'q-1', answer: 'Web' },
       ]);
 
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       const files = await fs.readdir(interviewDir);
       const content = await fs.readFile(
         path.join(interviewDir, files[0]),
@@ -476,12 +464,10 @@ describe('interview service', () => {
 
       expect(content).not.toContain('## Q&A history\n\nNo answers yet.\n\nQ:');
       expect(content).toContain('## Q&A history\n\nQ: What platform?\nA: Web');
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('rejects concurrent submission when first request holds busy lock', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with empty messages
       const messagesData: Array<{
@@ -550,13 +536,10 @@ describe('interview service', () => {
 
       // Wait for first submission to complete (it will succeed after 200ms delay)
       await firstSubmissionPromise;
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('busy lock released when validation fails after lock acquired', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with empty messages
       const messagesData: Array<{
@@ -610,13 +593,10 @@ describe('interview service', () => {
           { questionId: 'q-1', answer: 'Web' },
         ]),
       ).resolves.toBeUndefined();
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('busy lock released when no active questions validation fails', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with empty messages (no questions)
       const messagesData: Array<{
@@ -666,15 +646,12 @@ describe('interview service', () => {
       // Verify state is not busy after the failed submission
       const state = await service.getInterviewState(requiredInterviewId);
       expect(state.isBusy).toBe(false);
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('session interview lifecycle', () => {
     test('starting /interview with different idea creates fresh interview', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const service = createInterviewService(ctx);
@@ -713,13 +690,10 @@ describe('interview service', () => {
       const state2 = await service.getInterviewState(requiredInterviewId2);
       expect(state2.interview.idea).toBe('Idea Two');
       expect(state2.interview.status).toBe('active');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('polling an abandoned interview cannot sync or alter the new interview', async () => {
-      const tempDir = await makeTempDir('interview-poll-abandoned-');
+      const tempDir = makeTempDir('interview-poll-abandoned-');
       const ctx = createMockContext({ directory: tempDir });
       const service = createInterviewService(ctx);
       service.setBaseUrlResolver(async () => 'http://localhost:9999');
@@ -766,12 +740,10 @@ describe('interview service', () => {
       expect((await service.getInterviewState(interviewB)).document).toContain(
         'B state',
       );
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('/interview with no idea and no active interview asks for idea', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const service = createInterviewService(ctx);
@@ -785,12 +757,10 @@ describe('interview service', () => {
 
       expect(output.parts).toHaveLength(1);
       expect(output.parts[0].text).toContain('Ask them for the product idea');
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('/interview reopen instruction includes the tool fallback hint in non-printState mode', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const service = createInterviewService(ctx);
@@ -820,12 +790,10 @@ describe('interview service', () => {
       expect(reopenedInstruction).toContain(TOOL_FALLBACK_HINT);
       expect(reopenedInstruction).toContain('unified diff');
       expect(reopenedInstruction).toContain('patch');
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('no-arg reopen includes the printed-state contract in printState mode', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
       const service = createInterviewService(ctx, { printState: true });
       service.setBaseUrlResolver(async () => 'http://localhost:9999');
@@ -845,12 +813,10 @@ describe('interview service', () => {
       expect(text).toContain('unified diff');
       expect(text).toContain('<interview_state>');
       expect(text).toContain('machine-readable block');
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('reusing same idea in same session returns existing interview', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const service = createInterviewService(ctx);
@@ -894,13 +860,10 @@ describe('interview service', () => {
       expect(extractOutputText(output2)).not.toContain(
         'Initial idea: Same Idea',
       );
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('reopening completed interviews clears completion for every command form', async () => {
-      const tempDir = await makeTempDir('interview-reopen-complete-');
+      const tempDir = makeTempDir('interview-reopen-complete-');
       const messagesData = [
         {
           info: { role: 'assistant' },
@@ -948,12 +911,10 @@ describe('interview service', () => {
       await reopenAndAssert('Reopen complete');
       await completeAndRead();
       await reopenAndAssert(documentPath);
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('session.deleted event marks interview as abandoned', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const service = createInterviewService(ctx);
@@ -985,15 +946,12 @@ describe('interview service', () => {
       // Interview should now be abandoned
       const stateAfter = await service.getInterviewState(requiredInterviewId);
       expect(stateAfter.interview.status).toBe('abandoned');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('session status handling', () => {
     test('session.status busy marks interview as awaiting-agent', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with no questions (awaiting-agent state)
       const messagesData: Array<{
@@ -1046,15 +1004,12 @@ describe('interview service', () => {
       const stateAfter = await service.getInterviewState(requiredInterviewId);
       expect(stateAfter.mode).toBe('awaiting-agent');
       expect(stateAfter.isBusy).toBe(true);
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('configurable output folder', () => {
     test('creates interview in configured output folder', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Create service with custom output folder config
@@ -1076,7 +1031,7 @@ describe('interview service', () => {
       );
 
       // Check that file was created in custom folder
-      const customDir = path.join(tempDir, 'custom-interviews');
+      const customDir = path.join(tempDir, '.local', 'custom-interviews');
       const files = await fs.readdir(customDir);
       expect(files.length).toBe(1);
       expect(files[0]).toMatch(/^custom-folder-idea-[0-9a-f-]+\.md$/);
@@ -1086,13 +1041,10 @@ describe('interview service', () => {
       const requiredInterviewId = requireInterviewId(interviewId);
       const state = await service.getInterviewState(requiredInterviewId);
       expect(state.markdownPath).toContain('custom-interviews');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('handles nested output folder paths', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Create service with nested output folder path
@@ -1114,52 +1066,43 @@ describe('interview service', () => {
       );
 
       // Check that file was created in nested folder
-      const nestedDir = path.join(tempDir, 'docs', 'interviews');
+      const nestedDir = path.join(tempDir, '.local', 'docs', 'interviews');
       const files = await fs.readdir(nestedDir);
       expect(files.length).toBe(1);
       expect(files[0]).toMatch(/^nested-path-idea-[0-9a-f-]+\.md$/);
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('resuming with existing markdown file', () => {
     test('does not claim an unrelated markdown file', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const documentPath = path.join(tempDir, 'README.md');
       const original = '# Project\n\nProject documentation.\n';
       await fs.writeFile(documentPath, original);
-      try {
-        const service = createInterviewService(
-          createMockContext({ directory: tempDir }),
-        );
-        service.setBaseUrlResolver(async () => 'http://localhost:9999');
-        const output = { parts: [] as Array<{ type: string; text?: string }> };
-        await service.handleCommandExecuteBefore(
-          {
-            command: 'interview',
-            sessionID: 'session-readme',
-            arguments: 'README.md',
-          },
-          output,
-        );
-        expect(await fs.readFile(documentPath, 'utf8')).toBe(original);
-        expect(service.getActiveInterviewId('session-readme')).toBeNull();
-        expect(extractOutputText(output)).toContain(
-          'not an interview document',
-        );
-      } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-      }
+      const service = createInterviewService(
+        createMockContext({ directory: tempDir }),
+      );
+      service.setBaseUrlResolver(async () => 'http://localhost:9999');
+      const output = { parts: [] as Array<{ type: string; text?: string }> };
+      await service.handleCommandExecuteBefore(
+        {
+          command: 'interview',
+          sessionID: 'session-readme',
+          arguments: 'README.md',
+        },
+        output,
+      );
+      expect(await fs.readFile(documentPath, 'utf8')).toBe(original);
+      expect(service.getActiveInterviewId('session-readme')).toBeNull();
+      expect(extractOutputText(output)).toContain('not an interview document');
     });
 
     test('resumes existing file and sends resume prompt instead of kickoff', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Pre-create an existing interview file
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       const existingFilePath = path.join(interviewDir, 'existing-idea.md');
       await fs.writeFile(
@@ -1185,20 +1128,19 @@ describe('interview service', () => {
       const outputText = extractOutputText(output);
       expect(outputText).toContain('Resume the interview');
       expect(outputText).toContain('Existing Idea');
-      expect(outputText).toContain('interview/existing-idea.md');
+      expect(outputText).toContain(
+        path.join('.local', 'interview', 'existing-idea.md'),
+      );
       expect(outputText).not.toContain('Existing spec content');
       expect(outputText).not.toContain('Q: What platform?');
       expect(outputText).not.toContain(
         'You are running an interview q&a session',
       );
       expect(outputText).not.toContain('Initial idea:');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
-    test('resumes by full relative path to existing file', async () => {
-      const tempDir = await makeTempDir();
+    test('resumes an explicit legacy path without relocating the file', async () => {
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Pre-create an existing interview file in custom location
@@ -1228,17 +1170,20 @@ describe('interview service', () => {
       const outputText = extractOutputText(output);
       expect(outputText).toContain('Resume the interview');
       expect(outputText).toContain('My Project');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
+      expect(await fs.readFile(existingFilePath, 'utf8')).toContain(
+        'sessionID: session-resume-path',
+      );
+      await expect(
+        fs.stat(path.join(tempDir, '.local', 'interview', 'my-project.md')),
+      ).rejects.toThrow();
     });
 
     test('reuses same file when resuming multiple times', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Pre-create an existing interview file
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       const existingFilePath = path.join(interviewDir, 'reusable.md');
       await fs.writeFile(
@@ -1285,15 +1230,12 @@ describe('interview service', () => {
       );
       expect(state1.markdownPath).toBe(state2.markdownPath);
       expect(state1.markdownPath).toContain('reusable.md');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('configurable maxQuestions', () => {
     test('kickoff prompt references configured maxQuestions count', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Create service with custom maxQuestions
@@ -1318,17 +1260,14 @@ describe('interview service', () => {
       expect(outputText).toContain('at most 5 questions');
       expect(outputText).toContain('Return 0 to 5 questions');
       expect(outputText).toContain('Do not ask more than 5 questions');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('resume prompt references configured maxQuestions count', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Pre-create an existing file to trigger resume
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       await fs.writeFile(
         path.join(interviewDir, 'resume-max.md'),
@@ -1356,13 +1295,10 @@ describe('interview service', () => {
 
       const outputText = extractOutputText(output);
       expect(outputText).toContain('up to 3 at a time');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('state exposes at most configured maxQuestions questions', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with empty messages
       const messagesData: Array<{
@@ -1412,13 +1348,10 @@ describe('interview service', () => {
       const state = await service.getInterviewState(requiredInterviewId);
       expect(state.questions.length).toBeLessThanOrEqual(2);
       expect(state.questions.length).toBe(2);
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('answer prompt references configured maxQuestions count', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with empty messages
       const messagesData: Array<{
@@ -1474,15 +1407,12 @@ describe('interview service', () => {
       // Answer prompt should reference the configured maxQuestions
       const lastPromptText = getPromptTexts(ctx.runtime.continue).join('\n');
       expect(lastPromptText).toContain('Return 0 to 4 questions');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('agent-provided title', () => {
     test('keeps path stable and stores assistant title in markdown', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       // Start with empty messages
       const messagesData: Array<{
@@ -1510,7 +1440,7 @@ describe('interview service', () => {
       );
 
       // Initial file should use slugified user input
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       let files = await fs.readdir(interviewDir);
       expect(files.length).toBe(1);
       expect(files[0]).toMatch(
@@ -1544,13 +1474,10 @@ describe('interview service', () => {
         /my-great-app-idea-with-long-description-[0-9a-f-]+\.md$/,
       );
       expect(state.document).toContain('# task-manager');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('keeps original filename when assistant omits title', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       const messagesData: Array<{
         info?: { role: string };
@@ -1575,7 +1502,7 @@ describe('interview service', () => {
         output,
       );
 
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       let files = await fs.readdir(interviewDir);
       expect(files[0]).toMatch(/^simple-idea-[0-9a-f-]+\.md$/);
 
@@ -1599,13 +1526,10 @@ describe('interview service', () => {
       files = await fs.readdir(interviewDir);
       expect(files[0]).toMatch(/^simple-idea-[0-9a-f-]+\.md$/);
       expect(state.markdownPath).toMatch(/simple-idea-[0-9a-f-]+\.md$/);
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('keeps shared path when title matches another file', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
 
       const messagesData: Array<{
         info?: { role: string };
@@ -1618,7 +1542,7 @@ describe('interview service', () => {
       });
 
       // Pre-create a file with the target name
-      const interviewDir = path.join(tempDir, 'interview');
+      const interviewDir = path.join(tempDir, '.local', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       await fs.writeFile(
         path.join(interviewDir, 'target-name.md'),
@@ -1672,15 +1596,12 @@ describe('interview service', () => {
       expect(
         await fs.readFile(path.join(interviewDir, 'target-name.md'), 'utf8'),
       ).toContain('Existing.');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 
   describe('autoOpenBrowser config', () => {
     test('does not open a browser during automated test runtimes', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const { service, openBrowserMock } = createTestService(
@@ -1710,12 +1631,10 @@ describe('interview service', () => {
       );
 
       expect(openBrowserMock).not.toHaveBeenCalled();
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('does not open a browser in CI even when auto-open is enabled', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const { service, openBrowserMock } = createTestService(
@@ -1744,12 +1663,10 @@ describe('interview service', () => {
       );
 
       expect(openBrowserMock).not.toHaveBeenCalled();
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('uses injected browser opener instead of opening a real browser in tests', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const { service, openBrowserMock } = createTestService(
@@ -1779,12 +1696,10 @@ describe('interview service', () => {
       );
 
       expect(openBrowserMock).toHaveBeenCalledTimes(1);
-
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
 
     test('kickoff prompt includes title field guidance', async () => {
-      const tempDir = await makeTempDir();
+      const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       const service = createInterviewService(ctx, {
@@ -1807,9 +1722,6 @@ describe('interview service', () => {
       const outputText = extractOutputText(output);
       expect(outputText).toContain('"title":');
       expect(outputText).toContain('concise-kebab-case-title-for-filename');
-
-      // Cleanup
-      await fs.rm(tempDir, { recursive: true, force: true });
     });
   });
 });
@@ -2077,163 +1989,147 @@ describe('interview service abandoned-record retention', () => {
   }
 
   test('evicts oldest abandoned records once the retention cap is exceeded', async () => {
-    const tempDir = await makeTempDir();
-    try {
-      const ctx = createMockContext({ directory: tempDir });
-      const service = createInterviewService(ctx);
-      service.setBaseUrlResolver(async () => 'http://localhost:9999');
+    const tempDir = makeTempDir();
+    const ctx = createMockContext({ directory: tempDir });
+    const service = createInterviewService(ctx);
+    service.setBaseUrlResolver(async () => 'http://localhost:9999');
 
-      const ids: string[] = [];
-      for (let i = 0; i < RETENTION_CAP + 2; i++) {
-        ids.push(await createInterviewOnSession(service, ctx, i));
-        // Deleting the session abandons the interview, triggering pruning.
-        await service.handleEvent({
-          event: {
-            type: 'session.deleted',
-            properties: { sessionID: `session-${i}` },
-          },
-        });
-      }
-
-      // The two oldest abandoned records are evicted from the registry.
-      await expect(service.getInterviewState(ids[0])).rejects.toThrow(
-        'Interview not found',
-      );
-      await expect(service.getInterviewState(ids[1])).rejects.toThrow(
-        'Interview not found',
-      );
-
-      // The most recent abandoned record is retained and still renders.
-      const retained = await service.getInterviewState(ids[ids.length - 1]);
-      expect(retained.mode).toBe('abandoned');
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
+    const ids: string[] = [];
+    for (let i = 0; i < RETENTION_CAP + 2; i++) {
+      ids.push(await createInterviewOnSession(service, ctx, i));
+      // Deleting the session abandons the interview, triggering pruning.
+      await service.handleEvent({
+        event: {
+          type: 'session.deleted',
+          properties: { sessionID: `session-${i}` },
+        },
+      });
     }
+
+    // The two oldest abandoned records are evicted from the registry.
+    await expect(service.getInterviewState(ids[0])).rejects.toThrow(
+      'Interview not found',
+    );
+    await expect(service.getInterviewState(ids[1])).rejects.toThrow(
+      'Interview not found',
+    );
+
+    // The most recent abandoned record is retained and still renders.
+    const retained = await service.getInterviewState(ids[ids.length - 1]);
+    expect(retained.mode).toBe('abandoned');
   });
 
   test('prunes by abandonment order instead of creation order', async () => {
-    const tempDir = await makeTempDir();
-    try {
-      const ctx = createMockContext({ directory: tempDir });
-      const service = createInterviewService(ctx);
-      service.setBaseUrlResolver(async () => 'http://localhost:9999');
+    const tempDir = makeTempDir();
+    const ctx = createMockContext({ directory: tempDir });
+    const service = createInterviewService(ctx);
+    service.setBaseUrlResolver(async () => 'http://localhost:9999');
 
-      const oldActiveId = await createInterviewOnSession(service, ctx, 0);
-      const abandonedIds: string[] = [];
+    const oldActiveId = await createInterviewOnSession(service, ctx, 0);
+    const abandonedIds: string[] = [];
 
-      for (let i = 1; i <= RETENTION_CAP; i++) {
-        const id = await createInterviewOnSession(service, ctx, i);
-        abandonedIds.push(id);
-        await service.handleEvent({
-          event: {
-            type: 'session.deleted',
-            properties: { sessionID: `session-${i}` },
-          },
-        });
-      }
-
-      // Abandoning the old active interview after the cap is full should retain
-      // that newly abandoned record and prune the earliest previously abandoned
-      // record. Its older createdAt must not make it the eviction candidate.
+    for (let i = 1; i <= RETENTION_CAP; i++) {
+      const id = await createInterviewOnSession(service, ctx, i);
+      abandonedIds.push(id);
       await service.handleEvent({
         event: {
           type: 'session.deleted',
-          properties: { sessionID: 'session-0' },
+          properties: { sessionID: `session-${i}` },
         },
       });
-
-      await expect(service.getInterviewState(abandonedIds[0])).rejects.toThrow(
-        'Interview not found',
-      );
-
-      const oldActiveState = await service.getInterviewState(oldActiveId);
-      expect(oldActiveState.mode).toBe('abandoned');
-
-      const latestPreviouslyAbandoned = await service.getInterviewState(
-        abandonedIds[abandonedIds.length - 1],
-      );
-      expect(latestPreviouslyAbandoned.mode).toBe('abandoned');
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
     }
+
+    // Abandoning the old active interview after the cap is full should retain
+    // that newly abandoned record and prune the earliest previously abandoned
+    // record. Its older createdAt must not make it the eviction candidate.
+    await service.handleEvent({
+      event: {
+        type: 'session.deleted',
+        properties: { sessionID: 'session-0' },
+      },
+    });
+
+    await expect(service.getInterviewState(abandonedIds[0])).rejects.toThrow(
+      'Interview not found',
+    );
+
+    const oldActiveState = await service.getInterviewState(oldActiveId);
+    expect(oldActiveState.mode).toBe('abandoned');
+
+    const latestPreviouslyAbandoned = await service.getInterviewState(
+      abandonedIds[abandonedIds.length - 1],
+    );
+    expect(latestPreviouslyAbandoned.mode).toBe('abandoned');
   });
 
   test('retains abandoned records that stay within the cap', async () => {
-    const tempDir = await makeTempDir();
-    try {
-      const ctx = createMockContext({ directory: tempDir });
-      const service = createInterviewService(ctx);
-      service.setBaseUrlResolver(async () => 'http://localhost:9999');
+    const tempDir = makeTempDir();
+    const ctx = createMockContext({ directory: tempDir });
+    const service = createInterviewService(ctx);
+    service.setBaseUrlResolver(async () => 'http://localhost:9999');
 
-      const id = await createInterviewOnSession(service, ctx, 0);
-      await service.handleEvent({
-        event: {
-          type: 'session.deleted',
-          properties: { sessionID: 'session-0' },
-        },
-      });
+    const id = await createInterviewOnSession(service, ctx, 0);
+    await service.handleEvent({
+      event: {
+        type: 'session.deleted',
+        properties: { sessionID: 'session-0' },
+      },
+    });
 
-      // Below the cap, the abandoned record is kept so an open tab can still
-      // render its final state.
-      const state = await service.getInterviewState(id);
-      expect(state.mode).toBe('abandoned');
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+    // Below the cap, the abandoned record is kept so an open tab can still
+    // render its final state.
+    const state = await service.getInterviewState(id);
+    expect(state.mode).toBe('abandoned');
   });
 });
 
 describe('interview service empty-transcript belt (v2 retention loss)', () => {
   test('an active interview with an empty whole-transcript read stays awaiting-agent', async () => {
-    const tempDir = await makeTempDir();
-    try {
-      const ctx = createMockContext({ directory: tempDir });
-      const service = createInterviewService(ctx, undefined, {
-        // The bridge may evict a live interview’s transcript.
-        runtime: {
-          messages: async () => [],
-          notify: async () => {},
-          continue: async () => {},
-          rename: async () => {},
-        },
-      });
-      service.setBaseUrlResolver(async () => 'http://localhost:9999');
+    const tempDir = makeTempDir();
+    const ctx = createMockContext({ directory: tempDir });
+    const service = createInterviewService(ctx, undefined, {
+      // The bridge may evict a live interview’s transcript.
+      runtime: {
+        messages: async () => [],
+        notify: async () => {},
+        continue: async () => {},
+        rename: async () => {},
+      },
+    });
+    service.setBaseUrlResolver(async () => 'http://localhost:9999');
 
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
-      await service.handleCommandExecuteBefore(
-        {
-          command: 'interview',
+    const output = { parts: [] as Array<{ type: string; text?: string }> };
+    await service.handleCommandExecuteBefore(
+      {
+        command: 'interview',
+        sessionID: 'ses_evicted',
+        arguments: 'eviction belt idea',
+      },
+      output,
+    );
+    const interviewId = service.getActiveInterviewId('ses_evicted');
+    expect(interviewId).not.toBeNull();
+
+    // Idle + no parsed state: without the belt this computed 'completed'
+    // even though the whole-transcript read was empty — the answer form
+    // vanished for a live interview (PR #1171).
+    await service.handleEvent({
+      event: {
+        type: 'session.status',
+        properties: {
           sessionID: 'ses_evicted',
-          arguments: 'eviction belt idea',
+          status: { type: 'idle' },
         },
-        output,
-      );
-      const interviewId = service.getActiveInterviewId('ses_evicted');
-      expect(interviewId).not.toBeNull();
-
-      // Idle + no parsed state: without the belt this computed 'completed'
-      // even though the whole-transcript read was empty — the answer form
-      // vanished for a live interview (PR #1171).
-      await service.handleEvent({
-        event: {
-          type: 'session.status',
-          properties: {
-            sessionID: 'ses_evicted',
-            status: { type: 'idle' },
-          },
-        },
-      });
-      const state = await service.getInterviewState(interviewId as string);
-      expect(state.mode).toBe('awaiting-agent');
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+      },
+    });
+    const state = await service.getInterviewState(interviewId as string);
+    expect(state.mode).toBe('awaiting-agent');
   });
 });
 
 describe('spec patch contract', () => {
   test('applies a later patch and sends one repair when a hunk misses', async () => {
-    const tempDir = await makeTempDir('interview-patch-contract-');
+    const tempDir = makeTempDir('interview-patch-contract-');
     const messagesData: Array<{
       info?: { role: string };
       parts?: Array<{ type: string; text?: string }>;
@@ -2325,12 +2221,10 @@ describe('spec patch contract', () => {
     expect(ctx.runtime.continue).toHaveBeenCalledTimes(1);
     const again = await service.getInterviewState(interviewId);
     expect(again.lastParseError).toBe('The spec patch did not apply.');
-
-    await fs.rm(tempDir, { recursive: true, force: true });
   });
 
   test('does not repair when the same turn is polled again', async () => {
-    const tempDir = await makeTempDir('interview-patch-cursor-');
+    const tempDir = makeTempDir('interview-patch-cursor-');
     const messagesData: Array<{
       info?: { role: string };
       parts?: Array<{ type: string; text?: string }>;
@@ -2399,14 +2293,12 @@ describe('spec patch contract', () => {
     await restarted.getInterviewState(restartedId as string);
     expect(ctx.runtime.continue).toHaveBeenCalledTimes(0);
     expect(await fs.readFile(filePath, 'utf8')).toBe(written);
-
-    await fs.rm(tempDir, { recursive: true, force: true });
   });
 });
 
 describe('/implement', () => {
   test('refuses while the interview still has open questions', async () => {
-    const tempDir = await makeTempDir('interview-implement-open-');
+    const tempDir = makeTempDir('interview-implement-open-');
     const messagesData: Array<{
       info?: { role: string };
       parts?: Array<{ type: string; text?: string }>;
@@ -2447,11 +2339,10 @@ describe('/implement', () => {
     expect(text).not.toContain('Implement the markdown');
     expect(text).not.toContain('Unique open spec sentence.');
     expect(ctx.runtime.continue.mock.calls.length).toBe(before);
-    await fs.rm(tempDir, { recursive: true, force: true });
   });
 
   test('names the completed file without pasting the spec', async () => {
-    const tempDir = await makeTempDir('interview-implement-done-');
+    const tempDir = makeTempDir('interview-implement-done-');
     const messagesData: Array<{
       info?: { role: string };
       parts?: Array<{ type: string; text?: string }>;
@@ -2488,15 +2379,14 @@ describe('/implement', () => {
     );
     const text = extractOutputText(output);
     expect(text).toContain('Implement the markdown');
-    expect(text).toContain('interview/');
+    expect(text).toContain(`${path.join('.local', 'interview')}${path.sep}`);
     expect(text).not.toContain('A unique finished specification sentence.');
     expect(text).not.toContain('<interview_state>');
-    await fs.rm(tempDir, { recursive: true, force: true });
   });
 
   test('uses the newest completed file after a restart', async () => {
-    const tempDir = await makeTempDir('interview-implement-restart-');
-    const interviewDir = path.join(tempDir, 'interview');
+    const tempDir = makeTempDir('interview-implement-restart-');
+    const interviewDir = path.join(tempDir, '.local', 'interview');
     await fs.mkdir(interviewDir, { recursive: true });
     const older = path.join(interviewDir, 'older.md');
     const newer = path.join(interviewDir, 'newer-plan.md');
@@ -2517,10 +2407,9 @@ describe('/implement', () => {
       output,
     );
     const text = extractOutputText(output);
-    expect(text).toContain('interview/newer-plan.md');
+    expect(text).toContain(path.join('.local', 'interview', 'newer-plan.md'));
     expect(text).toContain('Implement the markdown');
     expect(text).not.toContain('Newer plan body sentence.');
     expect(text).not.toContain('Older plan body sentence.');
-    await fs.rm(tempDir, { recursive: true, force: true });
   });
 });
