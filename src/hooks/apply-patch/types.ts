@@ -55,6 +55,7 @@ export type ResolvedChunk = {
 
 export type RescueResult =
   | { kind: 'miss' }
+  | { kind: 'budget_exceeded' }
   | { kind: 'ambiguous'; phase: 'prefix_suffix' | 'lcs' }
   | { kind: 'match'; hit: MatchHit; edges?: [number, number] };
 

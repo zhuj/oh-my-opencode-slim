@@ -110,6 +110,11 @@ export function locateChunk(
       `${phase} rescue was ambiguous in ${file}:\n${old_lines.join('\n')}`,
     );
   }
+  if (rescue.kind === 'budget_exceeded') {
+    throw new Error(
+      `Prefix/suffix rescue exceeded its comparison budget in ${file}`,
+    );
+  }
   if (rescue.kind === 'match')
     return buildResolvedChunk(lines, rescue.hit, true, rescue.edges);
 

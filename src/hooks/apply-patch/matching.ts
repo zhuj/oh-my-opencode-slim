@@ -39,27 +39,110 @@ const normalizeRescue = (line: string) => normalizeUnicode(line.trim());
 const MAX_LCS_CHUNK_LINES = 48;
 const MAX_LCS_CANDIDATES = 64;
 
-// Native prefers exact, trim-end, trim, then unicode-trim matches across the
-// entire file (not the first position that matches any level).
-function tryMatch(
+type NormalizeLine = (line: string) => string;
+const LEVELS = [
+  undefined,
+  (line: string) => line.trimEnd(),
+  (line: string) => line.trim(),
+  (line: string) => normalizeUnicode(line.trim(), false),
+] as const;
+
+type NormalizedLines = { source: string[]; values: string[] };
+const NORMALIZED_LINES = new WeakMap<
+  string[],
+  Map<NormalizeLine, NormalizedLines>
+>();
+const normalizeEdgeLine = (line: string) => normalizeUnicode(line.trimEnd());
+
+function normalizedLines(
+  lines: string[],
+  norm: NormalizeLine,
+  start = 0,
+): string[] {
+  let levels = NORMALIZED_LINES.get(lines);
+  if (!levels) {
+    levels = new Map();
+    NORMALIZED_LINES.set(lines, levels);
+  }
+  let cached = levels.get(norm);
+  if (!cached) {
+    cached = { source: [], values: [] };
+    levels.set(norm, cached);
+  }
+  // Callers splice and replace lines between chunks. Identity alone is unsafe;
+  // validate the examined suffix, only re-normalizing changed contents.
+  const length = lines.length;
+  for (let index = start; index < length; index += 1) {
+    const line = lines[index];
+    if (cached.source[index] !== line) {
+      cached.values[index] = norm(line);
+      cached.source[index] = line;
+    }
+  }
+  cached.source.length = length;
+  cached.values.length = length;
+  return cached.values;
+}
+
+// KMP preserves overlapping occurrences without re-scanning repeated prefixes.
+function* patternHits(
+  lines: string[],
+  pattern: string[],
+  start: number,
+): Generator<number, void> {
+  const fallback = Array<number>(pattern.length).fill(0);
+  for (let index = 1, matched = 0; index < pattern.length; index += 1) {
+    while (matched > 0 && pattern[index] !== pattern[matched]) {
+      matched = fallback[matched - 1];
+    }
+    if (pattern[index] === pattern[matched]) matched += 1;
+    fallback[index] = matched;
+  }
+  const length = lines.length;
+  for (let index = start, matched = 0; index < length; index += 1) {
+    const line = lines[index];
+    while (matched > 0 && line !== pattern[matched]) {
+      matched = fallback[matched - 1];
+    }
+    if (line === pattern[matched]) matched += 1;
+    if (matched === pattern.length) {
+      yield index - pattern.length + 1;
+      matched = fallback[matched - 1];
+    }
+  }
+}
+
+// Native EOF only examines the final window. For other matches, scan once
+// per priority level, preserving overlapping occurrences for rescue.
+function* matchingIndices(
   lines: string[],
   pattern: string[],
   start: number,
   eof: boolean,
-  norm: (line: string) => string,
-): number | undefined {
-  const at = (index: number) => {
-    for (let offset = 0; offset < pattern.length; offset += 1) {
-      if (norm(lines[index + offset]) !== pattern[offset]) return false;
-    }
-    return true;
-  };
+  norm?: NormalizeLine,
+): Generator<number, void> {
   const last = lines.length - pattern.length;
-  if (eof) return last >= start && at(last) ? last : undefined;
-  for (let index = start; index <= last; index += 1) {
-    if (at(index)) return index;
+  if (pattern.length === 0 || last < start) return;
+  const normalizedPattern = norm ? pattern.map(norm) : pattern;
+  const at = (index: number) =>
+    normalizedPattern.every((expected, offset) => {
+      const line = lines[index + offset];
+      return (norm ? norm(line) : line) === expected;
+    });
+  if (eof) {
+    if (at(last)) yield last;
+    return;
   }
-  return undefined;
+  // Preserve the native access and tolerant-comparison behavior on negative
+  // starts; production cursors are always nonnegative.
+  if (start < 0) {
+    for (let index = start; index <= last; index += 1) {
+      if (at(index)) yield index;
+    }
+    return;
+  }
+  const input = norm ? normalizedLines(lines, norm, start) : lines;
+  yield* patternHits(input, normalizedPattern, start);
 }
 
 export function seekMatch(
@@ -68,21 +151,13 @@ export function seekMatch(
   start: number,
   eof = false,
 ): SeekHit | undefined {
-  if (pattern.length === 0) {
+  if (pattern.length === 0 || start > lines.length - pattern.length) {
     return undefined;
   }
 
-  const levels = [
-    (line: string) => line,
-    (line: string) => line.trimEnd(),
-    (line: string) => line.trim(),
-    (line: string) => normalizeUnicode(line.trim(), false),
-  ];
-  for (const [level, norm] of levels.entries()) {
-    const at = tryMatch(lines, pattern.map(norm), start, eof, norm);
-    if (at !== undefined) {
-      return { index: at, exact: level === 0 };
-    }
+  for (const norm of LEVELS) {
+    const match = matchingIndices(lines, pattern, start, eof, norm).next();
+    if (!match.done) return { index: match.value, exact: norm === undefined };
   }
 
   return undefined;
@@ -94,18 +169,10 @@ export function seekRescueMatch(
   start: number,
   eof = false,
 ): number | 'ambiguous' | undefined {
-  if (pattern.length === 0) return undefined;
-  const norm = normalizeRescue;
-  const normalized = pattern.map(norm);
-  const index = tryMatch(lines, normalized, start, eof, norm);
-  if (
-    index !== undefined &&
-    !eof &&
-    tryMatch(lines, normalized, index + 1, false, norm) !== undefined
-  ) {
-    return 'ambiguous';
-  }
-  return index;
+  const matches = matchingIndices(lines, pattern, start, eof, normalizeRescue);
+  const first = matches.next();
+  if (first.done) return undefined;
+  return matches.next().done ? first.value : 'ambiguous';
 }
 
 export function seek(
@@ -221,26 +288,41 @@ export function rescueByPrefixSuffix(
 
   // Only the unicode + trim-end level is safe for fuzzy edges. Full-trim
   // would bind stale patches across indentation depths.
-  const norm = (line: string) => normalizeUnicode(line.trimEnd());
-  const pattern = old_lines.map(norm);
-  const left = pattern.slice(0, leftLength);
-  const rightOffset = pattern.length - rightLength;
-  const right = pattern.slice(rightOffset);
-  const normalized = lines.map(norm);
+  const first = Math.max(0, start);
+  const remaining = lines.length - first;
+  const last = first + remaining - old_lines.length;
+  if (first > last) return { kind: 'miss' };
+
+  const norm = normalizeEdgeLine;
+  const rightOffset = old_lines.length - rightLength;
+  const left = old_lines.slice(0, leftLength).map(norm);
+  const right = old_lines.slice(rightOffset).map(norm);
+  const normalized = normalizedLines(lines, norm, first);
   const required = context
     .map(([oldIndex]) => oldIndex)
-    .concat(nonSubstitutionIndices(chunk));
+    .concat(nonSubstitutionIndices(chunk))
+    .filter((offset) => offset >= leftLength && offset < rightOffset)
+    .map((offset) => ({ offset, line: norm(old_lines[offset]) }));
 
+  // Equal-width windows fix the right offset. Merge ordered hit streams
+  // without collecting candidates or rechecking long edges per window.
+  const rightHits = patternHits(normalized, right, first + rightOffset);
+  let rightHit = rightHits.next();
   let found: number | undefined;
-  for (let index = start; index <= lines.length - pattern.length; index++) {
-    if (
-      !left.every((line, offset) => normalized[index + offset] === line) ||
-      !right.every(
-        (line, offset) => normalized[index + rightOffset + offset] === line,
-      ) ||
-      required.some((offset) => normalized[index + offset] !== pattern[offset])
-    )
-      continue;
+  // Scattered required lines cannot use the contiguous matcher. Refuse to
+  // guess when they would take more than linear work to establish uniqueness.
+  let probes = 4 * remaining;
+  windows: for (const index of patternHits(normalized, left, first)) {
+    if (index > last) break;
+    const target = index + rightOffset;
+    while (!rightHit.done && rightHit.value < target)
+      rightHit = rightHits.next();
+    if (rightHit.done) break;
+    if (rightHit.value !== target) continue;
+    for (const { offset, line } of required) {
+      if (probes-- === 0) return { kind: 'budget_exceeded' };
+      if (normalized[index + offset] !== line) continue windows;
+    }
     if (found !== undefined)
       return { kind: 'ambiguous', phase: 'prefix_suffix' };
     found = index;
