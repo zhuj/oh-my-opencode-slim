@@ -17,13 +17,11 @@ export function readNativeModel(
   model: unknown,
   allowNullVariant = false,
 ): ChainEntry | undefined {
-  if (
-    !isRecord(model) ||
-    typeof model.providerID !== 'string' ||
-    typeof model.id !== 'string'
-  )
-    return;
-  const { id, providerID, variant } = model;
+  if (!isRecord(model) || typeof model.providerID !== 'string') return;
+  // Native id selects the configured alias; modelID-only transports are legacy.
+  const id = model.id ?? model.modelID;
+  if (typeof id !== 'string') return;
+  const { providerID, variant } = model;
   if (
     variant !== undefined &&
     typeof variant !== 'string' &&
@@ -42,10 +40,11 @@ export function toNativeModel({
   variant,
 }: ChainEntry): ModelRef | undefined {
   const ref = parseModelReference(id);
-  if (ref)
-    return {
-      providerID: ref.providerID,
-      id: ref.modelID,
-      ...(variant ? { variant } : {}),
-    };
+  if (!ref?.providerID) return;
+  const selectedVariant = variant ?? ref.variant;
+  return {
+    providerID: ref.providerID,
+    id: ref.modelID,
+    ...(selectedVariant !== undefined ? { variant: selectedVariant } : {}),
+  };
 }

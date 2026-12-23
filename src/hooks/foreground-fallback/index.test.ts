@@ -8,9 +8,7 @@ import {
   spyOn,
   test,
 } from 'bun:test';
-import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
-import * as path from 'node:path';
+import { createTmpDir, removeTmpDir } from '../../test-utils';
 import { isInternalInitiatorPart } from '../../utils';
 import {
   INTERNAL_INITIATOR_METADATA_KEY,
@@ -1031,6 +1029,28 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
     manager.dispose();
   });
 
+  test('v2 no-route follows the selected alias, not a shared API name', async () => {
+    const { manager, session, info, switchModel, durable } = fixture({
+      chains: { orchestrator: ['test/a', 'test/b'] },
+    });
+    const selected = { ...durable, id: 'b', modelID: 'a' };
+    info.model = selected;
+    installV2History(session, [
+      { id: 'user', type: 'user', time: { created: Date.now() - 1 } },
+    ]);
+    const event = noRoute('alias');
+    event.data.error.message = 'No model is available for session alias';
+    for (const mapped of mapV2EventToV1(event))
+      await manager.handleEvent(mapped);
+    // Scan from the head: b failed, so a is still available.
+    expect(switchModel).toHaveBeenCalledTimes(1);
+    expect(switchModel).toHaveBeenCalledWith('alias', {
+      providerID: 'test',
+      id: 'a',
+    });
+    manager.dispose();
+  });
+
   test('v2 no-route falls back when the session has no selected model', async () => {
     const { manager, session, mocks, switchModel, info } = fixture();
     info.model = undefined;
@@ -1107,9 +1127,7 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
 
   test('a recovered interview refusal reports only the continued turn', async () => {
     jest.useRealTimers();
-    const directory = await fs.mkdtemp(
-      path.join(os.tmpdir(), 'interview-refusal-'),
-    );
+    const directory = createTmpDir('interview-refusal-');
     const { manager, mocks } = fixture();
     const synthetic = mock(async (_input: Record<string, unknown>) => ({}));
     const bridge = createV2InterviewBridge(
@@ -1179,7 +1197,7 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
     } finally {
       await bridge.dispose();
       manager.dispose();
-      await fs.rm(directory, { recursive: true, force: true });
+      removeTmpDir(directory);
     }
   });
 

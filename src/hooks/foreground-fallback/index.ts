@@ -2996,24 +2996,16 @@ export class ForegroundFallbackManager {
         !policyLive()
       )
         return;
-      const current = isRecord(data.model) ? data.model : undefined;
+      const observed = readNativeModel(data.model);
       if (
         launch &&
         (!this.readLaunch?.(sessionID) ||
           data.agent !== launch.agent ||
           !attributed ||
-          typeof current?.providerID !== 'string' ||
-          typeof current.id !== 'string' ||
-          (current.variant !== undefined &&
-            typeof current.variant !== 'string') ||
+          observed?.id !== attributed ||
           (failedVariant !== undefined &&
-            failedVariant !== (current.variant ?? 'default')) ||
-          `${current.providerID}/${current.id}` !== attributed ||
-          !this.resolveChain(
-            launch.agent,
-            { id: attributed, variant: current.variant },
-            sessionID,
-          ).length)
+            failedVariant !== (observed.variant ?? 'default')) ||
+          !this.resolveChain(launch.agent, observed, sessionID).length)
       )
         return;
       if (typeof data.parentID === 'string' && data.parentID) {
@@ -3120,14 +3112,9 @@ export class ForegroundFallbackManager {
       }
       const failure = launch
         ? attributed
-        : (failedModel ??
-          (typeof current?.providerID === 'string' &&
-          typeof current.id === 'string'
-            ? `${current.providerID}/${current.id}`
-            : this.sessionModel.get(sessionID)?.id));
-      const observed = readNativeModel(current);
+        : (failedModel ?? observed?.id ?? this.sessionModel.get(sessionID)?.id);
       const model =
-        failure && parseModelReference(failure)
+        failure && parseModelReference(failure)?.providerID
           ? {
               id: failure,
               variant:
