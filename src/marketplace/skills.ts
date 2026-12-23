@@ -1,3 +1,5 @@
+import { assertSkillNames } from '../utils/skill-policy-validation';
+
 export interface MarketplaceNativeInventory {
   readonly skills?: readonly string[];
   readonly mcps?: readonly string[];
@@ -14,6 +16,9 @@ export function missingMarketplaceDependencies(
   availableSkills: readonly string[],
   availableMcps: readonly string[],
 ): string[] {
+  assertSkillNames(availableSkills, 'native marketplace skill inventory');
+  for (const { packageId, skills } of requirements)
+    assertSkillNames(skills, `marketplace package ${packageId}`);
   const skills = new Set(availableSkills);
   const mcps = new Set(availableMcps);
   return requirements.flatMap(
@@ -46,7 +51,7 @@ export function nativeIdsFromResponse(
   ) {
     throw new Error('Could not verify the native dependency inventory');
   }
-  return items
+  const names = items
     .filter((item) => {
       if (key !== 'name') return true;
       const status =
@@ -62,4 +67,7 @@ export function nativeIdsFromResponse(
       return status !== 'disabled';
     })
     .map((item) => item[key] as string);
+  if (key === 'id')
+    assertSkillNames(names, 'native marketplace skill inventory');
+  return names;
 }
