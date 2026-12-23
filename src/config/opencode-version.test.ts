@@ -7,4 +7,7 @@ test('classifies colored OpenCode version output', () => {
   expect(classifyOpenCodeVersion(colored('2.6.0'))).toBe('supported');
   expect(classifyOpenCodeVersion(colored('2.5.9'))).toBe('unsupported');
   expect(classifyOpenCodeVersion(colored('2.6.0-rc.1'))).toBe('unsupported');
+  expect(classifyOpenCodeVersion(colored('2.4.0'))).toBe('unsupported');
+  expect(classifyOpenCodeVersion(colored('2.3.2'))).toBe('unsupported');
+  expect(classifyOpenCodeVersion(colored('2.2.4'))).toBe('unsupported');
 });

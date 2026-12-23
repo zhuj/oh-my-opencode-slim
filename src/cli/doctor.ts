@@ -6,6 +6,7 @@ import {
   validateExplicitHostConfig,
 } from '../config/feature-gates';
 import { parseJsonConfigText } from '../config/jsonc';
+import { repairLegacyExplorerMcps } from '../config/legacy-preset-defaults';
 import {
   findPluginConfigPaths,
   interpolateJsonEnvironmentVariables,
@@ -150,6 +151,7 @@ function checkConfigFile(
     const warn = (message: string) => warnings.push(message);
     stripRemovedConfigKeys(rawConfig, warn);
     stripRemovedDisabledValues(rawConfig, warn);
+    repairLegacyExplorerMcps(rawConfig, warn);
     normalizeDisabledArrayKeys(rawConfig, warn);
     normalizeAgentModelChains(rawConfig, warn);
     reportUnknownCouncilKeys(rawConfig, warn);

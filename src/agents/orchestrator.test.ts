@@ -7,6 +7,7 @@ import {
   buildOrchestratorPrompt,
   createOrchestratorAgent,
 } from './orchestrator';
+import { prependBaseAgentPrompt } from './prompt-layers';
 import { SPECIALIST_DESCRIPTIONS } from './role-descriptions';
 
 const DIRECTORY = 'runtime-test-orchestrator-native-catalog';
@@ -79,7 +80,7 @@ describe('orchestrator prompt', () => {
 
 describe('native agent catalog ownership', () => {
   test('ordinary roster changes do not alter the coordinator prompt', () => {
-    const expected = buildOrchestratorPrompt();
+    const expected = prependBaseAgentPrompt(buildOrchestratorPrompt());
     for (const config of [
       {},
       { backgroundJobs: { mode: 'off' } },
@@ -128,16 +129,24 @@ describe('native agent catalog ownership', () => {
   test.each([false, true])(
     'hidden Council seats add no static prompt bytes (injection disabled: %s)',
     (injectionDisabled) => {
-      const { agents } = agentsFor({
+      const settings: PluginConfig = {
         backgroundJobs: { mode: 'off' },
         disabled_agents: ['explorer', 'oracle', 'designer', 'fixer'],
         disabled_hooks: injectionDisabled ? ['council-inject'] : [],
+      };
+      const baseline = agentsFor(settings);
+      const withoutCouncil = getAgentConfigsFromDefinitions(baseline.agents);
+      const { agents } = agentsFor({
+        ...settings,
         council: CouncilConfigSchema.parse({
           presets: { default: { alpha: { model: 'test/seat' } } },
         }),
       });
       const config = getAgentConfigsFromDefinitions(agents);
-      expect(config.orchestrator.prompt).toBe(buildOrchestratorPrompt());
+      expect(config.orchestrator.prompt).toBe(
+        withoutCouncil.orchestrator.prompt,
+      );
+      expect(withoutCouncil['councillor-alpha']).toBeUndefined();
       expect(config['councillor-alpha']).toMatchObject({
         mode: 'subagent',
         hidden: true,

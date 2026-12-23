@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { createTmpDir, removeTmpDir, withTmpDirSync } from '../test-utils';
+import { getAgentMcpList } from './agent-mcps';
 import {
   resolveFeatureGates,
   UnsupportedHostConfigError,
@@ -24,7 +25,7 @@ describe('loadPluginConfig', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loader-test-'));
+    tempDir = createTmpDir();
     userConfigDir = path.join(tempDir, 'user-config');
     originalEnv = { ...process.env };
     // Isolate from real user config
@@ -33,7 +34,7 @@ describe('loadPluginConfig', () => {
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) {
         delete process.env[key];
@@ -56,15 +57,15 @@ describe('loadPluginConfig', () => {
       agents: { oracle: { model: 'historical-scalar', temperature: 0.4 } },
       presets: {
         flat: {
-          agents: { model: ['broken', 'valid/backup'], temperature: 0.4 },
+          agents: { model: ['broken/', 'valid/backup'], temperature: 0.4 },
         },
-        emptyFlat: { agents: { model: ['broken'] } },
+        emptyFlat: { agents: { model: ['broken/'] } },
         team: {
           agents: {
             oracle: { model: [{ id: 'broken/' }], temperature: 0.8 },
             fixer: {
               model: [
-                'broken',
+                'broken/',
                 { id: 'test/nested/model', variant: 'high' },
                 'backup/model',
               ],
@@ -104,7 +105,7 @@ describe('loadPluginConfig', () => {
     const ancestor = path.join(tempDir, 'ancestor');
     const projectDir = path.join(ancestor, 'repo');
     const file = writeProjectConfig(ancestor, {
-      presets: { old: { agents: { orchestrator: { subagents: ['fixer'] } } } },
+      presets: { old: { agents: { orchestrator: { subagents: ['@*'] } } } },
     });
     writeProjectConfig(projectDir, {
       backgroundJobs: { mode: 'off' },
@@ -117,10 +118,10 @@ describe('loadPluginConfig', () => {
     expect(load).toThrow('agents.<id>.permissions in opencode.json[c]');
   });
 
-  test('a nearer layer cannot discard inherited Marketplace pattern restrictions', () => {
+  test('a nearer layer preserves inherited Marketplace permission patterns', () => {
     const ancestor = path.join(tempDir, 'ancestor');
     const projectDir = path.join(ancestor, 'repo');
-    const file = writeProjectConfig(ancestor, {
+    writeProjectConfig(ancestor, {
       agents: {
         'market-agent': {
           permission: {
@@ -134,10 +135,11 @@ describe('loadPluginConfig', () => {
       backgroundJobs: { mode: 'off' },
       agents: { 'market-agent': { model: 'provider/package' } },
     });
-    const load = () => loadPluginConfig(projectDir, { silent: true });
-    expect(load).toThrow(UnsupportedHostConfigError);
-    expect(load).toThrow(`${file}: agents.market-agent.permission was removed`);
-    expect(load).toThrow('agents.<id>.permissions in opencode.json[c]');
+    const config = loadPluginConfig(projectDir, { silent: true });
+    expect(config.agents?.['market-agent']).toMatchObject({
+      model: 'provider/package',
+      permission: { 'context*': 'deny', skill: { 'review-*': 'deny' } },
+    });
   });
 
   describe('removed native fallback settings', () => {
@@ -202,43 +204,30 @@ describe('loadPluginConfig', () => {
     });
   });
 
-  describe('background jobs retirement matrix', () => {
-    test('migrates managed mode in every reader without discarding the layer', () => {
+  describe('host-aware background jobs compatibility', () => {
+    test('retains legacy managed admission in every config reader', () => {
       const projectDir = path.join(tempDir, 'project');
-      const file = writeProjectConfig(projectDir, {
+      writeProjectConfig(projectDir, {
         backgroundJobs: { mode: 'managed' },
         agents: { oracle: { model: 'test/model' } },
       });
-
       const warnings: ConfigLoadWarning[] = [];
       const config = loadPluginConfig(projectDir, {
         silent: true,
         onWarning: (w) => warnings.push(w),
       });
-      expect(config.backgroundJobs?.mode).toBe('native');
+      expect(config.backgroundJobs?.mode).toBe('managed');
       expect(config.agents?.oracle?.model).toBe('test/model');
-      expect(warnings).toContainEqual(
-        expect.objectContaining({
-          path: file,
-          kind: 'removed-key',
-          message: expect.stringContaining('backgroundJobs.mode'),
-        }),
-      );
+      expect(resolveFeatureGates(config)).toMatchObject({
+        backgroundJobsMode: 'native',
+        admissionQueue: true,
+      });
+      expect(warnings).toEqual([]);
     });
 
     test('strips inert and malformed managed values with warnings', () => {
       const projectDir = path.join(tempDir, 'project');
       for (const backgroundJobs of [
-        { concurrency: {} },
-        {
-          concurrency: {
-            defaultConcurrency: 0,
-            providerConcurrency: { openai: 0 },
-            modelConcurrency: { 'openai/model': 0 },
-          },
-        },
-        { concurrency: null },
-        { concurrency: { defaultConcurrency: 'bad', providerConcurrency: [] } },
         { wallClockTimeoutMs: 0 },
         { wallClockTimeoutMs: -1 },
         { wallClockTimeoutMs: 'invalid' },
@@ -274,24 +263,34 @@ describe('loadPluginConfig', () => {
       }
     });
 
-    test('rejects positive limits even if mode is off', () => {
+    test('preserves configured admission limits even when the queue is disabled', () => {
       const projectDir = path.join(tempDir, 'project');
-      for (const [key, value] of [
-        ['concurrency', { defaultConcurrency: 1 }],
-        ['concurrency', { providerConcurrency: { openai: 2 } }],
-        ['concurrency', { modelConcurrency: { 'openai/model': 3 } }],
-        ['wallClockTimeoutMs', 900000],
-      ] as const) {
-        const file = writeProjectConfig(projectDir, {
-          backgroundJobs: { mode: 'off', [key]: value },
-        });
-        expect(() => loadPluginConfig(projectDir, { silent: true })).toThrow(
-          UnsupportedHostConfigError,
-        );
-        expect(() => loadPluginConfig(projectDir, { silent: true })).toThrow(
-          file,
-        );
-      }
+      const concurrency = {
+        defaultConcurrency: 1,
+        providerConcurrency: { openai: 2 },
+        modelConcurrency: { 'openai/model': 3 },
+      };
+      writeProjectConfig(projectDir, {
+        backgroundJobs: { mode: 'off', concurrency },
+      });
+      const config = loadPluginConfig(projectDir, {
+        silent: true,
+      });
+      expect(config.backgroundJobs?.concurrency).toEqual(concurrency);
+      expect(resolveFeatureGates(config).admissionQueue).toBe(false);
+    });
+
+    test('rejects a positive wall-clock limit even if mode is off', () => {
+      const projectDir = path.join(tempDir, 'project');
+      const file = writeProjectConfig(projectDir, {
+        backgroundJobs: { mode: 'off', wallClockTimeoutMs: 900_000 },
+      });
+      expect(() => loadPluginConfig(projectDir, { silent: true })).toThrow(
+        UnsupportedHostConfigError,
+      );
+      expect(() => loadPluginConfig(projectDir, { silent: true })).toThrow(
+        file,
+      );
     });
 
     test('a project mode cannot hide a positive user-layer limit', () => {
@@ -376,10 +375,28 @@ describe('loadPluginConfig', () => {
     return filename;
   }
 
+  test.each([undefined, 'full', 'none'])(
+    'inherits skillCommandMode unless project overrides it with %j',
+    (projectMode) => {
+      const projectDir = path.join(tempDir, 'project');
+      const globalDir = path.join(userConfigDir, 'opencode');
+      fs.mkdirSync(globalDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(globalDir, 'oh-my-opencode-slim.json'),
+        JSON.stringify({ skillCommandMode: 'reference' }),
+      );
+      writeProjectConfig(projectDir, { skillCommandMode: projectMode });
+
+      expect(loadPluginConfig(projectDir).skillCommandMode).toBe(
+        projectMode ?? 'reference',
+      );
+    },
+  );
+
   test('inherits custom agents when loading from a nested Git worktree', () => {
     const workspace = path.join(tempDir, 'workspace');
     const repo = path.join(workspace, 'repo');
-    const worktree = path.join(repo, '.slim', 'worktrees', 'feature');
+    const worktree = path.join(repo, '.local', '.slim', 'worktrees', 'feature');
     fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
     fs.mkdirSync(worktree, { recursive: true });
     fs.writeFileSync(path.join(worktree, '.git'), 'gitdir: ../../../.git');
@@ -638,7 +655,7 @@ describe('loadPluginConfig', () => {
 
   test('enumerates absent ancestor candidates through the filesystem root', () => {
     const nested = path.join(tempDir, 'workspace', 'repo', 'nested');
-    const { project } = getPluginConfigCandidates(nested);
+    const { project } = getPluginConfigCandidates(nested, 'v2');
     const directories: string[] = [];
     let current = path.resolve(nested);
     for (;;) {
@@ -720,6 +737,35 @@ describe('loadPluginConfig', () => {
     // carry `webfetch` over, so the enhanced webfetch turns back on.
     expect(config.disabled_tools).toEqual(['ast_grep_search']);
     expect(resolveFeatureGates(config).webfetch).toBe(true);
+  });
+
+  test('project resource prefixes replace user list, omission inherits, and empty disables', () => {
+    const userConfigPath = path.join(userConfigDir, 'opencode');
+    const projectDir = path.join(tempDir, 'project');
+    const projectConfigDir = path.join(projectDir, '.opencode');
+    fs.mkdirSync(userConfigPath, { recursive: true });
+    fs.mkdirSync(projectConfigDir, { recursive: true });
+    const userPath = path.join(userConfigPath, 'oh-my-opencode-slim.json');
+    const projectPath = path.join(projectConfigDir, 'oh-my-opencode-slim.json');
+    fs.writeFileSync(
+      userPath,
+      JSON.stringify({ resource_prefixes: ['.local'] }),
+    );
+    fs.writeFileSync(projectPath, JSON.stringify({}));
+    expect(
+      loadPluginConfig(projectDir, { silent: true }).resource_prefixes,
+    ).toEqual(['.local']);
+    fs.writeFileSync(
+      projectPath,
+      JSON.stringify({ resource_prefixes: ['.opencode'] }),
+    );
+    expect(
+      loadPluginConfig(projectDir, { silent: true }).resource_prefixes,
+    ).toEqual(['.opencode']);
+    fs.writeFileSync(projectPath, JSON.stringify({ resource_prefixes: [] }));
+    expect(
+      loadPluginConfig(projectDir, { silent: true }).resource_prefixes,
+    ).toEqual([]);
   });
 
   test('retains user interview settings when project partially overrides them', () => {
@@ -921,7 +967,9 @@ describe('loadPluginConfig', () => {
     // The project layer configures only concurrency: its absent mode must
     // not reset the user's explicit lifecycle switch.
     expect(config.backgroundJobs?.mode).toBe('off');
-    expect(config.backgroundJobs).not.toHaveProperty('concurrency');
+    expect(config.backgroundJobs?.concurrency).toEqual({
+      defaultConcurrency: 0,
+    });
   });
 
   test('validates auto image routing after project enables Observer', () => {
@@ -1052,46 +1100,48 @@ describe('loadPluginConfig', () => {
   });
 
   test('respects OPENCODE_CONFIG_DIR for user config location', () => {
-    const customDir = path.join(tempDir, 'custom-opencode-config');
-    fs.mkdirSync(customDir, { recursive: true });
-    process.env.OPENCODE_CONFIG_DIR = customDir;
+    withTmpDirSync((customDir) => {
+      process.env.OPENCODE_CONFIG_DIR = customDir;
 
-    // Write plugin config in the custom directory
-    fs.writeFileSync(
-      path.join(customDir, 'oh-my-opencode-slim.json'),
-      JSON.stringify({
-        agents: { oracle: { model: 'custom/model-from-opencode-config-dir' } },
-      }),
-    );
+      // Write plugin config in the custom directory
+      fs.writeFileSync(
+        path.join(customDir, 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          agents: {
+            oracle: { model: 'custom/model-from-opencode-config-dir' },
+          },
+        }),
+      );
 
-    const projectDir = path.join(tempDir, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
+      const projectDir = path.join(tempDir, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
 
-    const config = loadPluginConfig(projectDir);
-    expect(config.agents?.oracle?.model).toBe(
-      'custom/model-from-opencode-config-dir',
-    );
+      const config = loadPluginConfig(projectDir);
+      expect(config.agents?.oracle?.model).toBe(
+        'custom/model-from-opencode-config-dir',
+      );
+    });
   });
 
   test('falls back to default user config dir when OPENCODE_CONFIG_DIR has no config', () => {
-    const customDir = path.join(tempDir, 'custom-opencode-config-empty');
-    fs.mkdirSync(customDir, { recursive: true });
-    process.env.OPENCODE_CONFIG_DIR = customDir;
+    withTmpDirSync((customDir) => {
+      process.env.OPENCODE_CONFIG_DIR = customDir;
 
-    const defaultConfigDir = path.join(userConfigDir, 'opencode');
-    fs.mkdirSync(defaultConfigDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(defaultConfigDir, 'oh-my-opencode-slim.json'),
-      JSON.stringify({
-        agents: { oracle: { model: 'fallback/default-config' } },
-      }),
-    );
+      const defaultConfigDir = path.join(userConfigDir, 'opencode');
+      fs.mkdirSync(defaultConfigDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(defaultConfigDir, 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          agents: { oracle: { model: 'fallback/default-config' } },
+        }),
+      );
 
-    const projectDir = path.join(tempDir, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
+      const projectDir = path.join(tempDir, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
 
-    const config = loadPluginConfig(projectDir);
-    expect(config.agents?.oracle?.model).toBe('fallback/default-config');
+      const config = loadPluginConfig(projectDir);
+      expect(config.agents?.oracle?.model).toBe('fallback/default-config');
+    });
   });
 
   test('project multiplexer keys still override the user layer when explicitly set', () => {
@@ -1207,14 +1257,14 @@ describe('onWarning callback', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'onwarning-test-'));
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = tempDir;
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -1574,7 +1624,7 @@ describe('onWarning callback', () => {
     );
   });
 
-  test('drops removed disabled_mcps with native-policy guidance', () => {
+  test('preserves disabled_mcps alongside native resource settings', () => {
     const projectDir = path.join(tempDir, 'project');
     const projectConfigDir = path.join(projectDir, '.opencode');
     fs.mkdirSync(projectConfigDir, { recursive: true });
@@ -1591,14 +1641,12 @@ describe('onWarning callback', () => {
       onWarning: (warning) => warnings.push(warning),
     });
 
-    expect(config.disabled_mcps).toBeUndefined();
-    expect(warnings).toHaveLength(1);
+    expect(config.disabled_mcps).toEqual(['context7']);
     expect(config.autoinvoke_skills).toBe(false);
-    expect(warnings[0]?.kind).toBe('removed-key');
-    expect(warnings[0]?.message).toContain('mcp.use policy');
+    expect(warnings).toEqual([]);
   });
 
-  test('drops removed disabled_skills with native-policy guidance', () => {
+  test('preserves disabled_skills alongside native resource settings', () => {
     const projectDir = path.join(tempDir, 'project');
     const projectConfigDir = path.join(projectDir, '.opencode');
     fs.mkdirSync(projectConfigDir, { recursive: true });
@@ -1615,11 +1663,9 @@ describe('onWarning callback', () => {
       onWarning: (warning) => warnings.push(warning),
     });
 
-    expect(config.disabled_skills).toBeUndefined();
-    expect(warnings).toHaveLength(1);
+    expect(config.disabled_skills).toEqual(['reflect']);
     expect(config.autoinvoke_skills).toBe(false);
-    expect(warnings[0]?.kind).toBe('removed-key');
-    expect(warnings[0]?.message).toContain('skill.use policy');
+    expect(warnings).toEqual([]);
   });
 
   test('merges record autoinvoke_skills across layers and replaces with array/boolean overrides', () => {
@@ -2113,14 +2159,14 @@ describe('disabled_* key normalization', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'disabled-normalize-'));
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = path.join(tempDir, 'user-config');
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -2261,7 +2307,7 @@ describe('deepMerge behavior', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-test-'));
+    tempDir = createTmpDir();
     userConfigDir = path.join(tempDir, 'user-config');
     originalEnv = { ...process.env };
 
@@ -2271,7 +2317,7 @@ describe('deepMerge behavior', () => {
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -2538,14 +2584,14 @@ describe('preset resolution', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'preset-test-'));
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = path.join(tempDir, 'user-config');
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -2960,14 +3006,14 @@ describe('environment variable preset override', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'env-preset-test-'));
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = path.join(tempDir, 'user-config');
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -3086,14 +3132,14 @@ describe('JSONC config support', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jsonc-test-'));
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = path.join(tempDir, 'user-config');
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -3280,14 +3326,14 @@ describe('loadAgentPrompt', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prompt-test-'));
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = tempDir;
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) {
         delete process.env[key];
@@ -3480,32 +3526,32 @@ describe('loadAgentPrompt', () => {
   });
 
   test('respects OPENCODE_CONFIG_DIR for prompt location', () => {
-    const customDir = path.join(tempDir, 'custom-prompt-config');
-    fs.mkdirSync(customDir, { recursive: true });
-    process.env.OPENCODE_CONFIG_DIR = customDir;
+    withTmpDirSync((customDir) => {
+      process.env.OPENCODE_CONFIG_DIR = customDir;
 
-    const promptsDir = path.join(customDir, 'oh-my-opencode-slim');
-    fs.mkdirSync(promptsDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(promptsDir, 'oracle.md'),
-      'prompt from OPENCODE_CONFIG_DIR dir',
-    );
+      const promptsDir = path.join(customDir, 'oh-my-opencode-slim');
+      fs.mkdirSync(promptsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(promptsDir, 'oracle.md'),
+        'prompt from OPENCODE_CONFIG_DIR dir',
+      );
 
-    const result = loadAgentPrompt('oracle');
-    expect(result.prompt).toBe('prompt from OPENCODE_CONFIG_DIR dir');
+      const result = loadAgentPrompt('oracle');
+      expect(result.prompt).toBe('prompt from OPENCODE_CONFIG_DIR dir');
+    });
   });
 
   test('falls back to default prompt dir when OPENCODE_CONFIG_DIR has no prompt', () => {
-    const customDir = path.join(tempDir, 'custom-prompt-config-empty');
-    fs.mkdirSync(customDir, { recursive: true });
-    process.env.OPENCODE_CONFIG_DIR = customDir;
+    withTmpDirSync((customDir) => {
+      process.env.OPENCODE_CONFIG_DIR = customDir;
 
-    const promptsDir = path.join(tempDir, 'opencode', 'oh-my-opencode-slim');
-    fs.mkdirSync(promptsDir, { recursive: true });
-    fs.writeFileSync(path.join(promptsDir, 'oracle.md'), 'fallback prompt');
+      const promptsDir = path.join(tempDir, 'opencode', 'oh-my-opencode-slim');
+      fs.mkdirSync(promptsDir, { recursive: true });
+      fs.writeFileSync(path.join(promptsDir, 'oracle.md'), 'fallback prompt');
 
-    const result = loadAgentPrompt('oracle');
-    expect(result.prompt).toBe('fallback prompt');
+      const result = loadAgentPrompt('oracle');
+      expect(result.prompt).toBe('fallback prompt');
+    });
   });
 });
 
@@ -3514,14 +3560,14 @@ describe('env variable interpolation', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'env-interp-test-'));
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = path.join(tempDir, 'user-config');
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -3592,12 +3638,12 @@ describe('env variable interpolation', () => {
     fs.writeFileSync(
       path.join(projectConfigDir, 'oh-my-opencode-slim.json'),
       JSON.stringify({
-        agents: { oracle: { model: '{env:NONEXISTENT}' } },
+        agents: { oracle: { options: { label: '{env:NONEXISTENT}' } } },
       }),
     );
 
     const config = loadPluginConfig(projectDir);
-    expect(config.agents?.oracle?.model).toBe('');
+    expect(config.agents?.oracle?.options?.label).toBe('');
   });
 
   test('no interpolation needed: config without {env:...} works unchanged', () => {
@@ -3673,14 +3719,14 @@ describe('removed config keys', () => {
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'loader-removed-'));
+    tempDir = createTmpDir('loader-removed-');
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     process.env.XDG_CONFIG_HOME = path.join(tempDir, 'user-config');
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     process.env = originalEnv;
   });
 
@@ -3777,6 +3823,40 @@ describe('removed config keys', () => {
     });
   }
 
+  test('strips legacy primary flags without dropping agents or presets', () => {
+    const { config, warnings } = load({
+      agents: { coordinator: { model: 'test/root', primary: true } },
+      presets: {
+        mine: { reviewer: { model: 'test/flat', primary: false } },
+        structured: {
+          agents: {
+            operator: { model: 'test/wrapped', primary: true },
+            primary: { model: 'test/named-primary', primary: true },
+          },
+        },
+      },
+    });
+
+    expect(config.agents?.coordinator).toEqual({ model: 'test/root' });
+    expect(config.presets?.mine?.reviewer).toEqual({ model: 'test/flat' });
+    expect(config.presets?.structured).toEqual({
+      operator: { model: 'test/wrapped' },
+      primary: { model: 'test/named-primary' },
+    });
+    expect(warnings.map(({ kind }) => kind)).toEqual([
+      'removed-key',
+      'removed-key',
+      'removed-key',
+      'removed-key',
+    ]);
+    expect(warnings.map(({ message }) => message.split('"')[1])).toEqual([
+      'agents.coordinator.primary',
+      'presets.mine.reviewer.primary',
+      'presets.structured.agents.operator.primary',
+      'presets.structured.agents.primary.primary',
+    ]);
+  });
+
   test('removed backgroundJobs.enabled: false warns and keeps the opt-out as mode off', () => {
     const { config, warnings } = load({
       backgroundJobs: {
@@ -3791,13 +3871,11 @@ describe('removed config keys', () => {
     expect(config.backgroundJobs?.mode).toBe('off');
     // Retired managed siblings are dropped too.
     expect(config.backgroundJobs).not.toHaveProperty('maxSessionsPerAgent');
-    expect(config.backgroundJobs).not.toHaveProperty('concurrency');
+    expect(config.backgroundJobs?.concurrency).toEqual({
+      defaultConcurrency: 0,
+    });
     expect(Object.hasOwn(config.backgroundJobs ?? {}, 'enabled')).toBe(false);
-    expect(warnings.map((w) => w.kind)).toEqual([
-      'removed-key',
-      'removed-key',
-      'removed-key',
-    ]);
+    expect(warnings.map((w) => w.kind)).toEqual(['removed-key', 'removed-key']);
     expect(
       warnings.find((w) => w.message.includes('"backgroundJobs.enabled"'))
         ?.message,
@@ -3892,15 +3970,13 @@ describe('removed config keys', () => {
   });
 });
 
-describe('removed skills and mcps selector keys', () => {
-  const RUNTIME = 'loader-removed-skill-mcp-keys';
+describe('V2 Skills and MCP selector compatibility', () => {
+  const RUNTIME = 'loader-agent-skill-mcp-keys';
   let tempDir: string;
   let originalEnv: typeof process.env;
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'loader-removed-selectors-'),
-    );
+    tempDir = createTmpDir();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
     delete process.env.OH_MY_OPENCODE_SLIM_PRESET;
@@ -3909,7 +3985,7 @@ describe('removed skills and mcps selector keys', () => {
   });
 
   afterEach(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) delete process.env[key];
     }
@@ -3933,122 +4009,29 @@ describe('removed skills and mcps selector keys', () => {
     return { config, warnings };
   }
 
-  function expectRemoved(
-    warnings: ConfigLoadWarning[],
-    path: string,
-    guidance: string,
-  ) {
-    const warning = warnings.find(
-      (w) => w.kind === 'removed-key' && w.message.includes(path),
-    );
-    expect(warning).toBeDefined();
-    expect(warning?.message).toContain(guidance);
-  }
-
-  const selectorFields: Array<[string, unknown, string]> = [
-    ['skills', ['codemap'], 'action "skill"'],
-    ['skills_add', ['simplify'], 'action "skill"'],
-    ['skills_remove', ['codemap'], 'action "skill"'],
-    ['skills_include_local', true, 'action "skill"'],
-    ['mcps', ['context7'], '<server>_*'],
-  ];
-
-  test('root disabled_skills and disabled_mcps warn with native guidance', () => {
-    const { config, warnings } = load({
-      disabled_skills: ['reflect'],
-      disabled_mcps: ['context7'],
-      autoinvoke_skills: false,
-    });
-
-    expect(config.disabled_skills).toBeUndefined();
-    expect(config.disabled_mcps).toBeUndefined();
-    expect(config.autoinvoke_skills).toBe(false);
-    expect(warnings.map((w) => w.kind)).toEqual(['removed-key', 'removed-key']);
-    expectRemoved(warnings, 'disabled_skills', 'skill.use policy');
-    expectRemoved(warnings, 'disabled_mcps', 'mcp.use policy');
-  });
-
-  for (const [field, value, guidance] of selectorFields) {
-    test(`drops root agents.*.${field} with its concrete path and native guidance`, () => {
+  test.each([
+    ['skills', ['codemap']],
+    ['skills_add', ['simplify']],
+    ['skills_remove', ['codemap']],
+    ['skills_include_local', true],
+    ['mcps', ['context7']],
+  ] as const)(
+    'keeps %s in root, flat and structured agent layers',
+    (field, value) => {
+      const agent = { model: 'test/oracle', [field]: value };
       const { config, warnings } = load({
-        agents: {
-          oracle: { model: 'test/oracle', [field]: value },
-          fixer: { model: 'test/fixer' },
-        },
-      });
-
-      expect(config.agents?.oracle?.model).toBe('test/oracle');
-      expect(config.agents?.fixer?.model).toBe('test/fixer');
-      expect(Object.hasOwn(config.agents?.oracle ?? {}, field)).toBe(false);
-      expect(warnings.map((w) => w.kind)).toEqual(['removed-key']);
-      expectRemoved(warnings, `agents.oracle.${field}`, guidance);
-    });
-
-    test(`drops flat preset agent.${field} with its concrete path and native guidance`, () => {
-      const { config, warnings } = load({
-        preset: 'mine',
+        agents: { oracle: agent },
         presets: {
-          mine: {
-            explorer: { model: 'test/explorer', [field]: value },
-            fixer: { model: 'test/fixer' },
-          },
+          flat: { explorer: agent },
+          wrapped: { agents: { fixer: agent } },
         },
       });
-
-      expect(config.presets?.mine?.explorer).toEqual({
-        model: 'test/explorer',
-      });
-      expect(warnings.map((w) => w.kind)).toEqual(['removed-key']);
-      expectRemoved(warnings, `presets.mine.explorer.${field}`, guidance);
-    });
-
-    test(`drops structured preset agent.${field} with its concrete path and native guidance`, () => {
-      const { config, warnings } = load({
-        preset: 'mine',
-        presets: {
-          mine: {
-            agents: {
-              explorer: { model: 'test/explorer', [field]: value },
-              fixer: { model: 'test/fixer' },
-            },
-          },
-        },
-      });
-
-      expect(config.presets?.mine?.explorer).toEqual({
-        model: 'test/explorer',
-      });
-      expect(warnings.map((w) => w.kind)).toEqual(['removed-key']);
-      expectRemoved(
-        warnings,
-        `presets.mine.agents.explorer.${field}`,
-        guidance,
-      );
-    });
-  }
-
-  test('keeps valid native replacement settings when stale selectors are dropped', () => {
-    const { config, warnings } = load({
-      autoinvoke_skills: ['*', '!deepwork'],
-      disabled_tools: ['webfetch'],
-      agents: {
-        oracle: {
-          model: 'test/oracle',
-          skills: ['codemap'],
-          mcps: ['context7'],
-        },
-      },
-    });
-
-    expect(config.agents?.oracle).toEqual({
-      model: 'test/oracle',
-    });
-    expect(config.autoinvoke_skills).toEqual(['*', '!deepwork']);
-    expect(config.disabled_tools).toEqual(['webfetch']);
-    expect(warnings.map((w) => w.kind)).toEqual(['removed-key', 'removed-key']);
-    expectRemoved(warnings, 'agents.oracle.skills', 'action "skill"');
-    expectRemoved(warnings, 'agents.oracle.mcps', '<server>_*');
-  });
+      expect(config.agents?.oracle).toEqual(agent);
+      expect(config.presets?.flat?.explorer).toEqual(agent);
+      expect(config.presets?.wrapped?.fixer).toEqual(agent);
+      expect(warnings).toEqual([]);
+    },
+  );
 
   test('keeps root custom agents named skills and mcps', () => {
     const { config, warnings } = load({
@@ -4088,15 +4071,9 @@ describe('removed skills and mcps selector keys', () => {
     });
     expect(config.presets?.mine?.explorer).toEqual({
       model: 'test/explorer',
+      mcps: ['context7'],
     });
-    expect(warnings.map((w) => w.kind)).toEqual(['removed-key']);
-    expectRemoved(warnings, 'presets.mine.agents.explorer.mcps', '<server>_*');
-    expect(
-      warnings.some((w) => w.message.includes('presets.mine.agents.skills')),
-    ).toBe(false);
-    expect(
-      warnings.some((w) => w.message.includes('presets.mine.agents.mcps')),
-    ).toBe(false);
+    expect(warnings).toEqual([]);
   });
 
   test('keeps provider options on a flat custom agent named agents', () => {
@@ -4106,7 +4083,7 @@ describe('removed skills and mcps selector keys', () => {
         mine: {
           agents: {
             model: 'test/agents-agent',
-            skills: 'malformed-old-skill',
+            skills: ['codemap'],
             primary: true,
             options: {
               primary: true,
@@ -4120,49 +4097,26 @@ describe('removed skills and mcps selector keys', () => {
 
     expect(config.presets?.mine?.agents).toEqual({
       model: 'test/agents-agent',
+      skills: ['codemap'],
       options: {
         primary: true,
         skills: { budget: 1 },
         mcps: { mode: 'test' },
       },
     });
-    expect(warnings.map((warning) => warning.kind)).toEqual([
-      'removed-key',
-      'removed-key',
-    ]);
+    expect(warnings.map(({ kind }) => kind)).toEqual(['removed-key']);
     expect(warnings[0]?.message).toContain('presets.mine.agents.primary');
-    expect(warnings[1]?.message).toContain('presets.mine.agents.skills');
   });
 
-  test('keeps provider options when a flat selector is a malformed object', () => {
+  test('an invalid selector is diagnosed rather than silently dropped', () => {
     const { config, warnings } = load({
-      preset: 'mine',
-      presets: {
-        mine: {
-          agents: {
-            model: 'test/agents-agent',
-            skills: { malformed: true },
-            options: {
-              skills: { budget: 1 },
-              mcps: { mode: 'test' },
-            },
-          },
-        },
-      },
+      agents: { oracle: { model: 'test/oracle', skills: { malformed: true } } },
     });
-
-    expect(config.presets?.mine?.agents).toEqual({
-      model: 'test/agents-agent',
-      options: {
-        skills: { budget: 1 },
-        mcps: { mode: 'test' },
-      },
-    });
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]?.message).toContain('presets.mine.agents.skills');
+    expect(config.agents?.oracle).toBeUndefined();
+    expect(warnings.map(({ kind }) => kind)).toEqual(['invalid-schema']);
   });
 
-  test('strips selectors from a structured preset whose only agents are named skills and mcps', () => {
+  test('keeps selectors in a structured preset whose only agents are named skills and mcps', () => {
     const { config, warnings } = load({
       preset: 'mine',
       presets: {
@@ -4178,16 +4132,24 @@ describe('removed skills and mcps selector keys', () => {
     expect(config.presets?.mine?.skills).toEqual({
       model: 'test/skills-agent',
     });
-    expect(config.presets?.mine?.mcps).toEqual({ model: 'test/mcps-agent' });
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]?.message).toContain('presets.mine.agents.mcps.mcps');
+    expect(config.presets?.mine?.mcps).toEqual({
+      model: 'test/mcps-agent',
+      mcps: ['context7'],
+    });
+    expect(warnings).toEqual([]);
   });
 
-  test('runtime resolution no longer folds skill directives into agents()', () => {
+  test('runtime projection folds directives and retains the explicit MCP list', () => {
     const { config } = load({
-      agents: { oracle: { skills_add: ['simplify'] } },
+      agents: {
+        oracle: { skills: [], skills_add: ['simplify'], mcps: ['context7'] },
+      },
     });
     const runtime = RuntimeConfig.init(RUNTIME, config);
-    expect(runtime.agents().oracle).toEqual({});
+    expect(runtime.agents().oracle).toEqual({
+      skills: ['simplify'],
+      mcps: ['context7'],
+    });
+    expect(getAgentMcpList('oracle', runtime)).toEqual(['context7']);
   });
 });

@@ -2,12 +2,12 @@ import { AgentOverrideConfigSchema, PresetAgentsSchema } from './schema';
 
 /**
  * Config keys removed in this version (dropped, not migrated, except that
- * `backgroundJobs.enabled: false` maps to `"off"` and `"managed"` to `"native"`).
+ * `backgroundJobs.enabled: false` maps to `"off"`).
  *
  * A stale removed key must not invalidate the whole config file: the loader
  * strips each one from the raw layer before schema validation and reports a
- * "removed" warning, so every other user setting still loads. Strict schema
- * validation still rejects these keys when called without loader stripping.
+ * "removed" warning, so every other user setting still loads. The primary
+ * flag migration is file-only; programmatic agent overrides can use it.
  *
  * Paths use `*` for one arbitrary record key (a council preset name).
  * Delete entries (or this whole module) once the compatibility window ends.
@@ -16,7 +16,6 @@ const REMOVED_MANAGED_KEYS = [
   'backgroundJobs.maxSessionsPerAgent',
   'backgroundJobs.stopConfirmationMs',
   'backgroundJobs.wallClockTimeoutMs',
-  'backgroundJobs.concurrency',
   'backgroundJobs.sameProviderPolicy',
   'backgroundJobs.waitForUserGuard',
   'backgroundJobs.childInputWake',
@@ -47,23 +46,6 @@ const REMOVED_CONFIG_KEYS = [
   ...REMOVED_MANAGED_KEYS,
   'fallback.timeoutMs',
   'fallback.retry_on_empty',
-  'disabled_skills',
-  'disabled_mcps',
-  'agents.*.skills',
-  'agents.*.skills_add',
-  'agents.*.skills_remove',
-  'agents.*.skills_include_local',
-  'agents.*.mcps',
-  'presets.*.*.skills',
-  'presets.*.*.skills_add',
-  'presets.*.*.skills_remove',
-  'presets.*.*.skills_include_local',
-  'presets.*.*.mcps',
-  'presets.*.agents.*.skills',
-  'presets.*.agents.*.skills_add',
-  'presets.*.agents.*.skills_remove',
-  'presets.*.agents.*.skills_include_local',
-  'presets.*.agents.*.mcps',
   'fallback.runtimeOverride',
   'multiplexer.zellij_pane_mode',
   'webfetch',
@@ -75,40 +57,6 @@ const REMOVED_CONFIG_KEY_MESSAGES: Readonly<Record<string, string>> = {
     'Config key "backgroundJobs.enabled" was removed; use backgroundJobs.mode ("native" | "off") instead. enabled: false is still applied as mode "off".',
   webfetch:
     'webfetch config was removed; use disabled_tools: ["webfetch"] to use the native host tool',
-  disabled_skills:
-    'Config key "disabled_skills" was removed. Use an OpenCode skill.use policy in opencode.json[c] to deny Skill IDs globally.',
-  disabled_mcps:
-    'Config key "disabled_mcps" was removed. Use an OpenCode mcp.use policy in opencode.json[c] to deny MCP server names globally.',
-  'agents.*.skills':
-    'Per-agent skills arrays were removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'agents.*.skills_add':
-    'Per-agent skills_add was removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'agents.*.skills_remove':
-    'Per-agent skills_remove was removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'agents.*.skills_include_local':
-    'Per-agent skills_include_local was removed. OpenCode discovers project Skills; grant them with agents.<id>.permissions rules using action "skill".',
-  'agents.*.mcps':
-    'Per-agent mcps arrays were removed. Use OpenCode agents.<id>.permissions rules matching <server>_* in opencode.json[c].',
-  'presets.*.*.skills':
-    'Per-agent skills arrays were removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'presets.*.*.skills_add':
-    'Per-agent skills_add was removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'presets.*.*.skills_remove':
-    'Per-agent skills_remove was removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'presets.*.*.skills_include_local':
-    'Per-agent skills_include_local was removed. OpenCode discovers project Skills; grant them with agents.<id>.permissions rules using action "skill".',
-  'presets.*.*.mcps':
-    'Per-agent mcps arrays were removed. Use OpenCode agents.<id>.permissions rules matching <server>_* in opencode.json[c].',
-  'presets.*.agents.*.skills':
-    'Per-agent skills arrays were removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'presets.*.agents.*.skills_add':
-    'Per-agent skills_add was removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'presets.*.agents.*.skills_remove':
-    'Per-agent skills_remove was removed. Use OpenCode agents.<id>.permissions rules with action "skill" in opencode.json[c].',
-  'presets.*.agents.*.skills_include_local':
-    'Per-agent skills_include_local was removed. OpenCode discovers project Skills; grant them with agents.<id>.permissions rules using action "skill".',
-  'presets.*.agents.*.mcps':
-    'Per-agent mcps arrays were removed. Use OpenCode agents.<id>.permissions rules matching <server>_* in opencode.json[c].',
   ...Object.fromEntries(
     REMOVED_MANAGED_KEYS.map((path) => [
       path,
@@ -118,66 +66,14 @@ const REMOVED_CONFIG_KEY_MESSAGES: Readonly<Record<string, string>> = {
 };
 
 function removedConfigKeyMessage(path: string): string {
-  const segments = path.split('.');
-  for (const [pattern, message] of Object.entries(
-    REMOVED_CONFIG_KEY_MESSAGES,
-  )) {
-    const expected = pattern.split('.');
-    if (
-      expected.length === segments.length &&
-      expected.every((segment, index) =>
-        segment === '*' ? true : segment === segments[index],
-      )
-    ) {
-      return expected.includes('*')
-        ? `Config key "${path}" was removed. ${message}`
-        : message;
-    }
-  }
-  return `Config key "${path}" was removed in this version and is ignored; see docs/configuration.md`;
+  return (
+    REMOVED_CONFIG_KEY_MESSAGES[path] ??
+    `Config key "${path}" was removed in this version and is ignored; see docs/configuration.md`
+  );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-const REMOVED_AGENT_FIELDS = new Set([
-  'skills',
-  'skills_add',
-  'skills_remove',
-  'skills_include_local',
-  'mcps',
-  'primary',
-]);
-
-function withoutRemovedAgentFields(
-  value: Record<string, unknown>,
-): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(value).filter(([key]) => !REMOVED_AGENT_FIELDS.has(key)),
-  );
-}
-
-function isSanitizedStructuredAgentMap(value: unknown): boolean {
-  if (!isPlainObject(value)) return false;
-  const candidate: Record<string, unknown> = {};
-  for (const [name, override] of Object.entries(value)) {
-    if (!isPlainObject(override)) return false;
-    candidate[name] = withoutRemovedAgentFields(override);
-  }
-  return PresetAgentsSchema.safeParse(candidate).success;
-}
-
-function isFlatCustomAgentNamedAgents(
-  preset: Record<string, unknown>,
-): boolean {
-  if (!isPlainObject(preset.agents)) return false;
-  const agents = preset.agents;
-  if (PresetAgentsSchema.safeParse(agents).success) return false;
-  if (AgentOverrideConfigSchema.safeParse(agents).success) return true;
-  if (isSanitizedStructuredAgentMap(agents)) return false;
-  return AgentOverrideConfigSchema.safeParse(withoutRemovedAgentFields(agents))
-    .success;
 }
 
 function stripPath(
@@ -185,25 +81,16 @@ function stripPath(
   segments: string[],
   trail: string[],
   removed: string[],
-  flatAgentPresets: ReadonlySet<string>,
 ): void {
   const [head, ...rest] = segments;
   if (head === undefined) return;
-  if (
-    head === 'agents' &&
-    trail.length === 2 &&
-    trail[0] === 'presets' &&
-    flatAgentPresets.has(trail[1])
-  ) {
-    return;
-  }
   if (rest.length === 0) {
-    // A flat path can land on a structured preset's agent name.
+    // A structured preset may contain an agent literally named "primary".
     if (
+      head === 'primary' &&
       trail.length === 3 &&
       trail[0] === 'presets' &&
       trail[2] === 'agents' &&
-      !flatAgentPresets.has(trail[1]) &&
       isPlainObject(node[head])
     ) {
       return;
@@ -217,8 +104,22 @@ function stripPath(
   const keys = head === '*' ? Object.keys(node) : [head];
   for (const key of keys) {
     const child = node[key];
-    if (isPlainObject(child))
-      stripPath(child, rest, [...trail, key], removed, flatAgentPresets);
+    if (!isPlainObject(child)) continue;
+    if (
+      key === 'agents' &&
+      rest.length === 2 &&
+      trail[0] === 'presets' &&
+      trail.length === 2
+    ) {
+      // Do not walk into provider options on a flat agent named "agents".
+      const { primary: _primary, ...override } = child;
+      if (
+        !PresetAgentsSchema.safeParse(child).success &&
+        AgentOverrideConfigSchema.safeParse(override).success
+      )
+        continue;
+    }
+    stripPath(child, rest, [...trail, key], removed);
   }
 }
 
@@ -242,24 +143,9 @@ export function stripRemovedConfigKeys(
   ) {
     jobs.mode = 'off';
   }
-  if (isPlainObject(jobs) && jobs.mode === 'managed') {
-    jobs.mode = 'native';
-    onRemoved(
-      'Config value backgroundJobs.mode "managed" was removed; "native" is applied instead. Use "off" to disable Slim task tools and (by default) session presets.',
-      'backgroundJobs.mode',
-    );
-  }
-  const flatAgentPresets = new Set<string>();
-  if (isPlainObject(rawConfig.presets)) {
-    for (const [name, preset] of Object.entries(rawConfig.presets)) {
-      if (isPlainObject(preset) && isFlatCustomAgentNamedAgents(preset)) {
-        flatAgentPresets.add(name);
-      }
-    }
-  }
   const removed: string[] = [];
   for (const path of REMOVED_CONFIG_KEYS) {
-    stripPath(rawConfig, path.split('.'), [], removed, flatAgentPresets);
+    stripPath(rawConfig, path.split('.'), [], removed);
   }
   for (const path of removed) onRemoved(removedConfigKeyMessage(path), path);
 }

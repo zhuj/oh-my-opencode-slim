@@ -50,8 +50,7 @@ Returns a record of McpConfig objects to the main plugin
    - User configuration is merged with defaults, **user wins on key collisions**
      (a user-defined `mcp.<name>` entry is never replaced by a built-in; see
      `getOverriddenBuiltinMcpKeys()` and issue #1290)
-   - All built-in servers are registered; the removed `disabled_mcps` selector
-     does not filter startup registration
+   - `disabled_mcps` filters Slim built-ins before registration.
 
 2. **Integration phase** (during agent execution):
    - MCP servers are registered with the MCP runtime
@@ -103,8 +102,7 @@ permissions and policies:
 - Role defaults: `DEFAULT_AGENT_MCPS` from `src/config/agent-mcps.ts`
 - Marketplace packages keep their manifest MCP capability ceilings
 
-The removed `disabled_mcps` and per-agent `mcps` selectors are dropped with
-warnings and do not filter registration.
+Per-agent `mcps` selections customize role grants before native permissions.
 
 
 ## Error Handling

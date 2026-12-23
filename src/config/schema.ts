@@ -1,10 +1,39 @@
 import { z } from 'zod';
 import { MarketplacePackageIdSchema } from '../marketplace/id-schema';
-import { AGENT_THEME_COLORS } from './constants';
+import { SkillCommandModeSchema } from '../skill-command-mode';
+import { parseModelReference } from '../utils/session';
+import { AGENT_THEME_COLORS, STRING_ONLY_PERMISSION_KEYS } from './constants';
 import { CouncilConfigSchema } from './council-schema';
 import { ProviderModelIdSchema } from './model-id-schema';
+import { isLegacyModelSentinel } from './model-sentinel';
 
-export { ProviderModelIdSchema } from './model-id-schema';
+export { ProviderModelIdSchema };
+
+// Preserve authored order: native permissions are evaluated last-match-wins.
+const PermissionActionSchema = z.enum(['ask', 'allow', 'deny']);
+const PermissionRuleSchema = z.union([
+  PermissionActionSchema,
+  z.record(z.string(), PermissionActionSchema),
+]);
+const PermissionObjectSchema = z
+  .record(z.string(), PermissionRuleSchema)
+  .superRefine((permission, ctx) => {
+    for (const key of STRING_ONLY_PERMISSION_KEYS) {
+      const value = permission[key];
+      if (value !== undefined && typeof value !== 'string') {
+        ctx.addIssue({
+          code: 'custom',
+          path: [key],
+          message: "Expected 'ask' | 'allow' | 'deny'",
+        });
+      }
+    }
+  });
+
+const PermissionConfigSchema = z.union([
+  PermissionActionSchema,
+  PermissionObjectSchema,
+]);
 
 const AgentColorSchema = z.union([
   z
@@ -35,7 +64,7 @@ const SidebarConfigSchema = z
       .boolean()
       .optional()
       .describe(
-        'Master switch for the OMOS TUI sidebar surface (the agent list it renders and its state file). When false, the plugin never registers or renders the sidebar and writes no sidebar state; the other OMOS TUI surfaces (/preset, /killall, /subagent, update notice) are unaffected, and the native host sidebar is untouched. Defaults to true.',
+        'Master switch for the OMOS TUI sidebar surface (the agent list it renders and its state file). When false, the plugin never registers or renders the sidebar and writes no sidebar state, and /queue is disabled; the other OMOS TUI surfaces (/preset, /killall, /subagent, update notice) are unaffected, and the native host sidebar is untouched. Defaults to true.',
       ),
     agentNameColor: SidebarColorSchema.optional().describe(
       'Override color for agent names in the OMOS TUI sidebar independently of model labels and OpenCode prompt styling. Accepts #RRGGBB, "agent" (follow each agent\'s resolved color), "text", "muted", or a theme token (primary, secondary, accent, success, warning, error, info). Unset keeps each agent\'s resolved color.',
@@ -48,22 +77,64 @@ const SidebarConfigSchema = z
 
 // Agent override configuration (distinct from SDK's AgentConfig)
 const ModelInheritanceSourceSchema = z.enum(['session', 'orchestrator']);
+// Agent configs also accept bare host model IDs and legacy model sentinels.
+const AgentModelIdSchema = z
+  .string()
+  .refine(
+    (value) => parseModelReference(value) !== null,
+    'Use provider/model[#variant]',
+  );
+
+const ChainModelIdSchema = AgentModelIdSchema.refine(
+  (value) => !isLegacyModelSentinel(value),
+  'Selected-model aliases apply to a scalar model. For a fallback chain use inheritModelFrom.',
+);
 export const AgentModelCandidateSchema = z.union([
-  ProviderModelIdSchema,
-  z.object({
-    id: ProviderModelIdSchema,
-    variant: z.string().optional(),
-  }),
+  ChainModelIdSchema,
+  z.object({ id: ChainModelIdSchema, variant: z.string().optional() }),
 ]);
+
+export const SubagentScopeSchema = z.array(
+  z
+    .string()
+    .refine(
+      (value) => /^@?[a-z][a-z0-9_-]*$/i.test(value.trim()),
+      'Expected a specialist agent name or @mention',
+    ),
+);
 
 export const AgentOverrideConfigSchema = z
   .object({
     model: z
-      .union([z.string(), z.array(AgentModelCandidateSchema).min(1)])
+      .union([
+        AgentModelIdSchema,
+        z.array(AgentModelCandidateSchema).min(1),
+        z.object({ dynamic: z.enum(['selected']) }),
+      ])
       .optional(),
     inheritModelFrom: ModelInheritanceSourceSchema.optional(),
     temperature: z.number().min(0).max(2).optional(),
     variant: z.string().optional().catch(undefined),
+    skills: z.array(z.string()).optional(), // skills this agent can use ("*" = all, "!item" = exclude)
+    skills_add: z
+      .array(z.string())
+      .optional()
+      .describe(
+        "Skill names to add to this agent's effective skills list. Applied after the resolved `skills` list during config resolution; removal via `skills_remove` wins. Folded into `skills` at resolution time.",
+      ),
+    skills_remove: z
+      .array(z.string())
+      .optional()
+      .describe(
+        "Skill names to remove from this agent's effective skills list. Applied after `skills_add` during config resolution, so removal wins over addition. Folded into `skills` at resolution time.",
+      ),
+    skills_include_local: z
+      .boolean()
+      .optional()
+      .describe(
+        'When true, adds valid native skills from the current/ancestor project `.opencode/skills/**/SKILL.md` and `.agents/skills/**/SKILL.md` trees before `skills_remove`. Supplemental, global and external skill sources are not automatically granted.',
+      ),
+    mcps: z.array(z.string()).optional(), // MCPs this agent can use ("*" = all, "!item" = exclude)
     prompt: z.string().min(1).optional(),
     orchestratorPrompt: z.string().min(1).optional(),
     options: z.record(z.string(), z.unknown()).optional(), // provider-specific model options (e.g., textVerbosity, thinking budget)
@@ -72,6 +143,14 @@ export const AgentOverrideConfigSchema = z
       'Agent display color as #RRGGBB or an OpenCode theme color',
     ),
     description: z.string().min(1).optional(),
+    primary: z
+      .boolean()
+      .optional()
+      .describe('Expose a custom agent in the host primary-agent roster.'),
+    subagents: SubagentScopeSchema.optional().describe(
+      'Restrict a primary agent to the listed delegates using native subagent permissions. An explicit delegation permission takes precedence.',
+    ),
+    permission: PermissionConfigSchema.optional(), // tool-level permission rules enforced by the SDK
   })
   .strict();
 
@@ -331,6 +410,10 @@ export const PresetAgentsSchema = z.record(
   AgentOverrideConfigSchema,
 );
 
+/** Dynamic model reference resolved at runtime (e.g. the UI-selected model).
+ *  `dynamic` is an enum so additional strategies can be added later. */
+export type DynamicModelRef = { dynamic: 'selected' };
+
 export type Preset = z.infer<typeof PresetAgentsSchema>;
 
 const MarketplacePackageIdsSchema = z
@@ -455,6 +538,13 @@ export const InterviewOutputFolderSchema = z
     'outputFolder must be a relative path without parent-directory traversal',
   );
 
+const ResourcePrefixSchema = z
+  .string()
+  .regex(
+    /^(?![\\/])(?![A-Za-z]:[\\/])(?!.*(?:^|[\\/])\.\.(?:[\\/]|$)).+$/,
+    'resource prefixes must be relative paths without parent-directory traversal',
+  );
+
 export const InterviewConfigSchema = z.object({
   enabled: z
     .boolean()
@@ -482,6 +572,25 @@ export const InterviewConfigSchema = z.object({
 
 export type InterviewConfig = z.infer<typeof InterviewConfigSchema>;
 
+const AdmissionLimitSchema = z.number().int().min(0).max(1000);
+const BackgroundAdmissionConcurrencySchema = z
+  .object({
+    defaultConcurrency: AdmissionLimitSchema.optional().describe(
+      'Default open admission cap. 0 means unlimited.',
+    ),
+    providerConcurrency: z
+      .record(z.string().min(1), AdmissionLimitSchema)
+      .optional()
+      .describe('Caps by provider. A cap of 0 is unlimited for that provider.'),
+    modelConcurrency: z
+      .record(z.string().min(1), AdmissionLimitSchema)
+      .optional()
+      .describe(
+        'Caps by provider/model. Model overrides provider, then the default.',
+      ),
+  })
+  .strict();
+
 const BackgroundJobsConfigStrictSchema = z.object({
   strategy: z
     .never({
@@ -490,11 +599,22 @@ const BackgroundJobsConfigStrictSchema = z.object({
     })
     .optional(),
   mode: z
-    .enum(['native', 'off'])
+    .enum(['managed', 'native', 'off'])
     .optional()
     .describe(
-      'Slim task controls: "native" (default) exposes task_status, task_cancel, task_reply and task_report; "off" registers none. Both use the native OpenCode lifecycle. Session preset routing defaults to on in native and off in off; sessionPresetRouting overrides that default.',
+      'OpenCode owns execution in every mode. An omitted mode or the legacy "managed" value enables Slim admission and task controls. "native" keeps native task controls and enables admission when configured. "off" disables Slim task tools and admission. The separate sessionPresetRouting setting overrides preset routing.',
     ),
+  queue: z
+    .object({
+      enabled: z
+        .boolean()
+        .optional()
+        .describe(
+          'Override admission queue enablement. mode "off" disables the queue.',
+        ),
+    })
+    .strict()
+    .optional(),
   enabled: z
     .never({
       error: 'backgroundJobs.enabled was removed; use backgroundJobs.mode',
@@ -554,12 +674,7 @@ const BackgroundJobsConfigStrictSchema = z.object({
         'backgroundJobs.stopConfirmationMs was removed with the managed lifecycle',
     })
     .optional(),
-  concurrency: z
-    .never({
-      error:
-        'backgroundJobs.concurrency was removed with the managed lifecycle',
-    })
-    .optional(),
+  concurrency: BackgroundAdmissionConcurrencySchema.optional(),
   sameProviderPolicy: z
     .never({
       error:
@@ -623,16 +738,18 @@ function sanitizeBackgroundJobsConfig(value: unknown): unknown {
     );
     return {};
   }
-  if (
-    !Object.hasOwn(value, 'mode') ||
-    BackgroundJobsConfigStrictSchema.shape.mode.safeParse(value.mode).success
-  )
-    return value;
+  const dropped = (['mode', 'queue', 'concurrency'] as const).filter(
+    (key) =>
+      Object.hasOwn(value, key) &&
+      !BackgroundJobsConfigStrictSchema.shape[key].safeParse(value[key])
+        .success,
+  );
+  if (!dropped.length) return value;
   emitBackgroundJobsDiagnostic(
-    `${BACKGROUND_JOBS_INVALID_VALUE_MESSAGE} (dropped backgroundJobs keys: mode)`,
+    `${BACKGROUND_JOBS_INVALID_VALUE_MESSAGE} (dropped backgroundJobs keys: ${dropped.join(', ')})`,
   );
   const result = { ...value };
-  delete result.mode;
+  for (const key of dropped) delete result[key];
   return result;
 }
 
@@ -804,11 +921,18 @@ export const DISABLED_COMMANDS_VALUES = [
   'preset',
   'killall',
   'subagent',
+  'queue',
 ] as const;
 
 const RawPluginConfigSchema = z
   .object({
     preset: z.string().optional(),
+    routingBlock: z
+      .boolean()
+      .optional()
+      .describe(
+        'Opt in to a static agent inventory in the orchestrator prompt. OpenCode always provides the native permission-filtered roster.',
+      ),
     setDefaultAgent: z.boolean().optional(),
     sessionPresetRouting: z
       .boolean()
@@ -838,8 +962,11 @@ const RawPluginConfigSchema = z
       .boolean()
       .optional()
       .describe(
-        'Master switch for all OMOS TUI surfaces (sidebar, /preset, /killall, /subagent, update notice). When false, the TUI entry registers nothing and the server records no sidebar state; other server-side features are untouched. Defaults to true.',
+        'Master switch for all OMOS TUI surfaces (sidebar, /preset, /killall, /subagent, /queue, update notice). When false, the TUI entry registers nothing and the server records no sidebar state; other server-side features are untouched. Defaults to true.',
       ),
+    skillCommandMode: SkillCommandModeSchema.optional().describe(
+      'Mode for plugin-generated skill slash commands: "full" (default) inlines the skill body, "reference" asks the skill tool to load the exact skill ID, and "none" omits the generated command. SKILL.md slim.command overrides this value, including when it is "none". Does not disable skills or explicit commands. Reload required for global changes.',
+    ),
     compactSidebar: z
       .boolean()
       .optional()
@@ -856,7 +983,7 @@ const RawPluginConfigSchema = z
       .union([z.boolean(), SidebarConfigSchema])
       .optional()
       .describe(
-        'Master switch or styling options for the OMOS TUI sidebar surface (the agent list it renders and its state file). Pass false (or { enabled: false }) to never register or render the sidebar and write no sidebar state; the other OMOS TUI surfaces (/preset, /killall, /subagent, update notice) are unaffected, and the native host sidebar is untouched. Pass an object with agentNameColor and/or modelColor to style sidebar agent names and model labels independently. Defaults to true.',
+        'Master switch or styling options for the OMOS TUI sidebar surface (the agent list it renders and its state file). Pass false (or { enabled: false }) to never register or render the sidebar and write no sidebar state, and disable the dependent /queue command; the other OMOS TUI surfaces (/preset, /killall, /subagent, update notice) are unaffected, and the native host sidebar is untouched. Pass an object with agentNameColor and/or modelColor to style sidebar agent names and model labels independently. Defaults to true.',
       ),
     liveConfigRefresh: z
       .boolean()
@@ -897,11 +1024,23 @@ const RawPluginConfigSchema = z
           'nudging delegation to @observer. "direct": always passes ' +
           'attachments to the orchestrator untouched.',
       ),
+    disabled_mcps: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'MCP server names excluded from Slim MCP grants and registration.',
+      ),
     disabled_tools: z
       .array(z.string())
       .optional()
       .describe(
         'Tool names to disable completely. Disabled tools are not registered with OpenCode and cannot be used by agents.',
+      ),
+    disabled_skills: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Skill names excluded from Slim Skill grants, even if selected.',
       ),
     autoinvoke_skills: z
       .union([
@@ -954,6 +1093,12 @@ const RawPluginConfigSchema = z
     tmux: z
       .never({ error: 'tmux config was removed; use multiplexer.*' })
       .optional(),
+    resource_prefixes: z
+      .array(ResourcePrefixSchema)
+      .optional()
+      .describe(
+        'Ordered project-local resource roots. Defaults to .local, .local/.slim, and .opencode. An empty array disables supplemental discovery.',
+      ),
   })
   .superRefine((value, ctx) => {
     if (value.agents) {

@@ -28,7 +28,7 @@ Each agent is a **prompt-driven specialist** with a factory function that create
 - **Agent colors**: Optional per-agent hex or theme-color overrides; no defaults (colorless agents get the host TUI's distinct palette colors)
 - **Permission wildcards**: Applied via `applyDefaultPermissions()` in `index.ts`
 - **Model resolution**: Supports string models, explicit `inheritModelFrom` policies, and priority-ordered arrays (`_modelArray`) for runtime fallback
-- **Skill permissions**: Role default Skill grants from `getSkillPermissionsForAgent()`, registered before native `agents.<id>.permissions` rules
+- **Skill permissions**: One config projection compiles selection, admission, and authorization; native host permissions remain authoritative within Marketplace package ceilings.
 - **Council synthesis**: Uses `createReadOnlyAgentPermission()` to allow evidence inspection while denying writes, shell, Code Mode and delegation
 
 ### Pass-local Resolution
@@ -43,6 +43,24 @@ after its existing enabled gate; the registry remains synchronous. Permission
 policies and host precedence do not change. Shared capabilities/ID schemas do
 not load the full manifest graph.
 
+Read-only construction uses `RuntimeConfig.agentProjection()` directly rather
+than cloning the public `agents()` view. Model fallback arrays remain cached
+per config generation. Inference-only construction skips prompt templates and
+base-layer assembly.
+
+### Prompt Layers and Templates
+
+`prompt-layers.ts` prepends one static role, evidence, and output contract to
+constructed agents. Prompts marked with `<!-- slim-prompt-template:v1 -->`
+expand the registered `{{slim.section.*}}` placeholders from
+`prompt-sections.ts`; unmarked prompts remain literal. Unknown or malformed
+section tokens fail with their source. Inline prompts keep precedence over
+replacement files, and append files are rendered separately. Primary agents'
+`agents` section uses the same normalized `subagents` scope as the release's
+routing catalog; an explicit task permission that overrides the scope also
+suppresses that scoped inventory. All sections depend only on configuration
+and host capabilities, keeping construction deterministic.
+
 ### Agent Lifecycle
 
 1. **Agent creation**: `createAgents(config)` instantiates all agents with merged configuration
@@ -51,6 +69,14 @@ not load the full manifest graph.
 4. **Task-rejection instruction**: `appendTaskRejectionInstruction()` appends the "outside your role" instruction to specialist prompts (`task-rejection.ts`)
 5. **Display name injection**: Orchestrator prompt rewrites `@agent` mentions to user-configured display names
 6. **Configuration export**: `getAgentConfigs()` converts `AgentDefinition` to OpenCode SDK format with classification metadata
+
+The loader strips legacy custom `primary` flags from Slim config; native
+OpenCode agent modes are independent. `subagents` allowlists compile onto
+ordered native delegation rules and feed
+the same inventory to marked prompt templates. OpenCode resolves the
+effective roster and authorization. Templates are opt-in and use the shared
+`prompt-sections.ts` definitions after selecting the inline/file/default base
+and independent append file.
 
 ## Flow
 
@@ -106,6 +132,7 @@ The council agent is a read-only synthesis specialist:
 ### Model Resolution and Fallback
 
 - **Priority arrays**: When `model` is configured as an array in user config, it's stored as `_modelArray`
+- **Selected-model references**: `{ dynamic: "selected" }` clears the factory model and fallback chain, retaining only an explicitly nonempty variant. `firstModelId` shares scalar/array lookup across configuration and factories.
 - **Explicit inheritance**: `inheritModelFrom: "session"` and `"orchestrator"` leave the agent model unset so OpenCode follows the live parent/orchestrator model, including later runtime fallback switches
 - **Runtime fallback**: ForegroundFallbackManager resolves models at runtime when API errors occur; independent specialist chains follow a real parent fallback through v2's per-call model/variant override.
 - **Preset overrides**: Runtime presets can override model/variant/temperature per agent
@@ -140,7 +167,7 @@ return {
 2. **Task delegation**: Orchestrator delegates to specialists via the v2 host's `subagent` tool and its `agent` parameter
 3. **Session tracking**: `sessionAgentMap` tracks which agent owns each session for TUI prompts
 4. **Model resolution**: ForegroundFallbackManager handles runtime model switching for rate limits
-5. **Permission system**: Role default Skill grants and MCP defaults are registered before native `agents.<id>.permissions` rules; role default MCP access uses `<mcp>_*` actions on configured servers. Removed `skills*`/`mcps`/`disabled_skills`/`disabled_mcps` selectors leave native `skill.use`/`mcp.use` policies as the user controls; a removed per-agent `permission` field refuses startup. Ordinary agents get no child replay or session writes; Marketplace manifest ceilings still apply
+5. **Permission system**: Slim Skill selectors, MCP selectors, and legacy per-agent `permission` compile into native registration rules before native host rules. Ordinary children use the host rule list unchanged; Marketplace admission ceilings still apply.
 
 ### Delegation Guidance
 

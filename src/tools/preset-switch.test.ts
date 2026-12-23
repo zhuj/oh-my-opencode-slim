@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { parse } from 'jsonc-parser';
 import type { PluginConfig } from '../config';
 import { loadPluginConfig } from '../config/loader';
 import { resolvePreset } from '../config/presets';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import {
   buildPresetSummary,
   clearProjectPresetOnDisk,
@@ -32,7 +32,7 @@ beforeEach(() => {
   previousXdgConfigHome = process.env.XDG_CONFIG_HOME;
   previousOpenCodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
   previousPresetEnv = process.env.OH_MY_OPENCODE_SLIM_PRESET;
-  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-preset-switch-'));
+  tempDir = createTmpDir();
   process.env.XDG_DATA_HOME = tempDir;
   process.env.XDG_CONFIG_HOME = path.join(tempDir, 'xdg-config');
   delete process.env.OPENCODE_CONFIG_DIR;
@@ -68,7 +68,7 @@ afterEach(() => {
     process.env.OH_MY_OPENCODE_SLIM_PRESET = previousPresetEnv;
   }
 
-  fs.rmSync(tempDir, { recursive: true, force: true });
+  removeTmpDir(tempDir);
 });
 
 test('lists inherited presets without writing ancestor project configs', () => {
@@ -258,7 +258,7 @@ test('preset lookup uses runtime model inheritance rules across all layers', () 
   expect(presets.fromUser).toEqual(runtimePresets?.fromUser);
 });
 
-test('effective preset reads drop stale selector fields without rewriting the file', () => {
+test('effective presets repair legacy MCP masks without rewriting the file', () => {
   const projectDir = path.join(tempDir, 'project');
   const userPath = path.join(
     tempDir,
@@ -296,15 +296,15 @@ test('effective preset reads drop stale selector fields without rewriting the fi
 
   const catalog = getAllConfiguredPresets(projectDir);
   const runtime = loadPluginConfig(projectDir, { silent: true });
-  expect(resolvePreset('legacy', catalog).explorer).toEqual({});
-  expect(resolvePreset('legacy', catalog).oracle).toEqual({
-    model: 'test/project',
-  });
-  expect(runtime.presets?.legacy?.explorer).toEqual({});
-  expect(runtime.presets?.legacy?.oracle).toEqual({
-    model: 'test/project',
-  });
-  expect(getEditablePreset(projectDir, 'legacy').agents.explorer).toEqual({});
+  const explorer = { mcps: ['context7', 'gh_grep'], skills: ['codemap'] };
+  const oracle = { model: 'test/project', mcps: ['context7'] };
+  expect(resolvePreset('legacy', catalog).explorer).toEqual(explorer);
+  expect(resolvePreset('legacy', catalog).oracle).toEqual(oracle);
+  expect(runtime.presets?.legacy?.explorer).toEqual(explorer);
+  expect(runtime.presets?.legacy?.oracle).toEqual(oracle);
+  expect(getEditablePreset(projectDir, 'legacy').agents.explorer?.mcps).toEqual(
+    [],
+  );
   expect(fs.readFileSync(userPath)).toEqual(originalBytes);
 
   // A closer project layer still merges over the sanitized user layer.
@@ -317,6 +317,7 @@ test('effective preset reads drop stale selector fields without rewriting the fi
   expect(
     resolvePreset('legacy', getAllConfiguredPresets(projectDir)).explorer,
   ).toEqual({
+    ...explorer,
     model: 'test/explorer',
   });
   expect(fs.readFileSync(userPath)).toEqual(originalBytes);

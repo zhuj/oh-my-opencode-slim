@@ -1,6 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { stripComments } from 'jsonc-parser';
+import {
+  assertSkillPolicyConfig,
+  InvalidSkillPolicyError,
+} from '../utils/skill-policy-validation';
 import { DEFAULT_DISABLED_AGENTS } from './constants';
 import { COUNCIL_CONFIG_KEYS } from './council-schema';
 import {
@@ -8,6 +12,7 @@ import {
   validateExplicitHostConfig,
 } from './feature-gates';
 import { parseJsonConfigText } from './jsonc';
+import { repairLegacyExplorerMcps } from './legacy-preset-defaults';
 import { getConfigSearchDirs } from './paths';
 import type { ResolvedPresetMap } from './presets';
 import {
@@ -476,6 +481,7 @@ export function loadRawPluginConfigFromPath(
       }
       return null;
     }
+    assertSkillPolicyConfig(rawConfig, configPath);
     // Every non-fatal fix is reported the same way: onWarning first, then the
     // console unless this read asked for silence.
     const emitWarning = (
@@ -492,6 +498,10 @@ export function loadRawPluginConfigFromPath(
     // every other user setting). Reported per key, not migrated.
     stripRemovedConfigKeys(rawConfig, (message) =>
       emitWarning('removed-key', message),
+    );
+
+    repairLegacyExplorerMcps(rawConfig, (message) =>
+      emitWarning('normalized', message),
     );
 
     // Same for enum members removed from disabled_* arrays: strip them
@@ -563,6 +573,7 @@ export function loadRawPluginConfigFromPath(
     return layerConfig;
   } catch (error) {
     if (error instanceof UnsupportedHostConfigError) throw error;
+    if (error instanceof InvalidSkillPolicyError) throw error;
     // File doesn't exist or isn't readable - this is expected and fine
     if (
       error instanceof Error &&

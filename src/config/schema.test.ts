@@ -9,6 +9,7 @@ import {
 } from 'bun:test';
 import { z } from 'zod';
 import {
+  AgentOverrideConfigSchema,
   DISABLED_COMMANDS_VALUES,
   DISABLED_HOOKS_VALUES,
   InterviewConfigSchema,
@@ -52,6 +53,26 @@ it('validates the opt-in question timeout boundaries', () => {
   ).toBe(false);
 });
 
+describe('skillCommandMode', () => {
+  it.each(['none', 'full', 'reference'])('accepts %s at the root', (mode) => {
+    expect(PluginConfigSchema.parse({ skillCommandMode: mode })).toEqual({
+      skillCommandMode: mode,
+    });
+  });
+
+  it('keeps an omitted mode unset for config-layer inheritance', () => {
+    expect(PluginConfigSchema.parse({})).not.toHaveProperty('skillCommandMode');
+  });
+
+  it.each(
+    ['FULL', '', 'disabled', null, false, 1, {}, []].map((mode) => [mode]),
+  )('rejects invalid root mode %j', (skillCommandMode) => {
+    expect(PluginConfigSchema.safeParse({ skillCommandMode }).success).toBe(
+      false,
+    );
+  });
+});
+
 describe('ProviderModelIdSchema', () => {
   it('accepts and preserves model remainders with spaces and nested segments', () => {
     const ids = [
@@ -64,8 +85,37 @@ describe('ProviderModelIdSchema', () => {
     for (const id of ids) {
       const result = ProviderModelIdSchema.safeParse(id);
       expect(result.success).toBe(true);
+      if (result.success) expect(result.data).toBe(id);
+    }
+  });
+
+  it('accepts qualified references with nested paths and literal model colons', () => {
+    const references = [
+      'openai/team/gpt-5.6',
+      'openai/team/gpt-5.6:high',
+      'openai/team/gpt-5.6:2026:high',
+    ];
+
+    for (const reference of references) {
+      const result = ProviderModelIdSchema.safeParse(reference);
+
+      expect(result.success).toBe(true);
+    }
+  });
+
+  it('accepts qualified references with optional hash variants losslessly', () => {
+    const references = [
+      'openai/gpt-5.6#high',
+      'openai/team/gpt-5.6:2026#high',
+      'openai/team/gpt-5.6:2026',
+    ];
+
+    for (const reference of references) {
+      const result = ProviderModelIdSchema.safeParse(reference);
+
+      expect(result.success).toBe(true);
       if (result.success) {
-        expect(result.data).toBe(id);
+        expect(result.data).toBe(reference);
       }
     }
   });
@@ -81,6 +131,35 @@ describe('ProviderModelIdSchema', () => {
       'provider name/model',
     ]) {
       expect(ProviderModelIdSchema.safeParse(id).success).toBe(false);
+    }
+  });
+
+  it('rejects providerless references', () => {
+    const references = ['gpt-5.6', 'gpt-5.6:high', 'gpt-5.6#high'];
+
+    for (const reference of references) {
+      const result = ProviderModelIdSchema.safeParse(reference);
+
+      expect(result.success).toBe(false);
+    }
+  });
+
+  it('rejects malformed provider, model, and variant delimiters', () => {
+    const references = [
+      'openai//gpt-5.6',
+      'openai/gpt-5.6/',
+      'openai/gpt-5.6#',
+      'openai/team/gpt-5.6#high#extra',
+      '$gpt-5.6#high',
+      'openai$#high',
+      'openai$$team/gpt-5.6#high',
+      'openai$team/gpt-5.6##high',
+    ];
+
+    for (const reference of references) {
+      const result = ProviderModelIdSchema.safeParse(reference);
+
+      expect(result.success).toBe(false);
     }
   });
 });
@@ -152,6 +231,29 @@ describe('PluginConfigSchema fallback settings', () => {
         }).success,
       ).toBe(false);
     }
+  });
+});
+
+describe('PluginConfigSchema resource prefixes', () => {
+  it('rejects absolute, parent-traversing, and blank prefixes', () => {
+    for (const prefix of [
+      '/outside',
+      '../outside',
+      '',
+      'C:\\outside',
+      '\\\\server\\share',
+    ]) {
+      expect(
+        PluginConfigSchema.safeParse({ resource_prefixes: [prefix] }).success,
+      ).toBe(false);
+    }
+  });
+
+  it('preserves an omitted field and explicit empty list', () => {
+    expect(PluginConfigSchema.parse({}).resource_prefixes).toBeUndefined();
+    expect(
+      PluginConfigSchema.parse({ resource_prefixes: [] }).resource_prefixes,
+    ).toEqual([]);
   });
 });
 
@@ -247,6 +349,35 @@ describe('PluginConfigSchema preset syntax', () => {
     const generated = z.toJSONSchema(PresetSchema) as { oneOf?: unknown[] };
 
     expect(generated.oneOf).toHaveLength(3);
+  });
+});
+
+describe('AgentOverrideConfigSchema model', () => {
+  it('preserves valid fallback entries and variants', () => {
+    const model = [
+      'providerless-model',
+      { id: 'openai/team/gpt-5.6:2026#high', variant: 'max' },
+    ];
+
+    const result = AgentOverrideConfigSchema.safeParse({ model });
+
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.model).toEqual(model);
+    }
+  });
+
+  it('preserves the dynamic selected-model reference', () => {
+    const result = AgentOverrideConfigSchema.safeParse({
+      model: { dynamic: 'selected' },
+      variant: 'high',
+    });
+
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.model).toEqual({ dynamic: 'selected' });
+      expect(result.data.variant).toBe('high');
+    }
   });
 });
 
@@ -349,6 +480,7 @@ describe('PluginConfigSchema disabled_hooks and disabled_commands', () => {
       'preset',
       'killall',
       'subagent',
+      'queue',
     ]);
   });
 
@@ -487,6 +619,22 @@ describe('MultiplexerConfigSchema', () => {
     const message = warnSpy.mock.calls[0]?.[0] as string;
     expect(message).toContain('Invalid multiplexer config value');
     expect(message).toContain('equalize_panes');
+  });
+
+  it('accepts explicit viewer choices and drops invalid viewer values', () => {
+    expect(MultiplexerConfigSchema.parse({ viewer: 'tui' }).viewer).toBe('tui');
+    expect(MultiplexerConfigSchema.parse({ viewer: 'mini' }).viewer).toBe(
+      'mini',
+    );
+    const bad = MultiplexerConfigSchema.safeParse({ viewer: 'full' });
+    // An unknown interface disables pane management rather than failing the
+    // whole plugin config (same policy as every other multiplexer key).
+    expect(bad.success).toBe(true);
+    if (bad.success) {
+      expect(bad.data.type).toBe('none');
+      // The host resolves the omitted viewer to its v1/v2 default.
+      expect(bad.data.viewer).toBeUndefined();
+    }
   });
 
   it('exports an unsanitized schema that keeps invalid values visible', () => {
@@ -659,6 +807,11 @@ describe('InterviewConfigSchema outputFolder', () => {
     expect(
       InterviewConfigSchema.safeParse({
         outputFolder: String.raw`interviews\specs`,
+      }).success,
+    ).toBe(true);
+    expect(
+      InterviewConfigSchema.safeParse({
+        outputFolder: '.local/interviews/specs',
       }).success,
     ).toBe(true);
   });
@@ -1005,7 +1158,6 @@ describe('PluginConfigSchema backgroundJobs', () => {
     'maxSessionsPerAgent',
     'stopConfirmationMs',
     'wallClockTimeoutMs',
-    'concurrency',
     'sameProviderPolicy',
     'waitForUserGuard',
     'childInputWake',
@@ -1181,19 +1333,28 @@ describe('PluginConfigSchema autoinvoke_skills', () => {
   });
 });
 
-describe('retired config keys', () => {
-  it('does not advertise routingBlock or agent subagents', () => {
+describe('Slim scope configuration', () => {
+  it('advertises the static inventory toggle and accepts native-backed scopes', () => {
     const schema = z.toJSONSchema(PluginConfigSchema, { io: 'input' });
-    expect(schema.properties).not.toHaveProperty('routingBlock');
-    expect(PluginConfigSchema.parse({ routingBlock: false })).toEqual({});
+    expect(schema.properties).toHaveProperty('routingBlock');
+    expect(PluginConfigSchema.parse({ routingBlock: false })).toEqual({
+      routingBlock: false,
+    });
     expect(
       PluginConfigSchema.safeParse({
-        agents: { orchestrator: { model: 'x/y', subagents: ['fixer'] } },
+        agents: {
+          coordinator: { model: 'x/y', primary: true, subagents: ['@fixer'] },
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      PluginConfigSchema.safeParse({
+        agents: { orchestrator: { model: 'x/y', subagents: ['@*'] } },
       }).success,
     ).toBe(false);
   });
 
-  it('rejects the removed per-agent skill and mcps selector fields', () => {
+  it('accepts per-agent Skill, MCP and permission fields at root and in presets', () => {
     const fields: Array<[string, unknown]> = [
       ['skills', ['codemap']],
       ['skills_add', ['simplify']],
@@ -1204,17 +1365,17 @@ describe('retired config keys', () => {
     ];
     for (const [field, value] of fields) {
       expect(
-        PluginConfigSchema.safeParse({
+        PluginConfigSchema.parse({
           agents: { oracle: { model: 'x/y', [field]: value } },
-        }).success,
-      ).toBe(false);
+        }).agents?.oracle,
+      ).toMatchObject({ [field]: value });
       expect(
         PluginConfigSchema.safeParse({
           presets: {
             mine: { agents: { oracle: { model: 'x/y', [field]: value } } },
           },
         }).success,
-      ).toBe(false);
+      ).toBe(true);
     }
   });
 
