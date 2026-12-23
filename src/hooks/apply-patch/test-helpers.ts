@@ -1,30 +1,33 @@
-import { afterEach, expect } from 'bun:test';
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
-import os from 'node:os';
+import { expect } from 'bun:test';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { derive, joinBom, parse } from '@opencode/util/patch';
+import { createTmpDir, removeTmpDir } from '../../test-utils';
 
 import { rewritePatch } from './rewrite';
 
-const tempDirs: string[] = [];
+// Each suite registers cleanup on its own afterEach, not at import time.
+export function createPatchFixtures() {
+  const tempDirs: string[] = [];
 
-afterEach(async () => {
-  await Promise.all(
-    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
-  );
-});
+  async function createTempDir(prefix = 'apply-patch-'): Promise<string> {
+    const dir = createTmpDir(prefix);
+    tempDirs.push(dir);
+    return dir;
+  }
 
-export async function createTempDir(prefix = 'apply-patch-'): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  async function createFixture(files: Record<string, string>) {
+    const root = await createTempDir();
+    for (const [file, text] of Object.entries(files))
+      await writeFixture(root, file, text);
+    return root;
+  }
+
+  async function cleanup() {
+    await Promise.all(tempDirs.splice(0).map(async (dir) => removeTmpDir(dir)));
+  }
+
+  return { createTempDir, createFixture, cleanup };
 }
 
 export async function writeFixture(
@@ -46,13 +49,6 @@ export async function readText(
 
 export const patch = (...body: string[]) =>
   ['*** Begin Patch', ...body, '*** End Patch'].join('\n');
-
-export async function createFixture(files: Record<string, string>) {
-  const root = await createTempDir();
-  for (const [file, text] of Object.entries(files))
-    await writeFixture(root, file, text);
-  return root;
-}
 
 export async function expectFiles(
   root: string,

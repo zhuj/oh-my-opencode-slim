@@ -1,7 +1,7 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import {
   applyPatch,
-  createFixture,
+  createPatchFixtures,
   expectFiles,
   patch,
   rewritePatchText,
@@ -622,6 +622,9 @@ const blocked: Blocked[] = [
 ];
 
 describe('apply-patch/native regressions', () => {
+  const { createFixture, cleanup } = createPatchFixtures();
+  afterEach(cleanup);
+
   test('cancelling updates stay as two executable hunks', async () => {
     const root = await createFixture({ 'a.txt': 'a\n' });
     const input = patch(

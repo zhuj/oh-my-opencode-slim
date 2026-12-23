@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { link, lstat, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -8,8 +8,7 @@ import { ApplyPatchError } from './errors';
 import { rewritePatch } from './rewrite';
 import {
   applyPatch,
-  createFixture,
-  createTempDir,
+  createPatchFixtures,
   expectFiles,
   patch,
   readText,
@@ -17,16 +16,19 @@ import {
   writeFixture,
 } from './test-helpers';
 
-async function linkedFixture(alias = symlink) {
-  const root = await createTempDir();
-  await writeFixture(root, 'target', 'old\n');
-  const target = path.join(root, 'target');
-  const source = path.join(root, 'source');
-  await alias(target, source);
-  return { root, target, source };
-}
-
 describe('apply-patch/rewrite', () => {
+  const { createFixture, createTempDir, cleanup } = createPatchFixtures();
+  afterEach(cleanup);
+
+  async function linkedFixture(alias = symlink) {
+    const root = await createTempDir();
+    await writeFixture(root, 'target', 'old\n');
+    const target = path.join(root, 'target');
+    const source = path.join(root, 'source');
+    await alias(target, source);
+    return { root, target, source };
+  }
+
   const exact = `*** Begin Patch
 *** Update File: sample.txt
 @@ exact-top

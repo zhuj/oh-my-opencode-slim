@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createTmpDir, removeTmpDir } from '../../test-utils';
 import { ast_grep_replace, ast_grep_search } from './tools';
 
 // In-process on purpose: a mocked or child-process run reports no coverage to
@@ -11,7 +10,7 @@ let dir: string;
 let context: Record<string, unknown>;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'omos-ast-grep-tool-'));
+  dir = createTmpDir('omos-ast-grep-tool-');
   context = {
     sessionID: 'session',
     messageID: 'message',
@@ -25,7 +24,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+  removeTmpDir(dir);
 });
 
 describe('ast_grep tools', () => {
@@ -51,7 +50,7 @@ describe('ast_grep tools', () => {
   );
 
   test('reports a missing session directory', async () => {
-    rmSync(dir, { recursive: true, force: true });
+    removeTmpDir(dir);
 
     const output = await ast_grep_search.execute(
       { pattern: 'foo($A)', lang: 'javascript' } as never,

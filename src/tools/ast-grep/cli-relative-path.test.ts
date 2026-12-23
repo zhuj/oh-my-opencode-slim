@@ -1,16 +1,15 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createTmpDir, removeTmpDir } from '../../test-utils';
 
 test
   .skipIf(process.platform === 'win32')
   .each(['relative', 'empty', 'symlink'])(
   'runs bare sg and its nested helper from server PATH (%s)',
   async (mode) => {
-    const root = mkdtempSync(join(tmpdir(), 'omos-sg-relative-path-'));
+    const root = createTmpDir('omos-sg-relative-path-');
     try {
       const require = createRequire(import.meta.url);
       const pkg = require.resolve('@ast-grep/cli/package.json');
@@ -98,7 +97,7 @@ test
       expect(report.serverLog).toBe('xxx');
       expect(report.helperLog).toBe('xxx');
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   },
 );

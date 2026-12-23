@@ -1,16 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createTmpDir, removeTmpDir } from '../../test-utils';
 import type { RunOptions } from './cli';
 import type { SgResult } from './types';
 import { formatReplaceResult } from './utils';
@@ -72,13 +65,13 @@ describe('runSg rewrite', () => {
   let file: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'omos-ast-grep-'));
+    dir = createTmpDir('omos-ast-grep-');
     file = join(dir, 'repro.js');
     writeFileSync(file, SOURCE);
   });
 
   afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
+    removeTmpDir(dir);
   });
 
   test('writes the rewrite to disk when updateAll is set', async () => {
@@ -292,7 +285,7 @@ describe('runSg rewrite', () => {
   // A root outside cwd keeps an absolute path, so session-relative slash
   // patterns cannot match there. The schema description states this.
   test('anchored globs cannot match a root outside the session cwd', async () => {
-    const outside = mkdtempSync(join(tmpdir(), 'ast-grep-outside-'));
+    const outside = createTmpDir('ast-grep-outside-');
     try {
       writeFileSync(join(outside, 'other.js'), SOURCE);
       const run = (globs: string[]) =>
@@ -307,7 +300,7 @@ describe('runSg rewrite', () => {
       expect((await run(['other/*.js'])).totalMatches).toBe(0);
       expect((await run(['**/other.js'])).totalMatches).toBe(1);
     } finally {
-      rmSync(outside, { recursive: true, force: true });
+      removeTmpDir(outside);
     }
   });
 
