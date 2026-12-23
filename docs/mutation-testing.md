@@ -6,25 +6,14 @@ retry deduplication. It uses [Stryker](https://stryker-mutator.io/).
 ## Toolchain
 
 - `tools/mutation/` pins the toolchain beside the runner:
-  `@stryker-mutator/core` 10.0.0,
-  [`@hughescr/stryker-bun-runner`](https://github.com/hughescr/stryker-bun-runner) 1.6.0,
-  and `typescript` 7.0 — the same as the repo's. The root `bun.lock` and the
-  repo's `typescript: 7.0` are never touched. Sweeps use
-  `coverageAnalysis: 'perTest'`, so every mutant is attributed to the tests
-  that reach it.
-- Stryker core's tsconfig preprocessor calls `ts.parseConfigFileTextToJson`,
-  removed in TypeScript 7 (it fails with
-  `TypeError: ts.parseConfigFileTextToJson is not a function`). It exists only
-  to rewrite `extends`/`references` paths that cross the sandbox boundary, and
-  this project's `tsconfig.json` has none, so `stryker.foreground-fallback.conf.mjs` points
-  `tsconfigFile` at a non-file and the machinery never runs. The bun
-  runner's `typescript: '<7'` peer describes its dormant
-  `checkers: ['typescript']` hook (not enabled here; it degrades with a log
-  line).
-- **If you add `extends` or `references` to `tsconfig.json`:** point
-  `tsconfigFile` back at it in `stryker.foreground-fallback.conf.mjs`. The TypeScript 7 skip only
-  holds while nothing needs the tsconfig rewrite, and that rewrite needs
-  Stryker's upstream fix on TypeScript 7.
+  `@stryker-mutator/core` 10.2.0,
+  [`@hughescr/stryker-bun-runner`](https://github.com/hughescr/stryker-bun-runner) 1.9.0,
+  and `typescript` 7.1. The runner installs from its own lockfile.
+  `coverageAnalysis: 'perTest'` attributes each mutant to the tests that reach it.
+- Stryker 10.2 reads `tsconfig.json` with `jsonc-parser`. It no longer needs
+  the removed TypeScript compiler API to rewrite sandbox paths.
+- Use a private temporary directory with trusted ancestors. The runner
+  rejects unsafe group-writable paths before testing any mutants.
 - Use Bun 1.5.0 or newer locally and Node 22 or newer. The mutation and
   regular test jobs both use the Bun version pinned in `package.json`.
 - `bunfig.toml` `[test].preload` lists the literal

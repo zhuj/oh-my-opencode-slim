@@ -9,6 +9,28 @@ Slim registers enabled tools with their parameter descriptions and constraints.
 OpenCode owns request serialization and argument validation; Slim prepares the
 schemas once at registration, not on each request.
 
+## Session and model helpers
+
+| Tool | Purpose |
+|---|---|
+| `get_session_id` | Return the current invocation's exact session ID. |
+| `current_datetime` | Format the current local date/time or UTC time. |
+| `resolve_model` | Rank configured model references for a text query. |
+
+`resolve_model` preserves executable provider/model IDs, including nested
+slashes and literal colons. Only `#variant` separates an executable variant;
+variant text does not establish that the host supports that variant. The tool
+prefers the connected runtime catalog and uses built-in preset references only
+when discovery is unavailable. A successful empty catalog remains empty. An
+empty query returns the bounded model inventory.
+
+These helpers remain available in managed, native, and off background-job
+modes, subject to `disabled_tools`.
+
+`current_datetime` returns the current date and time. Its optional `format`
+argument defaults to `YYYYMMDD-HHmm`; supported tokens are `YYYY`, `MM`, `DD`,
+`HH`, `mm`, and `ss`. Set `utc` to `true` for UTC instead of local time.
+
 ## apply_patch rescue
 
 Slim preflights local `patch` calls within the workspace or worktree. It validates the full patch and prepares hunks in order against in-memory file state, so later hunks see earlier changes. It tries the host's matching rules first, including the final-blank retry. Rescue requires an unambiguous match and cannot delete or restore unrelated context. Rewrites are checked against the bytes expected from the host's patch engine. Existing lines may retain CRLF while new lines use LF.
@@ -101,12 +123,43 @@ conservatively passes the path through. Disable with
 | `task_report` | (V2 native) Steer a bounded progress update or blocker from a running subagent to its owning parent |
 | `task_reply` | Answer a child's pending control request by exact session ID and request ID. On V2 it is a permission-only host bridge; answer questions in the host UI |
 | `task_cancel` | Ask the host to interrupt the child's active execution while retaining its session |
+| `task_list` | List bounded pages of retained native child sessions, scoped to the invoking parent |
+| `task_queue_list` | Inspect parent-owned admission records, dependencies, queue positions and observed outcomes |
+| `task_queue_manage` | Pause, postpone, resume or cancel queued admission; edit dependencies and concurrency limits |
+| `task_wait` | Wait for specified parent-owned logical task IDs or admission IDs to succeed |
+| `task_dependency_tree` | Inspect a bounded dependency graph for specified parent-owned task IDs |
 
-`backgroundJobs.mode: "native"` is the V2 default. It leaves child execution,
-continuation, completion delivery, and restart recovery to the host and
-registers these controls:
+OpenCode owns child execution, continuation, completion delivery and restart
+recovery in every enabled task mode. Slim registers the native controls:
 `task_status`, `task_cancel`, and `task_reply` on the parent, plus the
-child-only `task_report`. `mode: "off"` registers no OMOS task tools.
+child-only `task_report`. Exact-child operations take a native `sessionID` and
+verify `parentID` with a bounded host read. `task_list` uses native paginated
+session records instead of rebuilding a plugin job ledger. `mode: "off"`
+registers no Slim task tool.
+
+The four queue tools are available when admission scheduling is enabled.
+Omitting `backgroundJobs.mode`, or retaining the old `"managed"` spelling,
+preserves the my-v2 admission queue. An explicit `"native"` uses the upstream
+native path unless `queue.enabled: true` or concurrency configuration requests
+admission scheduling. `queue.enabled: false` disables that layer. All tools
+still honor `disabled_tools`.
+
+With the queue enabled, native `subagent` additionally accepts a parent-local
+`id` and `depends_on`. Dependencies use those logical IDs or the returned
+`admission_id`; native continuation and control use `sessionID`. Blocked
+calls stay open until eligible instead of returning a receipt or activation
+token. This avoids waking a parent that has been stopped in the meantime.
+`task_queue_list` shows waiting admissions; `task_queue_manage` can cancel
+or clear them. Stop also revokes promoted admissions that have not dispatched.
+A directory-wide startup census can hold capacity for a recovered child
+without identifying its workspace. If that slot is indispensable and the
+child's event coverage is unconfirmed, the submission or `task_wait` fails
+explicitly. The slot remains charged until exact terminal evidence arrives;
+other waits and admissions that do not need it can proceed.
+The original native executor validates agents, models, permissions and nesting
+depth when reached; Slim's routing, permissions, and model accounting can
+reject a call earlier. See [Background Orchestration](background-orchestration.md)
+for queue actions, scope and restart behavior.
 
 If compaction dropped the ID for a follow-up, use `task_status({search: "webhook"})`
 to search child titles or `task_status({search: ""})` to browse recent children.
@@ -142,10 +195,18 @@ with `delivery: "steer"`. The tool requests a wake (`resume: true`) unless the
 parent's outcome is `interrupted`; a busy parent consumes reports at a step
 boundary. Acceptance does not confirm that the parent read the report. The
 parent can reply by continuing the same child session with the native V2
-`subagent(sessionID, prompt)` tool.
+`subagent({ agent, sessionID, description, prompt })` tool.
 
-Continue a completed, errored, or interrupted child through
-`subagent(sessionID, prompt)`. OpenCode resolves the exact session ID.
+Use the same fields to continue a completed, errored, or interrupted child.
+OpenCode resolves the exact session ID. With Slim admission or preset routing,
+an owned continuation may omit `agent` if Slim can verify the child's agent
+at dispatch. `description` and `prompt` are still required. OpenCode still
+checks permission. On 2.6.0, if the agent changes while approval is pending,
+the host can switch back to the name verified at dispatch. A follow-up may
+join the current run or start another round in the same child. After a move,
+Slim fails only waits or submissions that need unconfirmed receipts and
+keeps the slot charged. Retry after later evidence; failed submissions do
+not restart automatically.
 See [Background Orchestration](background-orchestration.md) for the lifecycle.
 
 ---

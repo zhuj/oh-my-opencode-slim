@@ -156,25 +156,26 @@ expand it. If a global policy removes a manifest-required dependency from the
 native inventory, model requests to that package are rejected, including its
 display-name alias. After registry finalization, each request checks only its
 package's requirements; ordinary agents and other packages remain usable, so
-Marketplace management can repair the selection. The removed `skills`, `skills_add`, `skills_remove`,
-`skills_include_local` and `mcps` fields are dropped with warnings; use the
-native rules above.
+Marketplace management can repair the selection. Slim skill and MCP selectors
+can narrow access but cannot add capabilities beyond the manifest.
 
 Local skill and MCP rules do **not** expand the marketplace package's
 core-tool permissions. Effective native rules can further restrict grants,
-and ambiguous MCP namespaces are rejected. Only Marketplace package child
-sessions keep manifest capability ceilings; ordinary agents use the native
-policy unchanged, with no child replay or session writes.
+and ambiguous MCP namespaces are rejected. Only Marketplace packages have
+manifest ceilings. Other Slim children can have
+[specific role denials](configuration.md#agent-permissions).
 
 For a package child, Slim stores the original native session rules in host
-metadata before applying the manifest ceiling. Switching back to an ordinary
-agent restores those rules before removing the marker; a restart retains this
-recovery information even if the package is disabled. Children ignore an
+metadata before applying the manifest ceiling. Switching to a non-package
+agent restores those rules and removes the marker. Switching to another
+package applies its ceiling to the original rules. The baseline survives a
+restart even if the package is disabled. Children ignore an
 ancestor's marker and keep their own inherited rules. A resumed host Job must
-have the expected durable package policy before inference. Failed native-policy
-reads reject admission instead of replaying an older grant. Metadata and
-permission updates are separate host writes; another client must not replace
-those fields concurrently during admission.
+have the expected durable package policy before inference. With Marketplace
+agents selected, the request guard rejects incomplete or failed restoration.
+A new admission must first restore the baseline. Failed native-policy reads
+also reject admission. Metadata and permission updates are separate host
+writes; another client must not replace those fields during admission.
 
 For OpenCode v2 Code Mode, a standalone package or an extension of Designer
 or Fixer can explicitly include `"execute"` in its manifest `tools`. Extensions
@@ -211,7 +212,7 @@ participate in ordered matching: a later global or per-agent allow, including a
 wildcard-action allow, can open the guard, while a later deny or ask restricts
 an earlier owner allow. Without an owner declaration or an applicable host rule,
 the guard stays denied. Marketplace package child sessions additionally keep
-manifest capability ceilings; ordinary agents receive no child policy replay.
+manifest capability ceilings.
 
 To customize the agent prompt, use the same global or project-local Markdown
 files as other OMOS agents:

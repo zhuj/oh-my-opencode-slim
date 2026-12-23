@@ -4,7 +4,7 @@ Slim requires **OpenCode 2.6.0+**. `src/plugin.ts` exports `{ id, setup }`
 and loads `setup.ts`, which adapts the shared factory's V1-shaped hooks into
 OpenCode 2 registrations. This is an internal calling convention, not a V1
 runtime entry point. `types.ts` mirrors the consumed Promise hook surface;
-`mirror-conformance.ts` checks it against `@opencode/plugin` 2.6.0 at typecheck.
+`mirror-conformance.ts` checks it against `@opencode/plugin` 2.6.7 at typecheck.
 That pin is not integration coverage for every provider or unreleased host.
 
 [Installation](../../docs/installation.md) covers package loading and upgrades;
@@ -31,15 +31,19 @@ to release their admission slots.
   it cannot enforce those asks. Configured host MCP entries win their
   namespace; enabled built-in servers fill missing keys. Per-agent selectors
   narrow access rather than the native inventory.
+- For registered Slim children, `tool.execute.before` blocks whole actions
+  and `permission.evaluate` checks requested resources. Neither hook writes
+  inheritable session rules. Lookup aliases do not imply registration.
 - `createPermissionRulesBridge` in `setup.ts` applies Marketplace capabilities
-  from finalized host rules plus the original native session rules. Host
-  metadata preserves that original list before replacement, and owned markers
-  restore it when leaving a package, including after restart. Inherited markers
-  never restore an ancestor's original list over a child's inherited rules.
-  Ordinary unmarked sessions receive no policy compilation or permission writes.
-  The request guard verifies actual package identity; resumed Jobs verify the
-  durable ceiling without changing a previously built tool catalog. A failed
-  native policy read rejects admission. Native managed policies remain final.
+  to finalized host and original session rules. Native metadata preserves the
+  original rules before replacement so leaving a package restores the baseline,
+  even after restart. Inherited markers never restore an ancestor's original
+  list over a child's inherited rules. Sessions without a package or owned
+  marker get no permission writes.
+  The request guard rejects incomplete restoration and checks the admitted
+  identity; resumed Jobs verify the durable ceiling without changing a
+  previously built tool catalog. A failed native policy read rejects
+  admission. Native managed policies remain final.
 - Prompts, native permissions, and agent/MCP/Skill registrations are
   frozen for a generation. Plugin role defaults, selectors, and disables build
   the baseline; native `skill.use`/`mcp.use` and `agents.<id>.permissions`

@@ -96,9 +96,9 @@ setting the top-level `preset` field:
 
 The generated config carries models only. Each agent keeps its bundled Skill
 and MCP defaults at registration: the Orchestrator keeps every bundled Skill,
-and Explorer keeps `context7` and `gh_grep`. The removed per-agent `skills` and
-`mcps` fields are no longer written; change these grants with native
-`agents.<id>.permissions` rules in `opencode.json[c]`
+and Explorer keeps `context7` and `gh_grep`. Set per-agent `skills` and `mcps`
+in Slim to change role defaults, or apply native `agents.<id>.permissions`
+rules in `opencode.json[c]`
 ([Skills](../skills.md#skills-assignment), [MCPs](../mcps.md)).
 
 | Skill | Description | Source |

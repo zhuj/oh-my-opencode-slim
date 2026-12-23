@@ -72,7 +72,7 @@ Or let the orchestrator delegate to it when its routing prompt matches the task.
 | `timeoutMs` | integer | `0` | Timeout for one ACP run in milliseconds. `0` disables the timeout. |
 
 > **Native agent permissions vs `permissionMode`:** These are separate concepts.
-> - **`agents.<id>.permissions`** (normal custom, built-in, and preset agents) are ordered native OpenCode rules `{ action, resource, effect }`. Slim's own per-agent `permission` field was removed and refuses startup. See [Agent Permissions](configuration.md#agent-permissions).
+> - **`agents.<id>.permissions`** are ordered native OpenCode rules `{ action, resource, effect }`. Slim's per-agent `permission` supplies registration defaults. See [Agent Permissions](configuration.md#agent-permissions).
 > - **`permissionMode`** (ACP agents only) controls how the plugin answers the external ACP subprocess's permission requests, with simpler `ask`/`allow`/`reject` options.
 
 ## Choosing the inner model per invocation

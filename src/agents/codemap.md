@@ -167,7 +167,7 @@ return {
 2. **Task delegation**: Orchestrator delegates to specialists via the v2 host's `subagent` tool and its `agent` parameter
 3. **Session tracking**: `sessionAgentMap` tracks which agent owns each session for TUI prompts
 4. **Model resolution**: ForegroundFallbackManager handles runtime model switching for rate limits
-5. **Permission system**: Slim Skill selectors, MCP selectors, and legacy per-agent `permission` compile into native registration rules before native host rules. Ordinary children use the host rule list unchanged; Marketplace admission ceilings still apply.
+5. **Permission system**: Slim Skill selectors, MCP selectors, and legacy per-agent `permission` compile into native registration rules before native host rules. For protected children, `compileChildPermissions` preserves specific denials with host-bounded exceptions. Marketplace manifest limits also apply.
 
 ### Delegation Guidance
 

@@ -85,13 +85,14 @@ deny a server per agent with native `agents.<id>.permissions` rules in
   `opencode_read_mcp_resource`, `opencode_list_mcp_events`) and are controlled
   by their own agent rules.
 
-The removed per-agent `mcps` selector (`"*"`, `"!name"`, explicit lists) is
-dropped with a warning. Use these native actions instead; the `mcp.use` policy
-below covers every agent at once.
+Slim's per-agent `mcps` selector (`"*"`, `"!name"`, or an explicit list) sets
+registration defaults. Use `disabled_mcps` to omit built-in servers or the
+native `mcp.use` policy below to restrict every agent.
 
 Native `agents.<id>.permissions` rules are evaluated after Slim's registration
-defaults for that agent; a global `*` allow can override role denies, so prefer
-per-agent restrictions. MCP availability, native core-tool permissions, and
+defaults for that agent. For Slim children, a global allow does not remove
+[specific namespace denials](configuration.md#agent-permissions).
+MCP availability, native core-tool permissions, and
 host restrictions remain separate. For installed packages, see
 [Marketplace customization](marketplace.md#customize-an-installed-agent).
 
@@ -116,8 +117,8 @@ To deny an MCP server for every agent, add an OpenCode `mcp.use` policy to
 
 `resource` is the MCP server name, and OpenCode applies the policy to the final
 MCP registry, so it also covers Marketplace agents and servers you declare
-yourself. The retired root `disabled_mcps` key is ignored with a warning and is
-not migrated. Built-in servers still register; a denied server cannot be used.
+yourself. Slim also supports `disabled_mcps` to omit built-ins and restrict
+role selections, and per-agent `mcps` to customize the role defaults.
 
 Marketplace packages keep their manifest MCP capability ceilings: a package
 still sees only the servers its manifest declares, and the native policy can

@@ -30,11 +30,10 @@ A user `skills/<name>/SKILL.md` can shadow a bundled skill.
   Enable optional agents by removing them from `disabled_agents`.
 - Set per-lineup models/variants under `presets.<preset>.<agent>`; use root
   `agents.<name>` for settings shared across lineups. Explain spend changes.
-- Skill/MCP access is native: `agents.<id>.permissions` in `opencode.json[c]`
-  (`skill`, `<mcp>_*` actions); last match wins. Prefer per-agent restrictions;
-  a global `*` allow can override role denies. Deny globally with
-  `skill.use`/`mcp.use` policies. Removed `disabled_skills`, `disabled_mcps`,
-  `skills*` and `mcps` are unread; `autoinvoke_skills` only gates advertisement.
+- Inspect Slim's `permission`, `skills`, `skills_add`, `skills_remove`, `mcps`,
+  `disabled_skills` and `disabled_mcps` before changing registration defaults.
+  Check native `agents.<id>.permissions` (last match wins) and global
+  `skill.use`/`mcp.use` policies. `autoinvoke_skills` only gates advertisement.
 - Add a specialist only for recurring work. Set its model, focused `prompt`
   and `description` with when to delegate. Use `orchestratorPrompt` only for
   cross-agent guidance. Built-ins also support inline `prompt`.

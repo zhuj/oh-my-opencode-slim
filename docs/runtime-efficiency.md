@@ -44,13 +44,14 @@ derivations. Health accounting comes from completed registrations. Inference-onl
 refreshes skip replacement/append prompt discovery and file reads entirely;
 the full registration still checks prompt conflicts.
 
-User permissions live in native OpenCode configuration. Ordinary children no
-longer parse host config files, compile deny tails, read the agent catalog, or
-replace session permissions. One native session read on admission checks whether
-a prior Marketplace ceiling needs restoration. Only a package agent compiles a
-ceiling; its original native rules are retained in host metadata for restart and
-agent-switch recovery. There is no plugin policy cache or second permission
-resolver for ordinary agents.
+Slim checks ordinary child restrictions before tool execution and when the
+host evaluates permissions. Neither check writes session rules. Prompt
+admission checks for a Marketplace package or a saved baseline to restore.
+With Marketplace agents selected, the primary request guard also checks
+for unfinished restoration. A queued prompt that needs no policy change
+does not block another ordinary request. Only packages need the finalized
+host catalog to apply a manifest ceiling. Their original rules stay in host
+metadata for restart and agent-switch recovery.
 
 On v2 with session preset routing enabled, one prompt admission reuses its
 validated session identity and preset binding for profile capture; the next
@@ -102,7 +103,7 @@ hook, tool or utility barrels:
 - Without consumers, Slim skips the associated message and tool work.
   `generate` applies request options and does no work if the finalized agent
   roster needs none; `compaction` is registered for tagged
-  injections, and `prompt` for package admission and child permission ceilings. With no
+  injections, and `prompt` for package admission. With no
   bundled skills to register or legacy disk copies to clean up, Slim skips its
   skill transform.
 - Council seat assembly loads only when the Council agent is present. It wraps
