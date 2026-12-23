@@ -63,7 +63,8 @@ function formatExecutableForShell(
   return shell === 'powershell' ? `& ${quoted}` : quoted;
 }
 
-export type ViewerFlavor = 'v2-shared' | 'v2-remote';
+// The legacy attach viewer is a command compatibility option, not a v1 host.
+export type ViewerFlavor = 'v1' | 'v2-shared' | 'v2-remote';
 
 export type ViewerCommandOptions = Pick<
   PaneSpawnOptions,
@@ -100,6 +101,18 @@ export function buildViewCommand(
   const executable = options.executable ?? resolveOpencodeExecutable();
   const mini = options.viewerSurface === 'mini';
   const viewDir = normalizePathForShell(directory);
+  if (flavor === 'v1') {
+    return [
+      formatExecutableForShell(executable, options.shell),
+      'attach',
+      quoteForShell(serverUrl, options.shell),
+      '--session',
+      quoteForShell(sessionId, options.shell),
+      '--dir',
+      quoteForShell(viewDir, options.shell),
+      ...(mini ? ['--mini'] : []),
+    ].join(' ');
+  }
   return [
     formatExecutableForShell(executable, options.shell),
     ...(mini ? ['mini'] : []),
@@ -118,7 +131,7 @@ export function buildViewCommand(
 export function viewerNeedsPaneCwd(
   options: ViewerCommandOptions = {},
 ): boolean {
-  return options.viewerSurface === 'mini';
+  return options.viewerSurface === 'mini' && options.viewerFlavor !== 'v1';
 }
 
 /** Shells whose `-c` argument is a POSIX script. */
