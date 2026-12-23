@@ -31,16 +31,18 @@ import {
 } from 'bun:test';
 import * as fs from 'node:fs';
 import { existsSync, readdirSync as readDirSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import type { BundledSkillInfo } from '../cli/custom-skills';
+import { Schema } from 'effect';
+import { type BundledSkillInfo, CUSTOM_SKILLS } from '../cli/custom-skills';
 import { withTuiAttachment } from '../companion/attachment-test-helper';
 import { stateFilePath } from '../companion/manager';
 import { RuntimeConfig } from '../config/runtime';
+import * as runtimePackage from '../hooks/auto-update-checker/runtime-package';
 import { acquireMarketplaceLease } from '../marketplace/lease';
 import { MarketplaceStore } from '../marketplace/store';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import { flushLoggerForTesting } from '../utils/logger';
 import { tick } from '../utils/test-timers';
 import * as configWatch from './config-watch';
@@ -50,7 +52,9 @@ import type { SessionPresetRecord } from './session-presets';
 import { createV2Setup } from './setup';
 import type {
   V2Context,
+  V2PermissionEvaluationEvent,
   V2PermissionRule,
+  V2ProjectSkillInfo,
   V2SessionPresetRpcHandlers,
 } from './types';
 
@@ -455,6 +459,149 @@ function v2UsageEvent(
   };
 }
 
+type NativePermissionSession = {
+  id: string;
+  parentID?: string;
+  agent?: string;
+  permissions?: V2PermissionRule[];
+  metadata?: Record<string, unknown>;
+};
+
+/** Model the pinned host order: agent rules first, genuine inherited session
+ * rules last; a native deny is final before the evaluate hook is reached. */
+function nativePermissionFixture(
+  ctx: V2Context,
+  calls: MockCalls,
+  skippedProjection?: string,
+) {
+  const sessions = new Map<string, NativePermissionSession>();
+  const writes: unknown[] = [];
+  const global: V2PermissionRule = {
+    action: '*',
+    resource: '*',
+    effect: 'allow',
+  };
+  const native = [
+    'explore',
+    'foreign',
+    ...(skippedProjection ? [skippedProjection] : []),
+  ].map((id) => ({ id, permissions: [global] }));
+  const transform = ctx.agent.transform.bind(ctx.agent);
+  ctx.agent.transform = (apply) =>
+    transform((draft) =>
+      apply({
+        ...draft,
+        list: () => native,
+        update: (name, edit) => {
+          if (name !== skippedProjection) draft.update(name, edit);
+        },
+      }),
+    );
+  const nativeAgents = () => [
+    ...native,
+    ...[...calls.agentDrafts].map(([id, draft]) => ({
+      id,
+      permissions: [
+        ...((draft.permissions ?? []) as V2PermissionRule[]),
+        global,
+        ...(id === 'observer'
+          ? ([
+              { action: 'read', resource: 'blocked/*', effect: 'deny' },
+              { action: 'read', resource: 'confirm/*', effect: 'ask' },
+            ] as const)
+          : []),
+      ],
+    })),
+  ];
+  ctx.agent.list = async () => nativeAgents();
+  ctx.session.get = async ({ sessionID }) =>
+    structuredClone(sessions.get(sessionID));
+  ctx.session.update = async ({ sessionID, ...fields }) => {
+    const session = sessions.get(sessionID);
+    if (!session) throw new Error('Unknown session');
+    writes.push(structuredClone({ sessionID, ...fields }));
+    Object.assign(session, structuredClone(fields));
+  };
+  let evaluate:
+    | ((event: V2PermissionEvaluationEvent) => void | Promise<void>)
+    | undefined;
+  const effect = async (input: Omit<V2PermissionEvaluationEvent, 'effect'>) => {
+    const session = sessions.get(input.sessionID);
+    if (!session) throw new Error('Unknown session');
+    const agent = nativeAgents().find(
+      ({ id }) => id === (input.agent ?? session.agent),
+    );
+    const policy = compilePermissionPolicy({
+      baselineRules: agent?.permissions ?? [],
+      hostRules: session.permissions ?? [],
+    });
+    const effects = input.resources.map((resource) =>
+      policy.decide(input.action, resource),
+    );
+    const nativeEffect = effects.includes('deny')
+      ? 'deny'
+      : effects.includes('ask')
+        ? 'ask'
+        : 'allow';
+    const event: V2PermissionEvaluationEvent = {
+      ...input,
+      effect: nativeEffect,
+    };
+    if (event.effect !== 'deny') await evaluate?.(event);
+    return event.effect;
+  };
+  const permission = {
+    async hook(
+      name: 'evaluate',
+      callback: (event: V2PermissionEvaluationEvent) => void | Promise<void>,
+    ) {
+      expect(name).toBe('evaluate');
+      evaluate = callback;
+      return {
+        dispose: () => {
+          evaluate = undefined;
+        },
+      };
+    },
+    async assert(input: Omit<V2PermissionEvaluationEvent, 'effect'>) {
+      const verdict = await effect(input);
+      if (verdict !== 'allow') throw new Error(`Native permission: ${verdict}`);
+    },
+    async reply() {},
+  };
+  ctx.permission = permission;
+  function child(id: string, parentID: string, agent: string) {
+    const parent = sessions.get(parentID);
+    if (!parent) throw new Error('Unknown parent');
+    const session: NativePermissionSession = {
+      id,
+      parentID,
+      agent,
+      permissions: structuredClone(parent.permissions),
+      metadata: structuredClone(parent.metadata),
+    };
+    sessions.set(id, session);
+    return session;
+  }
+  async function prompt(sessionID: string) {
+    if (!calls.promptHookCb) throw new Error('Missing native prompt hook');
+    await calls.promptHookCb({
+      sessionID,
+      messageID: 'msg_policy',
+      prompt: { text: 'Review' },
+    });
+  }
+  return {
+    sessions,
+    writes,
+    child,
+    effect,
+    assert: permission.assert,
+    prompt,
+    hasHook: () => evaluate !== undefined,
+  };
+}
+
 describe('createV2Setup e2e', () => {
   let originalEnv: typeof process.env;
   let fixtureRoot: string;
@@ -478,7 +625,7 @@ describe('createV2Setup e2e', () => {
 
   beforeEach(async () => {
     originalEnv = { ...process.env };
-    fixtureRoot = await mkdtemp(path.join(tmpdir(), 'omo-v2-setup-e2e-'));
+    fixtureRoot = createTmpDir('omo-v2-setup-e2e-');
     projectDir = path.join(fixtureRoot, 'project');
     configDir = path.join(fixtureRoot, 'config');
     logDir = path.join(fixtureRoot, 'logs');
@@ -488,6 +635,13 @@ describe('createV2Setup e2e', () => {
       // Minimal fixture: empty plugin config with the companion disabled so
       // factory init stays hermetic (no user config, no side processes).
       JSON.stringify({ companion: { enabled: false } }),
+    );
+    // This suite exercises the upstream native-mode baseline. Queue-specific
+    // cases explicitly enable admission and use a complete native tool schema.
+    await mkdir(configDir, { recursive: true });
+    await Bun.write(
+      path.join(configDir, 'oh-my-opencode-slim.json'),
+      JSON.stringify({ backgroundJobs: { mode: 'native' } }),
     );
     process.env.OPENCODE_CONFIG_DIR = configDir;
     process.env.XDG_CONFIG_HOME = path.join(fixtureRoot, 'xdg-config');
@@ -502,7 +656,7 @@ describe('createV2Setup e2e', () => {
       if (!(key in originalEnv)) delete process.env[key];
     }
     Object.assign(process.env, originalEnv);
-    await rm(fixtureRoot, { recursive: true, force: true });
+    removeTmpDir(fixtureRoot);
   });
 
   test('task_status recovers follow-up IDs from one native page without reading child state', async () => {
@@ -847,6 +1001,210 @@ describe('createV2Setup e2e', () => {
     );
   }, 20_000);
 
+  test('native admission gates dependencies and preserves native prompts and results', async () => {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        companion: { enabled: false },
+        interview: { enabled: false },
+        sidebar: false,
+        sessionPresetRouting: false,
+        freshForIndependentWork: true,
+        backgroundJobs: {
+          mode: 'native',
+          queue: { enabled: true },
+          concurrency: { defaultConcurrency: 1 },
+        },
+      }),
+    );
+    const { ctx, calls, events, nativeSubagent } =
+      makeMockV2Context(projectDir);
+    const parentID = 'ses_queue_parent';
+    const admitted: Array<{ sessionID: string; prompt: string }> = [];
+    const promptHooks: Array<(event: never) => Promise<void>> = [];
+    const originalHook = ctx.session.hook.bind(ctx.session);
+    ctx.session.hook = (async (
+      name: string,
+      callback: (event: never) => Promise<void>,
+    ) => {
+      if (name === 'prompt') promptHooks.push(callback);
+      return originalHook(name as never, callback);
+    }) as typeof ctx.session.hook;
+    ctx.agent.list = async () => ({
+      data: [
+        {
+          id: 'explorer',
+          model: { providerID: 'ollama', id: 'qwen:latest' },
+          permissions: [{ action: 'read', resource: '*', effect: 'allow' }],
+        },
+      ],
+    });
+    ctx.session.get = async ({ sessionID }) => ({
+      id: sessionID,
+      directory: projectDir,
+      agent: sessionID === parentID ? 'orchestrator' : 'explorer',
+      ...(sessionID === parentID ? {} : { parentID }),
+      model: { providerID: 'ollama', id: 'qwen:latest' },
+    });
+    ctx.session.list = async () => ({ data: [], cursor: {} });
+    const updatedPermissions: string[] = [];
+    ctx.session.update = async ({ sessionID, permissions }) => {
+      if (permissions) updatedPermissions.push(sessionID);
+    };
+    const native = nativeSubagent as typeof nativeSubagent & { input: unknown };
+    native.input = Schema.Struct({
+      agent: Schema.String,
+      description: Schema.String,
+      prompt: Schema.String,
+      model: Schema.optionalKey(Schema.String),
+      sessionID: Schema.optionalKey(
+        Schema.String.check(Schema.isStartingWith('ses')),
+      ),
+    });
+    const emit = (
+      sessionID: string,
+      seq: number,
+      type: string,
+      data: Record<string, unknown> = {},
+    ) => {
+      events.push({
+        type,
+        created: seq,
+        location: ctx.location,
+        durable: { aggregateID: sessionID, seq },
+        data: { sessionID, ...data },
+      });
+    };
+    native.execute = async (input, context) => {
+      const args = input as Record<string, unknown>;
+      expect(args.id).toBeUndefined();
+      expect(args.depends_on).toBeUndefined();
+      const sessionID = `ses_queue_child_${admitted.length + 1}`;
+      await (
+        context as { progress: (update: unknown) => Promise<void> }
+      ).progress({ sessionID });
+      const messageID = `msg_queue_${sessionID}`;
+      const prompt = { text: args.prompt as string };
+      for (const callback of promptHooks) {
+        await callback({ sessionID, messageID, prompt } as never);
+      }
+      expect(updatedPermissions).toEqual([]);
+      admitted.push({ sessionID, prompt: prompt.text });
+      emit(sessionID, 1, 'session.inbox.enqueued', { inboxID: messageID });
+      emit(sessionID, 2, 'session.inbox.delivered', { inboxID: messageID });
+      emit(sessionID, 3, 'session.execution.started');
+      return {
+        output: {
+          sessionID,
+          status: 'running',
+          output: 'Native background work',
+        },
+        content: 'Native background work',
+        metadata: { sessionID, status: 'running' },
+      };
+    };
+    const cleanup = await createV2Setup()(ctx);
+    const { acquireNativeAdmissionRuntime } = await import(
+      './native-admission'
+    );
+    const lease = acquireNativeAdmissionRuntime(projectDir, {
+      defaultConcurrency: 1,
+    });
+    const originalAcquire = lease.scheduler.acquire.bind(lease.scheduler);
+    const queued = Promise.withResolvers<void>();
+    const acquisition = spyOn(lease.scheduler, 'acquire').mockImplementation(
+      (request) => {
+        const ticket = originalAcquire(request);
+        if (request.id === 'verify') queued.resolve();
+        return ticket;
+      },
+    );
+    const context = {
+      sessionID: parentID,
+      id: 'call_queue',
+      signal: new AbortController().signal,
+      progress: async () => {},
+    };
+    const execute = async (args: Record<string, unknown>) => {
+      const schema = native.input as {
+        '~standard': {
+          validate: (
+            input: unknown,
+          ) => Promise<{ value: unknown; issues?: unknown }>;
+        };
+      };
+      const checked = await schema['~standard'].validate(args);
+      expect(checked.issues).toBeUndefined();
+      return native.execute(checked.value, context) as Promise<
+        Record<string, unknown>
+      >;
+    };
+    try {
+      expect(promptHooks).toHaveLength(1);
+      expect(native.description).toBe(
+        `Native subagent\n\n${FRESH_DELEGATION_POLICY}`,
+      );
+      const first = await execute({
+        agent: 'explorer',
+        description: 'Build',
+        prompt: 'Build the feature.',
+        id: 'build',
+      });
+      expect(first.output).toEqual({
+        sessionID: 'ses_queue_child_1',
+        status: 'running',
+        output: 'Native background work',
+      });
+      expect(first.metadata).toEqual(
+        expect.objectContaining({
+          id: 'build',
+          sessionID: 'ses_queue_child_1',
+        }),
+      );
+      const second = execute({
+        agent: 'explorer',
+        description: 'Verify',
+        prompt: 'Check the feature.',
+        id: 'verify',
+        depends_on: ['build'],
+      });
+      void second.catch(() => undefined);
+      await queued.promise;
+      expect(admitted).toEqual([
+        { sessionID: 'ses_queue_child_1', prompt: 'Build the feature.' },
+      ]);
+      const queueList = calls.toolAdds.find(
+        (tool) => tool.name === 'task_queue_list',
+      );
+      if (!queueList) throw new Error('task_queue_list was not registered');
+      const page = (await queueList.execute({}, context)) as {
+        content: string;
+      };
+      expect(JSON.parse(page.content).admissions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'verify', lifecycle_state: 'queued' }),
+        ]),
+      );
+      emit('ses_queue_child_1', 4, 'session.execution.succeeded');
+      await second;
+      expect(admitted[1]).toEqual({
+        sessionID: 'ses_queue_child_2',
+        prompt: 'Check the feature.',
+      });
+      const wait = calls.toolAdds.find((tool) => tool.name === 'task_wait');
+      if (!wait) throw new Error('task_wait was not registered');
+      const waited = wait.execute({ ids: ['verify'] }, context);
+      emit('ses_queue_child_2', 4, 'session.execution.succeeded');
+      expect(
+        JSON.parse(((await waited) as { content: string }).content),
+      ).toEqual(expect.objectContaining({ state: 'completed' }));
+    } finally {
+      acquisition.mockRestore();
+      await lease.release();
+      await cleanup();
+    }
+  }, 20_000);
+
   test('session preset RPC and native execute bind one captured team before progress and first prompt', async () => {
     for (const [agentName, model, builtin] of [
       [
@@ -898,6 +1256,7 @@ describe('createV2Setup e2e', () => {
     );
     const validConfig = {
       companion: { enabled: false },
+      backgroundJobs: { mode: 'native' },
       preset: 'A',
       agents: {
         orchestrator: { displayName: 'lead-team' },
@@ -3142,6 +3501,11 @@ describe('createV2Setup e2e', () => {
 
     for (const version of [
       '1.0.0',
+      'v2.2.7',
+      '2.2.9',
+      'v2.3.2',
+      '2.4.0',
+      '2.4.2',
       'v2.5.9',
       '2.6.0-dev',
       '2.6.0-rc.1+build',
@@ -3235,45 +3599,6 @@ describe('createV2Setup e2e', () => {
     expect(calls.disposed).toContain('skill.transform');
   }, 20_000);
 
-  test('removed disabled_skills still registers bundled skills and keeps customized legacy skills', async () => {
-    await Bun.write(
-      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-      JSON.stringify({ disabled_skills: ['reflect'] }),
-    );
-    const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
-    const skillDir = path.join(configDir, 'skills', 'reflect');
-    await mkdir(legacyDir, { recursive: true });
-    await mkdir(skillDir, { recursive: true });
-    await Bun.write(
-      path.join(skillDir, 'SKILL.md'),
-      'Customized reflect skill',
-    );
-    await Bun.write(
-      path.join(legacyDir, 'skills-manifest.json'),
-      JSON.stringify({
-        skills: {
-          reflect: { status: 'managed', lastManagedHash: '0'.repeat(64) },
-        },
-      }),
-    );
-    const { ctx, calls } = makeMockV2Context(projectDir);
-    const cleanup = await createV2Setup()(ctx);
-    try {
-      calls.rebuildSkills();
-      expect(calls.skillAdds.map((skill) => skill.id)).toContain('reflect');
-      expect(calls.skillAdds.map((skill) => skill.id)).toContain('deepwork');
-      expect(await Bun.file(path.join(skillDir, 'SKILL.md')).text()).toBe(
-        'Customized reflect skill',
-      );
-      expect(existsSync(legacyDir)).toBe(false);
-      expect(calls.commandAdds.map((command) => command.name)).toContain(
-        'reflect',
-      );
-    } finally {
-      await cleanup();
-    }
-  }, 20_000);
-
   test('reflect execution follows the native Skill inventory', async () => {
     const { ctx, calls } = makeMockV2Context(projectDir);
     let inventory: Array<{ id: string }> = [];
@@ -3336,14 +3661,27 @@ describe('createV2Setup e2e', () => {
     }
   }, 20_000);
 
-  test('bundled skills forward configured autoinvoke_skills to ctx.skill.transform', async () => {
+  test('bundled autoinvoke and supplemental project skills share the native draft', async () => {
     await Bun.write(
       path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
       JSON.stringify({
         autoinvoke_skills: ['*', '!deepwork'],
       }),
     );
+    const projectSkill = path.join(
+      projectDir,
+      '.local',
+      'skills',
+      'extra-skill',
+    );
+    await mkdir(projectSkill, { recursive: true });
+    await Bun.write(
+      path.join(projectSkill, 'SKILL.md'),
+      '---\nname: extra-skill\ndescription: Local fixture\n---\nLocal instructions.',
+    );
     const { ctx, calls } = makeMockV2Context(projectDir);
+    if (!ctx.skill) throw new Error('missing host skill domain');
+    ctx.skill.list = async () => ({ location: ctx.location, data: [] });
     const cleanup = await createV2Setup()(ctx);
     try {
       calls.rebuildSkills();
@@ -3351,10 +3689,259 @@ describe('createV2Setup e2e', () => {
       const reflect = calls.skillAdds.find((skill) => skill.id === 'reflect');
       expect(deepwork?.autoinvoke).toBe(false);
       expect(reflect?.autoinvoke).toBe(true);
+      expect(calls.skillAdds).toContainEqual(
+        expect.objectContaining({
+          id: 'extra-skill',
+          content: 'Local instructions.',
+        }),
+      );
     } finally {
       await cleanup();
     }
   }, 20_000);
+
+  test.each([
+    ['qualified', true],
+    ['unresolved', false],
+  ] as const)(
+    'migrates disabled legacy skills only for a qualified package (%s)',
+    async (_packageState, qualified) => {
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          companion: { enabled: false },
+          disabled_skills: CUSTOM_SKILLS.map(({ name }) => name),
+        }),
+      );
+      const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
+      const manifest = path.join(legacyDir, 'skills-manifest.json');
+      const oldDir = path.join(configDir, 'skills', 'deepwork');
+      const oldCopy = path.join(oldDir, 'SKILL.md');
+      const backup = path.join(
+        configDir,
+        '.oh-my-opencode-slim-skill-backups',
+        'deepwork',
+        'SKILL.md',
+      );
+      const customized = '---\nname: deepwork\n---\nUser edits.';
+      await Promise.all([
+        mkdir(legacyDir, { recursive: true }),
+        mkdir(oldDir, { recursive: true }),
+      ]);
+      await Bun.write(oldCopy, customized);
+      await Bun.write(
+        manifest,
+        JSON.stringify({
+          schemaVersion: 1,
+          skills: { deepwork: { status: 'customized' } },
+        }),
+      );
+      const projectSkill = path.join(
+        projectDir,
+        '.local',
+        'skills',
+        'extra-skill',
+      );
+      await mkdir(projectSkill, { recursive: true });
+      await Bun.write(
+        path.join(projectSkill, 'SKILL.md'),
+        '---\nname: extra-skill\ndescription: Local fixture\n---\nLocal instructions.',
+      );
+      const { ctx, calls } = makeMockV2Context(projectDir);
+      if (!ctx.skill) throw new Error('missing host skill domain');
+      ctx.skill.list = async () => ({ location: ctx.location, data: [] });
+      expect(runtimePackage.getCurrentRuntimePackageJsonPath()).toBeString();
+      const unresolved = qualified
+        ? undefined
+        : spyOn(
+            runtimePackage,
+            'getCurrentRuntimePackageJsonPath',
+          ).mockReturnValue(null);
+      const cleanup = await createV2Setup()(ctx).finally(() =>
+        unresolved?.mockRestore(),
+      );
+      try {
+        expect(await Bun.file(oldCopy).exists()).toBe(true);
+        calls.rebuildSkills();
+        expect(calls.skillAdds.map(({ id }) => id)).toEqual(['extra-skill']);
+        expect(await Bun.file(oldCopy).exists()).toBe(!qualified);
+        expect(await Bun.file(manifest).exists()).toBe(!qualified);
+        if (qualified) {
+          expect(await Bun.file(backup).text()).toBe(customized);
+        } else {
+          expect(await Bun.file(backup).exists()).toBe(false);
+          expect(await Bun.file(oldCopy).text()).toBe(customized);
+        }
+      } finally {
+        await cleanup();
+      }
+    },
+    20_000,
+  );
+
+  test.each([
+    'preceding native',
+    'bundled',
+    'accepted',
+    'accepted alongside virtual host skill',
+    'virtual display-name collision',
+    'same source',
+    'no transform',
+    'no list',
+    'failed inventory',
+    'existing host display name',
+  ] as const)(
+    'supplemental discovery does not grant skill access, including after refresh (%s)',
+    async (scenario) => {
+      const id = scenario === 'bundled' ? 'deepwork' : 'extra-skill';
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          companion: { enabled: false },
+          agents: {
+            explorer: { skills_include_local: true },
+            oracle: { skills: [id] },
+            designer: {
+              skills_include_local: true,
+              permission: { skill: { [id]: 'deny' } },
+            },
+          },
+        }),
+      );
+      const localDir = path.join(projectDir, '.local', 'skills', id);
+      const nativeDir = path.join(
+        projectDir,
+        '.opencode',
+        'skills',
+        'native-local',
+      );
+      await Promise.all([
+        mkdir(localDir, { recursive: true }),
+        mkdir(nativeDir, { recursive: true }),
+      ]);
+      const source = path.join(localDir, 'SKILL.md');
+      await Bun.write(source, `---\nname: ${id}\n---\nSupplemental source.`);
+      await Bun.write(
+        path.join(nativeDir, 'SKILL.md'),
+        '---\nname: native-local\n---\nNative project skill.',
+      );
+      const { ctx, calls } = makeMockV2Context(projectDir);
+      const skill = ctx.skill;
+      if (!skill) throw new Error('missing host skill domain');
+      const nativeWinner: V2ProjectSkillInfo = {
+        id,
+        name: id,
+        path: path.join(configDir, 'other', 'SKILL.md'),
+        content: 'Different source.',
+      };
+      const originalSource = {
+        ...nativeWinner,
+        path: source,
+        content: 'Supplemental source.',
+      };
+      const virtualEntry: V2ProjectSkillInfo = {
+        id: 'docs:getting-started',
+        name: 'docs:getting-started',
+        path: 'skill://docs/getting-started',
+        content: 'Host MCP skill.',
+      };
+      const alias = { ...virtualEntry, name: id };
+      const inventory: V2ProjectSkillInfo[] = [];
+      if (scenario === 'accepted alongside virtual host skill')
+        inventory.push(virtualEntry);
+      if (scenario === 'same source') inventory.push(originalSource);
+      if (scenario === 'existing host display name') inventory.push(alias);
+      let applyDraft: Parameters<typeof skill.transform>[0] | undefined;
+      let winners = new Map<string, V2ProjectSkillInfo>();
+      let refreshed = false;
+      const materialize = () => {
+        winners = new Map(inventory.map((entry) => [entry.id, entry]));
+        if (refreshed || scenario === 'preceding native')
+          winners.set(id, nativeWinner);
+        applyDraft?.({
+          add: (entry) => winners.set(entry.id, entry),
+          list: () => [...winners.values()],
+          get: (name) => winners.get(name),
+          update: () => {},
+          remove: () => {},
+        });
+        if (scenario === 'virtual display-name collision') {
+          winners.set(alias.id, alias);
+        }
+        return [...winners.values()];
+      };
+      if (scenario === 'no transform') {
+        Object.defineProperty(skill, 'transform', { value: undefined });
+      } else {
+        skill.transform = async (callback) => {
+          applyDraft = callback;
+          return {
+            dispose: () => {
+              applyDraft = undefined;
+            },
+          };
+        };
+      }
+      if (scenario === 'no list') {
+        skill.list = undefined;
+      } else {
+        skill.list = async () => {
+          if (scenario === 'failed inventory')
+            throw new Error('inventory unavailable');
+          return {
+            location: ctx.location,
+            data: applyDraft ? materialize() : inventory,
+          };
+        };
+      }
+      const cleanup = await createV2Setup()(ctx);
+      try {
+        materialize();
+        const effect = (agent: string, target: string) =>
+          compilePermissionPolicy({
+            baselineRules: [],
+            hostRules: (calls.agentDrafts.get(agent)?.permissions ??
+              []) as V2PermissionRule[],
+          }).decide('skill', target);
+        if (scenario === 'accepted alongside virtual host skill') {
+          expect(winners.get(virtualEntry.id)).toEqual(virtualEntry);
+          expect(effect('explorer', virtualEntry.id)).toBe('deny');
+        }
+        if (scenario === 'preceding native') {
+          expect(winners.get(id)).toEqual(nativeWinner);
+        } else if (scenario === 'bundled') {
+          expect(winners.get(id)?.path).not.toBe(source);
+          expect(winners.get(id)?.path).toEndWith(`/src/skills/${id}/SKILL.md`);
+        } else if (
+          scenario === 'existing host display name' ||
+          scenario === 'failed inventory' ||
+          scenario === 'no transform'
+        ) {
+          expect(winners.has(id)).toBe(false);
+          if (scenario === 'existing host display name')
+            expect(winners.get(alias.id)).toEqual(alias);
+        } else {
+          expect(winners.get(id)?.path).toBe(source);
+        }
+        const assertPolicy = () => {
+          expect(effect('explorer', id)).toBe('deny');
+          expect(effect('explorer', 'native-local')).toBe('allow');
+          expect(effect('oracle', id)).toBe('allow');
+          expect(effect('designer', id)).toBe('deny');
+        };
+        assertPolicy();
+        if (scenario === 'accepted') {
+          refreshed = true;
+          materialize();
+          expect(winners.get(id)).toEqual(nativeWinner);
+          assertPolicy();
+        }
+      } finally {
+        await cleanup();
+      }
+    },
+    20_000,
+  );
 
   test('retries a throwing legacy skill cleanup on a later rebuild', async () => {
     const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
@@ -3902,7 +4489,401 @@ describe('createV2Setup e2e', () => {
     expect(calls.disposed).toContain('malformed-agent-transform');
   }, 20_000);
 
-  test('native role overrides and inherited permissions stay authoritative without child writes', async () => {
+  async function configureNativePermissionTest(
+    observer = false,
+    disableBeforeConsumers = false,
+  ) {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        backgroundJobs: { mode: 'off' },
+        marketplace: { enabled: false },
+        replaceBuiltinSubagents: false,
+        ...(observer ? { disabled_agents: [], image_routing: 'direct' } : {}),
+        ...(disableBeforeConsumers
+          ? {
+              disabled_hooks: [
+                'apply-patch',
+                'search-path-guard',
+                'absolute-path-rescue',
+                'tool-loop-guard',
+              ],
+            }
+          : {}),
+        agents: {
+          explorer: {
+            displayName: 'Wayfinder',
+            permission: {
+              edit: 'deny',
+              read: {
+                'C:/Protected/*': 'deny',
+                'paired:/Protected/*': 'deny',
+                'wrk_case:/Protected/*': 'deny',
+              },
+              write: 'deny',
+              apply_patch: 'deny',
+              task: 'deny',
+              fixture_tools_probe_tool: 'deny',
+            },
+          },
+        },
+      }),
+    );
+  }
+
+  test('whole-action child ceiling stops tool dispatch without a permission ask', async () => {
+    await configureNativePermissionTest(true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'observer' });
+    host.child('reader', 'root', 'observer');
+    host.child('writer', 'root', 'fixer');
+    host.child('native', 'root', 'explore');
+    host.child('reviewer', 'root', 'oracle');
+    host.child('namespaced-reader', 'root', 'explorer');
+    const namespaced = {
+      id: 'fixture_tools_ast_grep_replace',
+      name: 'ast_grep_replace',
+      options: { namespace: 'fixture.tools' },
+    };
+    const explicit = {
+      id: 'fixture_read',
+      name: 'read',
+      options: { namespace: 'fixture', permission: 'ast_grep_replace' },
+    };
+    const scoped = {
+      id: 'fixture_tools_probe_tool',
+      name: 'probe tool',
+      options: { namespace: 'fixture.tools' },
+    };
+    ctx.tool.list = async () => [namespaced, explicit, scoped];
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const registered = calls.toolAdds.find(
+        ({ name }) => name === 'ast_grep_replace',
+      );
+      expect(registered?.options?.codemode).toBe(false);
+      const before = calls.toolBeforeCb;
+      if (!before) throw new Error('Missing native execute.before');
+      const executor = jest.fn();
+      const dispatch = async (
+        sessionID: string,
+        agent: string,
+        call: { tool: string; info?: unknown; codemode?: boolean },
+      ) => {
+        await before({ sessionID, agent, id: 'stub_call', input: {}, ...call });
+        executor(); // No assertion or file mutation in the stub executor.
+      };
+      const write = { tool: 'ast_grep_replace', info: registered };
+      await expect(dispatch('reader', 'observer', write)).rejects.toThrow(
+        'Slim child permission',
+      );
+      await expect(
+        dispatch('reader', 'observer', {
+          tool: 'fixture.read',
+          codemode: true,
+        }),
+      ).rejects.toThrow('Slim child permission');
+      await expect(
+        dispatch('reader', 'observer', { tool: explicit.id, info: explicit }),
+      ).rejects.toThrow('Slim child permission');
+      expect(executor).not.toHaveBeenCalled();
+      await dispatch('root', 'observer', write);
+      const readSession = ctx.session.get;
+      if (!readSession) throw new Error('Missing session lookup');
+      const lookup = jest.fn(readSession);
+      ctx.session.get = lookup;
+      await dispatch('reader', 'observer', {
+        tool: namespaced.id,
+        info: namespaced,
+      });
+      await dispatch('reader', 'observer', {
+        tool: 'fixture.tools.ast_grep_replace',
+        codemode: true,
+      });
+      await dispatch('writer', 'fixer', write);
+      await dispatch('native', 'explore', write);
+      await dispatch('reader', 'observer', {
+        ...write,
+        info: { name: write.tool, options: { permission: 'read' } },
+      });
+      await dispatch('reviewer', 'oracle', { tool: 'subagent' });
+      expect(lookup).not.toHaveBeenCalled();
+      for (const call of [
+        {
+          tool: 'provider_alias',
+          info: { ...scoped, options: { namespace: 'edited' } },
+        },
+        {
+          tool: 'provider_alias',
+          info: { name: scoped.name, options: scoped.options },
+        },
+        { tool: 'fixture.tools.probe_tool', codemode: true },
+      ]) {
+        await expect(
+          dispatch('namespaced-reader', 'explorer', call),
+        ).rejects.toThrow(
+          "Slim child permission denies 'fixture_tools_probe_tool'",
+        );
+      }
+      expect(executor).toHaveBeenCalledTimes(7);
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('whole-action child ceiling registers without optional tool consumers', async () => {
+    await configureNativePermissionTest(true, true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'orchestrator' });
+    host.child('reader', 'root', 'observer');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const before = calls.toolBeforeCb;
+      if (!before) throw new Error('Missing native execute.before');
+      await expect(
+        before({
+          sessionID: 'reader',
+          agent: 'observer',
+          tool: 'ast_grep_replace',
+          id: 'stub_call',
+          input: {},
+        }),
+      ).rejects.toThrow('Slim child permission');
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('whole-action child ceiling rejects an unavailable required tool hook', async () => {
+    await configureNativePermissionTest(true, true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    ctx.tool.hook = async () => {
+      throw new Error('native tool hook unavailable');
+    };
+    await expect(createV2Setup()(ctx)).rejects.toThrow(
+      'native tool hook unavailable',
+    );
+    expect(host.hasHook()).toBe(false);
+  });
+
+  test('child permission file resources follow native path case semantics', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'orchestrator' });
+    host.child('child', 'root', 'explorer');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const verdict = (resource: string) =>
+        host.effect({
+          sessionID: 'child',
+          agent: 'explorer',
+          action: 'read',
+          resources: [resource],
+        });
+      expect(await verdict('C:/Protected/file')).toBe('deny');
+      expect(await verdict('c:/protected/file')).toBe('deny');
+      expect(await verdict('paired:/Protected/file')).toBe('deny');
+      expect(await verdict('paired:/protected/file')).toBe('deny');
+      expect(await verdict('wrk_case:/Protected/file')).toBe('deny');
+      expect(await verdict('wrk_case:/protected/file')).toBe('allow');
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('a protected oracle does not pass copied policy to a nested observer', async () => {
+    await configureNativePermissionTest(true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    const inherited: V2PermissionRule[] = [
+      { action: 'read', resource: 'private/*', effect: 'deny' },
+    ];
+    host.sessions.set('root', {
+      id: 'root',
+      agent: 'orchestrator',
+      permissions: inherited,
+    });
+    host.child('parent', 'root', 'oracle');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(calls.agentDrafts.has('observer')).toBe(true);
+      await host.prompt('parent');
+      await expect(
+        host.assert({
+          sessionID: 'parent',
+          action: 'subagent',
+          resources: ['observer'],
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        host.assert({
+          sessionID: 'parent',
+          action: 'subagent',
+          resources: ['observer', 'explore'],
+        }),
+      ).rejects.toThrow('Native permission: deny');
+      const child = host.child('child', 'parent', 'observer');
+      await host.prompt('child');
+      for (const [resource, expected] of [
+        ['blocked/file', 'deny'],
+        ['confirm/file', 'ask'],
+        ['normal/file', 'allow'],
+        ['private/file', 'deny'],
+      ]) {
+        expect(
+          await host.effect({
+            sessionID: 'child',
+            action: 'read',
+            resources: [resource],
+          }),
+        ).toBe(expected);
+      }
+      expect(child.permissions).toEqual(inherited);
+      expect(child.metadata).toBeUndefined();
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('native explore is not the registered explorer or its display alias', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'explorer' });
+    host.child('native', 'root', 'explore');
+    host.child('foreign', 'root', 'foreign');
+    host.child('plugin', 'root', 'explorer');
+    host.child('display', 'root', 'Wayfinder');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(calls.agentRemoves).not.toContain('explore');
+      await host.prompt('native');
+      expect(
+        await host.effect({
+          sessionID: 'native',
+          agent: 'explore',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      await host.prompt('foreign');
+      expect(
+        await host.effect({
+          sessionID: 'foreign',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      expect(
+        await host.effect({
+          sessionID: 'root',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      for (const [sessionID, agent] of [
+        ['plugin', 'explorer'],
+        ['display', 'Wayfinder'],
+      ] as const) {
+        await host.prompt(sessionID);
+        for (const action of ['edit', 'write', 'apply_patch', 'subagent']) {
+          await expect(
+            host.assert({ sessionID, agent, action, resources: ['target'] }),
+          ).rejects.toThrow('Native permission: deny');
+        }
+      }
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('a native display name is untouched if Slim could not register it', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls, 'Wayfinder');
+    host.sessions.set('root', { id: 'root', agent: 'orchestrator' });
+    host.child('foreign-alias', 'root', 'Wayfinder');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(calls.agentDrafts.has('explorer')).toBe(true);
+      expect(calls.agentDrafts.has('Wayfinder')).toBe(false);
+      await host.prompt('foreign-alias');
+      expect(
+        await host.effect({
+          sessionID: 'foreign-alias',
+          agent: 'Wayfinder',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('a native restart and agent switch use current child policy without replay', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'explorer' });
+    const child = host.child('child', 'root', 'explorer');
+    const edit = { sessionID: 'child', action: 'edit', resources: ['file'] };
+    const firstCleanup = await createV2Setup()(ctx);
+    try {
+      await host.prompt('child');
+      expect(await host.effect(edit)).toBe('deny');
+    } finally {
+      await firstCleanup();
+    }
+    expect(host.hasHook()).toBe(false);
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(await host.effect(edit)).toBe('deny');
+      child.agent = 'explore';
+      expect(await host.effect(edit)).toBe('allow');
+      child.agent = 'Wayfinder';
+      expect(await host.effect(edit)).toBe('deny');
+      expect(await host.effect({ ...edit, resources: [] })).toBe('allow');
+      delete child.agent;
+      expect(await host.effect(edit)).toBe('deny');
+      ctx.session.get = async () => undefined;
+      expect(await host.effect(edit)).toBe('deny');
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('an execution-capable permission domain without evaluate fails setup', async () => {
+    await configureNativePermissionTest();
+    const { ctx } = makeMockV2Context(projectDir);
+    ctx.permission = { assert: async () => {}, reply: async () => {} };
+    await expect(createV2Setup()(ctx)).rejects.toThrow(
+      'Native child ceilings require ctx.permission.hook and ctx.session.get',
+    );
+  });
+
+  test('an execution-capable permission domain without session lookup fails setup', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    delete ctx.session.get;
+    await expect(createV2Setup()(ctx)).rejects.toThrow(
+      'Native child ceilings require ctx.permission.hook and ctx.session.get',
+    );
+    expect(host.hasHook()).toBe(false);
+  });
+
+  test('native root role overrides and session restrictions stay authoritative without replay', async () => {
     await Bun.write(
       path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
       JSON.stringify({
@@ -3921,7 +4902,6 @@ describe('createV2Setup e2e', () => {
     ] as const;
     ctx.session.get = async ({ sessionID }) => ({
       id: sessionID,
-      parentID: 'parent',
       agent: sessionID,
       permissions: inherited,
       directory: projectDir,
@@ -3942,7 +4922,7 @@ describe('createV2Setup e2e', () => {
         );
         events.push({
           type: 'session.created',
-          data: { sessionID: name, parentID: 'parent', agent: name },
+          data: { sessionID: name, agent: name },
         });
         await calls.promptHookCb?.({
           sessionID: name,
@@ -4980,7 +5960,9 @@ describe('createV2Setup e2e', () => {
 
     const cleanup = await createV2Setup()(ctx);
     try {
-      expect(skillReads).toBe(0);
+      // No supplemental skills need a collision scan in this fixture.
+      const startupSkillReads = skillReads;
+      expect(startupSkillReads).toBe(1); // initial isolated command inventory
       calls.rebuildSkills();
       expect(calls.skillAdds.map(({ id }) => id)).toContain('deepwork');
       await calls.activatePlugins();
@@ -5004,9 +5986,9 @@ describe('createV2Setup e2e', () => {
         agent: 'orchestrator',
       };
       await calls.modelRequestHookCb?.(unrelated);
-      expect(skillReads).toBe(0);
+      expect(skillReads).toBe(startupSkillReads);
       await calls.modelRequestHookCb?.(request);
-      expect(skillReads).toBe(1);
+      expect(skillReads).toBe(startupSkillReads + 1);
       expect(mcpReads).toBe(0);
       inventory = [];
       includeBundled = false;
@@ -5014,7 +5996,7 @@ describe('createV2Setup e2e', () => {
         'team/skills',
       );
       await calls.modelRequestHookCb?.(unrelated);
-      expect(skillReads).toBe(2);
+      expect(skillReads).toBe(startupSkillReads + 2);
       expect(mcpReads).toBe(0);
       inventory = undefined;
       await expect(calls.modelRequestHookCb?.(request)).rejects.toThrow(
@@ -5118,6 +6100,8 @@ describe('createV2Setup e2e', () => {
     const cleanup = await createV2Setup()(ctx);
     try {
       await calls.activatePlugins();
+      // The independent generated-command inventory can read Skills at setup.
+      const startupSkillReads = skillList.mock.calls.length;
       const request = (agent: string) => ({
         sessionID: `ses_${agent}`,
         agent,
@@ -5150,7 +6134,7 @@ describe('createV2Setup e2e', () => {
         await calls.modelRequestHookCb?.(request(agent));
       }
       const initialMcpReads = mcpReads;
-      expect(skillList).not.toHaveBeenCalled();
+      expect(skillList).toHaveBeenCalledTimes(startupSkillReads);
 
       for (const unavailable of [
         [{ name: 'package-mcp', status: { status: 'disabled' } }],
@@ -5186,7 +6170,7 @@ describe('createV2Setup e2e', () => {
       nativeInventory = [{ name: 'package-mcp' }, { name: 'healthy-mcp' }];
       await calls.modelRequestHookCb?.(request('mcp-dependency-user'));
       expect(initialMcpReads).toBe(4);
-      expect(skillList).not.toHaveBeenCalled();
+      expect(skillList).toHaveBeenCalledTimes(startupSkillReads);
     } finally {
       await cleanup();
     }
@@ -5867,7 +6851,9 @@ describe('createV2Setup e2e', () => {
         expect.objectContaining({ action: 'host-only_*', effect: 'deny' }),
       );
       await flushLoggerForTesting();
-      expect(readPluginLog()).toContain('[v2] agents registered {"count":5}');
+      expect(readPluginLog()).toContain(
+        '[v2] agent draft applied {"count":5,"names":[',
+      );
       expect(await earlyPrompt).toMatchObject({
         message: 'transient inference refresh',
       });
@@ -6225,6 +7211,39 @@ describe('createV2Setup e2e', () => {
     }
   }, 20_000);
 
+  test('fresh delegation applies through an object-only tool draft without touching the executor', async () => {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        companion: { enabled: false },
+        backgroundJobs: { mode: 'off' },
+        freshForIndependentWork: true,
+      }),
+    );
+    const { ctx, nativeSubagent } = makeMockV2Context(projectDir);
+    const originalExecute = nativeSubagent.execute;
+    ctx.tool.transform = async (transform) => {
+      transform({
+        add: () => {},
+        get: (id) => (id === 'subagent' ? nativeSubagent : undefined),
+        update: (id, patch) => {
+          if (typeof patch === 'function') return;
+          if (id === 'subagent') Object.assign(nativeSubagent, patch);
+        },
+      });
+      return { dispose: () => {} };
+    };
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(nativeSubagent.description).toBe(
+        `Native subagent\n\n${FRESH_DELEGATION_POLICY}`,
+      );
+      expect(nativeSubagent.execute).toBe(originalExecute);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
   test.each(['off', 'native'] as const)(
     'unknown and unrelated continuation targets in lifecycle %s reach native refusal without binding',
     async (mode) => {
@@ -6387,7 +7406,10 @@ describe('createV2Setup e2e', () => {
       path.join(configDir, 'oh-my-opencode-slim.json'),
       JSON.stringify({
         companion: { enabled: false },
-        backgroundJobs: { sameProviderPolicy: { openai: 'foreground' } },
+        backgroundJobs: {
+          mode: 'native',
+          sameProviderPolicy: { openai: 'foreground' },
+        },
       }),
     );
     const { ctx, calls } = makeMockV2Context(projectDir);

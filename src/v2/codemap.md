@@ -10,8 +10,9 @@ That pin is not integration coverage for every provider or unreleased host.
 [Installation](../../docs/installation.md) covers package loading and upgrades;
 [Background Orchestration](../../docs/background-orchestration.md) and
 [Tools](../../docs/tools.md#background-task-control) own the lifecycle and
-control contracts. The host owns execution, Jobs, delivery and recovery. Slim
-keeps no child-job ledger or secondary completion path.
+control contracts. The host owns execution, Jobs, delivery and recovery.
+Slim can queue calls before native admission and observe native outcomes
+to release their admission slots.
 
 ## Setup and policy
 
@@ -28,8 +29,8 @@ keeps no child-job ledger or secondary completion path.
   rules, retaining order. `execute` is a separate Code Mode action, not an inner
   tool grant. Dynamic asks use native `permission.assert`; a reduced host without
   it cannot enforce those asks. Configured host MCP entries win their
-  namespace; built-in servers fill missing keys and are not filtered by any
-  registration-time selector.
+  namespace; enabled built-in servers fill missing keys. Per-agent selectors
+  narrow access rather than the native inventory.
 - `createPermissionRulesBridge` in `setup.ts` applies Marketplace capabilities
   from finalized host rules plus the original native session rules. Host
   metadata preserves that original list before replacement, and owned markers
@@ -40,10 +41,10 @@ keeps no child-job ledger or secondary completion path.
   durable ceiling without changing a previously built tool catalog. A failed
   native policy read rejects admission. Native managed policies remain final.
 - Prompts, native permissions, and agent/MCP/Skill registrations are
-  frozen for a generation. Native OpenCode `skill.use`/`mcp.use` policies and
-  `agents.<id>.permissions` rules remain the user controls for Skill/MCP access;
-  role defaults precede those native rules; Marketplace manifest ceilings still
-  cap package agents. Per-request dependency checks use the requesting package's
+  frozen for a generation. Plugin role defaults, selectors, and disables build
+  the baseline; native `skill.use`/`mcp.use` and `agents.<id>.permissions`
+  rules apply over it. Marketplace manifest ceilings still cap package agents.
+  Per-request dependency checks use the requesting package's
   canonical/display identity; a missing dependency does not block ordinary or
   other package agents. Foreign agents
   keep their native configuration. Startup and refreshed profiles share config
@@ -52,6 +53,17 @@ keeps no child-job ledger or secondary completion path.
   a new generation and disposes owned resources; ESM module state can survive.
   See [Runtime efficiency](../../docs/runtime-efficiency.md).
 
+## Project resources
+
+`project-skill-loader.ts` prepares a bounded supplementary inventory from
+configured resource prefixes. The native Skill draft wins by identity; an
+incomplete inventory withholds supplemental registrations, not the shared
+factory baseline. `skill-command-lifecycle.ts` refreshes native Skill and
+command inventories and swaps generated command registrations without
+replacing existing commands. `tool-path-shim.ts` forwards confirmed native
+file-tool result paths to the shared rules hook. Compaction forwards the
+session ID so that hook can clear its per-session state.
+
 ## Host session calls
 
 `client-shim.ts` exposes only capabilities present on the host. It maps the
@@ -59,7 +71,7 @@ shared factory's session operations without inventing successful results:
 
 | Shared factory call | Native contract |
 |---|---|
-| `session.get` | Native identity/state lookup; forwards the read abort signal |
+| `session.get` | Preserves native identity/state, adds legacy model/directory aliases, forwards the read abort signal |
 | `experimental_v2.wait` | Native `session.wait` idle barrier with the caller's signal |
 | `experimental_v2.listSessions` | One native `session.list` page for parent-scoped `task_status` title searches |
 | `session.abort` | `session.interrupt({sessionID, resume: false})`; acceptance does not prove cleanup |
@@ -113,6 +125,12 @@ consumed before the join; the finalized Council predicate also guards calls
 until registry replay installs the wrapper. Missing waits, unknown evidence,
 and an empty successful set reject synthesis. This works independently of
 Slim task controls and adds no child-job ledger.
+
+`native-admission.ts` projects native input validators through the host's
+Standard Schema boundary and adds logical task IDs and dependency references. When enabled, it admits calls under the configured
+limits and updates the scoped queue projection. The original native executor
+owns dispatch. See [Background Job Management](../../docs/configuration.md#background-job-management)
+for mode selection.
 
 `event-subscription.ts` freezes the needed event types. `event-adapter.ts`
 passes raw events first and maps their `data` to the shared consumers' shapes:

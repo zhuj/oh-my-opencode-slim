@@ -1,3 +1,5 @@
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Hooks, Plugin, ToolDefinition } from '@opencode-ai/plugin';
 import {
@@ -55,6 +57,7 @@ import type {
 import { createMessageTransformView } from './hooks/message-transform-view';
 import type { createPhaseReminderHook } from './hooks/phase-reminder';
 import type { createReflectCommandHook } from './hooks/reflect';
+import type { createRulesInjectorHook } from './hooks/rules-injector/hook';
 import type { createSearchPathGuardHook } from './hooks/search-path-guard';
 import type { ToolLoopGuardHook } from './hooks/tool-loop-guard/hook';
 import type { MessageWithParts } from './hooks/types';
@@ -208,6 +211,44 @@ export type V2ProfileRefreshResult =
 export const HARD_PROFILE_REFRESH_WARNING_KINDS: ReadonlySet<ConfigLoadWarningKind> =
   new Set(['invalid-json', 'invalid-schema', 'read-error']);
 
+function logUnmatchedAgentMcps(
+  registry: ResolvedAgentRegistry,
+  runtime: RuntimeConfig,
+): void {
+  // Later host transforms can add names that Slim's registry did not see.
+  const known = new Set(Object.keys(registry.mcpConfig));
+  for (const name of runtime.disabledMcps) known.add(name);
+  const marketplaceAgents = new Set(registry.marketplaceAgentNames);
+  // Unfiltered plugin-layer overrides hold marketplace explicit selections.
+  const configuredAgents =
+    marketplaceAgents.size > 0 ? runtime.agents() : undefined;
+  // Loader-resolved presets omit failed chains, so membership is the actual
+  // resolution: a raw `preset` name that never applied is not reported.
+  const presetName = runtime.preset;
+  const presets = runtime.plugin?.presets;
+  const preset =
+    presetName && presets && Object.hasOwn(presets, presetName)
+      ? presetName
+      : null;
+  for (const agent of registry.agentNames) {
+    const mcps = marketplaceAgents.has(agent)
+      ? configuredAgents?.[agent]?.mcps
+      : (registry.managedAgentConfig[agent] as { mcps?: unknown } | undefined)
+          ?.mcps;
+    if (!Array.isArray(mcps)) continue;
+    for (const literal of new Set(mcps)) {
+      if (typeof literal !== 'string' || literal === '*') continue;
+      if (literal.startsWith('!')) continue;
+      if (known.has(literal)) continue;
+      log('[plugin] MCP not found in Slim agent registry', {
+        agent,
+        preset,
+        mcp: literal,
+      });
+    }
+  }
+}
+
 export const OhMyOpenCodeLite: Plugin = async (ctx) => {
   initLogger();
   log('[plugin] build info', getBuildInfo());
@@ -240,10 +281,19 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
         typeof import('./utils/model-image-capability'))
     | undefined;
   let imageCapabilityCache: ModelImageCapabilityCache | undefined;
+  let rulesInjector: ReturnType<typeof createRulesInjectorHook> | undefined;
   let agentDefs: ReturnType<typeof createAgents>;
-  const isOrchestratorAgent = (agent: string | undefined): boolean =>
-    agent === 'orchestrator' ||
-    (!!agent && resolveRuntimeAgentName(runtime, agent) === 'orchestrator');
+  const isOrchestratorAgent = (agent: string | undefined): boolean => {
+    if (!agent) return false;
+    const name = resolveRuntimeAgentName(runtime, agent);
+    return (
+      name === 'orchestrator' ||
+      agentDefs?.some(
+        (definition) =>
+          definition.name === name && definition.config.mode === 'primary',
+      ) === true
+    );
+  };
   let agents: ReturnType<typeof getAgentConfigsFromDefinitions>;
   let resolvedAgentRegistry: ResolvedAgentRegistry | undefined;
   const resolveObservedAgentName = (agent: string): string => {
@@ -588,10 +638,12 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
       config,
       activePresetName,
     );
-    const delegation = delegationWording();
     // Slash-command hooks are lifecycle-independent, but disabled commands
     // need neither a handler nor its captured state.
-    const commandOptions = { disabledCommands: runtime.disabledCommands };
+    const commandOptions = {
+      disabledCommands: runtime.disabledCommands,
+      disabledSkills: runtime.disabledSkills,
+    };
     if (isCommandEnabled('deepwork', commandOptions)) {
       // Dynamically loaded: the command bundles the deepwork SKILL.md text,
       // so a disabled command must not pay for it.
@@ -608,12 +660,49 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
         }
       });
     }
+    const canonicalDirectory = (directory: string): string => {
+      try {
+        return realpathSync(directory);
+      } catch {
+        return resolve(directory);
+      }
+    };
+    const projectDirectory = (ctx.project as { directory?: string })?.directory;
+    const boundary = canonicalDirectory(
+      ctx.worktree ?? projectDirectory ?? ctx.directory,
+    );
+    const [{ createRulesInjectorHook }, contextUsage] = await Promise.all([
+      import('./hooks/rules-injector/hook'),
+      import('./hooks/rules-context-usage'),
+    ]);
+    const rulesClient = ctx.client as unknown as {
+      session?: {
+        messages?: (args: { path: { id: string } }) => Promise<unknown>;
+      };
+      provider?: { list?: () => Promise<unknown> };
+    };
+    rulesInjector = createRulesInjectorHook({
+      projectBoundary: boundary,
+      projectActiveDirectory: canonicalDirectory(ctx.directory),
+      prefixes: runtime.resourcePrefixes,
+      resolveTouchedFilePaths: contextUsage.resolveV1TouchedFilePaths,
+      readRemainingContextTokens:
+        contextUsage.createV1RemainingContextTokensReader(
+          (id) =>
+            rulesClient.session?.messages?.({ path: { id } }) ??
+            Promise.reject(new Error('unsupported')),
+          () =>
+            rulesClient.provider?.list?.() ??
+            Promise.reject(new Error('unsupported')),
+        ),
+      reportError: () => log('[rules] injection failed'),
+    });
     agentDefs = createAgents(runtime, {
       projectDirectory: ctx.directory,
     });
     agents = getAgentConfigsFromDefinitions(agentDefs);
 
-    mcps = createBuiltinMcps();
+    mcps = createBuiltinMcps(runtime.disabledMcps);
     const acpAgentEntries = Object.keys(runtime.acpAgents ?? {});
     acpRunTools =
       acpAgentEntries.length > 0
@@ -661,7 +750,28 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
           './hooks/council-inject'
         );
         councilInject = createCouncilInjectHook({
-          wording: delegation,
+          wording: delegationWording(),
+          resolveRoster: (caller) => {
+            if (!resolvedAgentRegistry) return;
+            const { identities, nativePolicies } = resolvedAgentRegistry;
+            // Only the visible Slim primary owns its scoped roster. When it is
+            // disabled, defer caller eligibility to the native primary catalog.
+            const primary = identities.orchestrator;
+            const policy = nativePolicies[caller];
+            const synthesisAgent = identities.council;
+            if (!synthesisAgent || (primary && (caller !== primary || !policy)))
+              return;
+            const allowed = (name: string) =>
+              policy?.decide('subagent', name) !== 'deny';
+            return {
+              synthesisAgent,
+              seatNames: allowed(synthesisAgent)
+                ? seatNames
+                    .map((name) => identities[name] ?? name)
+                    .filter(allowed)
+                : [],
+            };
+          },
           seatNames,
           synthesisAgent: normalizeAgentName(
             council.displayName ?? council.name,
@@ -856,8 +966,28 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
           : { ast_grep_replace: astGrep.ast_grep_replace }),
       };
     }
+    const utilityTools: Record<string, ToolDefinition> = {};
+    if (!disabledToolNames.has('get_session_id')) {
+      Object.assign(
+        utilityTools,
+        (await import('./tools/get-session-id')).createGetSessionIdTool(),
+      );
+    }
+    if (!disabledToolNames.has('current_datetime')) {
+      Object.assign(
+        utilityTools,
+        (await import('./tools/current-datetime')).createCurrentDateTimeTool(),
+      );
+    }
+    if (!disabledToolNames.has('resolve_model')) {
+      Object.assign(
+        utilityTools,
+        (await import('./tools/resolve-model')).createResolveModelTool(ctx),
+      );
+    }
     tools = {
       ...nativeTaskTools,
+      ...utilityTools,
       ...interviewTools,
       ...acpRunTools,
       ...(webfetch ? { webfetch } : {}),
@@ -1096,7 +1226,7 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
         );
         freshRuntime.captureHostConfig(latestHostSnapshot ?? {});
         if (runtimePreset) freshRuntime.setRuntimePreset(runtimePreset);
-        const freshPluginMcps = createBuiltinMcps();
+        const freshPluginMcps = createBuiltinMcps(freshRuntime.disabledMcps);
         try {
           const freshRegistry = buildResolvedAgentRegistry(freshRuntime, {
             hostSnapshot: latestHostSnapshot,
@@ -1209,6 +1339,7 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
             runtime.everModelSwitched(agentName);
           },
         });
+        logUnmatchedAgentMcps(resolvedAgentRegistry, runtime);
         // Publish the finalized chain generation: marketplace candidates and
         // model-switch disables are merged by the shared publisher — the same
         // path every profile refresh republishes.
@@ -1232,7 +1363,10 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
       return resolvedAgentRegistry;
     },
     prepareCommands(opencodeConfig) {
-      const commandGate = { disabledCommands: runtime.disabledCommands };
+      const commandGate = {
+        disabledCommands: runtime.disabledCommands,
+        disabledSkills: runtime.disabledSkills,
+      };
       if (isCommandEnabled('deepwork', commandGate)) {
         deepworkCommandHook?.registerCommand(opencodeConfig);
       }
@@ -1709,6 +1843,8 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
     // inference/runtime profiles for new child sessions + the sidebar.
     // Consumed by src/v2/setup.ts.
     'v2.refreshProfiles': refreshProfilesFromDisk,
+    'v2.isPrimarySession': (sessionID: string) =>
+      isOrchestratorAgent(sessionMetadata.getAgent(sessionID)),
     'v2.resolveDelegatedModel': resolveV2DelegatedModel,
     'v2.setSessionTeamResolver': (resolver: typeof sessionTeamFor) => {
       sessionTeamFor = resolver;
@@ -2089,6 +2225,7 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
           companionManager?.onSessionDeleted(sessionID);
           if (sessionID) {
             sessionMetadata.delete(sessionID);
+            await rulesInjector?.clearSession(sessionID);
           }
         }
       }),
@@ -2104,6 +2241,7 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
       // Fence pending fallback work owned by this generation.
       foregroundFallback?.dispose();
       try {
+        await rulesInjector?.clearAll();
         clearTuiActivities();
         // Explicitly release this generation's companion ownership: a
         // reloaded generation only replaces the active manager at its own
@@ -2151,6 +2289,12 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
             );
           }
         : undefined,
+
+    'experimental.session.compacting': rulesInjector
+      ? async ({ sessionID }) => {
+          await rulesInjector.clearSession(sessionID);
+        }
+      : undefined,
 
     'command.execute.before':
       deepworkCommandHook || reflectCommandHook
@@ -2498,19 +2642,19 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
           }
         : undefined,
 
-    'tool.execute.after': toolLoopGuard
-      ? async (input, output) => {
-          await toolLoopGuard?.['tool.execute.after'](
-            input as never,
-            output as never,
-          );
-        }
-      : undefined,
+    'tool.execute.after': async (input, output) => {
+      await toolLoopGuard?.['tool.execute.after'](
+        input as never,
+        output as never,
+      );
+      await rulesInjector?.onToolExecuteAfter(input as never, output as never);
+    },
   } as Hooks & {
     fallbackService?: ForegroundFallbackService;
     'v2.hasPromptTags': boolean;
     'v2.hasCouncilInject': boolean;
     'v2.refreshProfiles': typeof refreshProfilesFromDisk;
+    'v2.isPrimarySession': (sessionID: string) => boolean;
     'v2.resolveDelegatedModel': typeof resolveV2DelegatedModel;
     'v2.setSessionTeamResolver': (resolver: typeof sessionTeamFor) => void;
     'v2.councilSeats'?: ReturnType<typeof createCouncilSeatHook>;

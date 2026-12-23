@@ -153,6 +153,165 @@ describe('native permission ownership', () => {
     await changed.dispose();
   });
 
+  test('ordinary requests continue while a no-op ordinary prompt lookup is held', async () => {
+    const h = harness();
+    const bridge = h.create();
+    await bridge.ensurePromptPermission('child');
+    const held = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const read = h.session.get;
+    if (!read) throw new Error('Missing session lookup');
+    h.session.get = async (input) => {
+      h.session.get = read;
+      reading.resolve();
+      await held.promise;
+      return read(input);
+    };
+    const prompt = bridge.ensurePromptPermission('child');
+    await reading.promise;
+    try {
+      await expect(
+        bridge.verifyRequestAgent('child', 'oracle'),
+      ).resolves.toBeUndefined();
+      expect(h.writes).toEqual([]);
+    } finally {
+      held.resolve();
+      await prompt;
+      await bridge.dispose();
+    }
+    expect(h.writes).toEqual([]);
+  });
+
+  test('ordinary requests reject immediately while Marketplace restore is held', async () => {
+    const h = harness();
+    const bridge = h.create();
+    h.stored.agent = 'package';
+    await bridge.ensurePromptPermission('child');
+    h.stored.agent = 'oracle';
+    const held = Promise.withResolvers<void>();
+    const restoring = Promise.withResolvers<void>();
+    h.session.update = async (input) => {
+      if (input.permissions) {
+        restoring.resolve();
+        await held.promise;
+      }
+      return h.update(input);
+    };
+    const prompt = bridge.ensurePromptPermission('child');
+    await restoring.promise;
+    try {
+      const request = bridge.verifyRequestAgent('child', 'oracle').then(
+        () => 'allowed',
+        () => 'rejected',
+      );
+      expect(
+        await Promise.race([request, Promise.resolve().then(() => 'pending')]),
+      ).toBe('rejected');
+      expect(h.stored.permissions).toEqual([...PACKAGE, DENY]);
+    } finally {
+      held.resolve();
+      await prompt;
+      await bridge.verifyRequestAgent('child', 'oracle');
+      await bridge.dispose();
+    }
+    expect(h.stored.permissions).toEqual([DENY]);
+    expect(h.stored.metadata).toEqual({ other: 'preserved' });
+  });
+
+  test('a failed switch lookup cannot reuse the old Marketplace admission', async () => {
+    const h = harness();
+    h.stored.agent = 'package';
+    const bridge = h.create();
+    await bridge.ensurePromptPermission('child');
+    h.stored.agent = 'oracle';
+    const read = h.session.get;
+    if (!read) throw new Error('Missing session lookup');
+    h.session.get = async () => {
+      h.session.get = read;
+      throw new Error('lookup rejected');
+    };
+    try {
+      await expect(bridge.ensurePromptPermission('child')).rejects.toThrow(
+        'lookup rejected',
+      );
+      await expect(
+        bridge.verifyRequestAgent('child', 'package'),
+      ).rejects.toThrow('not admitted');
+      await expect(
+        bridge.verifyRequestAgent('child', 'oracle'),
+      ).rejects.toThrow('not admitted');
+      expect(h.stored.permissions).toEqual([...PACKAGE, DENY]);
+    } finally {
+      await bridge.dispose();
+    }
+  });
+
+  test('ordinary requests reject an unrestored Marketplace switch even after restart', async () => {
+    const h = harness();
+    h.stored.agent = 'PackageAlias';
+    const bridge = h.create();
+    await bridge.ensurePromptPermission('child');
+    h.stored.agent = 'oracle';
+    h.session.update = async () => {
+      throw new Error('restore rejected');
+    };
+    await expect(bridge.ensurePromptPermission('child')).rejects.toThrow(
+      'restore rejected',
+    );
+    await expect(bridge.verifyRequestAgent('child', 'oracle')).rejects.toThrow(
+      'not admitted',
+    );
+    await bridge.dispose();
+
+    const restarted = h.create();
+    await expect(
+      restarted.verifyRequestAgent('child', 'oracle'),
+    ).rejects.toThrow('not admitted');
+    expect(h.stored.permissions).toEqual([...PACKAGE, DENY]);
+    h.session.update = h.update;
+    await restarted.ensurePromptPermission('child');
+    await expect(
+      restarted.verifyRequestAgent('child', 'oracle'),
+    ).resolves.toBeUndefined();
+    expect(h.stored.permissions).toEqual([DENY]);
+    await restarted.dispose();
+  });
+
+  test('ordinary requests reject a policy switch during verification', async () => {
+    const h = harness();
+    h.stored.agent = 'package';
+    const first = h.create();
+    await first.ensurePromptPermission('child');
+    await first.dispose();
+    h.stored.agent = 'oracle';
+    const bridge = h.create();
+    const reading = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const read = h.session.get;
+    if (!read) throw new Error('Missing session lookup');
+    h.session.get = async (input) => {
+      h.session.get = read;
+      reading.resolve();
+      await held.promise;
+      return read(input);
+    };
+    const stale = bridge.verifyRequestAgent('child', 'oracle');
+    const result = stale.then(
+      () => 'allowed',
+      () => 'rejected',
+    );
+    try {
+      await reading.promise;
+      await bridge.ensurePromptPermission('child');
+      held.resolve();
+      expect(await result).toBe('rejected');
+      await bridge.verifyRequestAgent('child', 'oracle');
+    } finally {
+      held.resolve();
+      await bridge.dispose();
+    }
+  });
+
   test('native child inheritance never restores an ancestor baseline over inherited restrictions', async () => {
     const h = harness();
     h.stored.permissions = PACKAGE;

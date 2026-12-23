@@ -308,7 +308,7 @@ describe('runDoctorCheck', () => {
     fs.mkdirSync(bin, { recursive: true });
     fs.writeFileSync(
       path.join(bin, 'opencode'),
-      '#!/bin/sh\necho opencode v2.4.3\n',
+      '#!/bin/sh\necho opencode v2.6.0\n',
       { mode: 0o755 },
     );
     process.env.PATH = `${bin}:/usr/bin:/bin`;

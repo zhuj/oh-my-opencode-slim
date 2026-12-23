@@ -33,25 +33,38 @@
 
 import type { RpcCallOptions } from '@opencode/client';
 import type { EventDomain } from '@opencode/plugin/promise/event';
-import type { PermissionDomain } from '@opencode/plugin/promise/permission';
+import type {
+  PermissionDomain,
+  PermissionEvaluation,
+} from '@opencode/plugin/promise/permission';
 import type { RpcDomain, RpcHandlers } from '@opencode/plugin/promise/rpc';
 import type {
   SessionDomain,
   SessionHooks,
   SessionRetry,
 } from '@opencode/plugin/promise/session';
+import type { ToolDomain, ToolHooks } from '@opencode/plugin/promise/tool';
 import type { Rpc } from '@opencode/plugin/rpc';
 import type { V2EventSubscriptionType } from './event-subscription';
 import type { V2PresetRpcCallOptions } from './preset-manager';
 import type { sessionPresetRpc } from './preset-rpc';
 import type {
   V2Context,
+  V2PermissionEvaluationEvent,
   V2PermissionRule,
   V2SessionPresetRpcHandlers,
   V2SessionRetryEvent,
+  V2ToolBeforeEvent,
 } from './types';
 
 type Expect<T extends true> = T;
+type _toolBeforeCompatible = Expect<
+  ToolHooks['execute.before'] extends V2ToolBeforeEvent ? true : false
+>;
+type _toolCatalogCompatible = Expect<
+  ToolDomain extends Pick<V2Context['tool'], 'list'> ? true : false
+>;
+
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
     ? true
@@ -248,6 +261,13 @@ type _sessionUpdatePermissions = Expect<
     ? true
     : false
 >;
+type _permissionHookSurface = Expect<
+  PermissionDomain extends Pick<MirrorPermission, 'hook'> ? true : false
+>;
+type _permissionEvaluationCompatible = Expect<
+  PermissionEvaluation extends V2PermissionEvaluationEvent ? true : false
+>;
+
 /** The hand-mirrored rule element must equal the official element exactly —
  * mirror-side drift fails typecheck here too. */
 type _permissionRuleMirrorPinned = Expect<

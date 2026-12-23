@@ -48,6 +48,7 @@ export function assertSkillIdentifier(
 export function permissionPatternMatches(
   pattern: string,
   value: string,
+  ignoreCase = false,
 ): boolean {
   const normalized = pattern.replaceAll('\\', '/');
   const target = value.replaceAll('\\', '/');
@@ -60,7 +61,7 @@ export function permissionPatternMatches(
       .replace(/[.+^${}()|[\]\\]/g, '\\$&')
       .replace(/\*/g, '.*')
       .replace(/\?/g, '.');
-    return new RegExp(`^${expression}$`, 's').test(target);
+    return new RegExp(`^${expression}$`, ignoreCase ? 'si' : 's').test(target);
   });
 }
 

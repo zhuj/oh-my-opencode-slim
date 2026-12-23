@@ -15,7 +15,11 @@ import {
   adaptPermissions,
   snapshotNativeAgentForRegistry,
 } from '../v2/adapters';
-import { compilePermissionPolicy } from '../v2/permissions';
+import {
+  compilePermissionPolicy,
+  deniesChildResource,
+  deniesWholeAction,
+} from '../v2/permissions';
 import type { V2PermissionRule } from '../v2/types';
 import { createAgents, getAgentConfigsFromDefinitions } from './index';
 import { BASE_AGENT_PROMPT } from './prompt-layers';
@@ -3073,6 +3077,424 @@ test('factory nesting stance survives a native global allow without widening hos
     expect(policy.decide('subagent', 'explorer')).toBe('deny');
     expect(policy.decide('subagent', 'observer')).toBe(observer);
   }
+});
+
+test.each([
+  ['win32', 'allow'],
+  ['win32', 'ask'],
+  ['linux', 'allow'],
+  ['linux', 'ask'],
+] as const)(
+  'ordinary child action mask preserves mixed-case exceptions on %s (%s)',
+  (platform, exception) => {
+    const upper = 'FIXTURE_TOOLS_PROBE_TOOL';
+    const lower = 'fixture_tools_probe_tool';
+    const adjacent = 'FIXTURE_TOOLS_ADJACENT_TOOL';
+    const options = { hostSnapshot: {}, platform };
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            permission: {
+              [upper]: 'deny',
+              [lower]: exception,
+              [adjacent]: 'deny',
+            },
+          },
+        },
+      }),
+      options,
+    );
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions('explorer', 'deny-mask'),
+    });
+
+    for (const [action, denied] of [
+      [adjacent, true],
+      [adjacent.toLowerCase(), platform === 'win32'],
+      [lower, false],
+      [upper, platform === 'linux'],
+    ] as const) {
+      expect([
+        deniesWholeAction(mask, action, platform),
+        deniesChildResource(mask, action, 'Fixture/Path', { platform }),
+      ]).toEqual([denied, denied]);
+    }
+    expect(
+      registry.nativePolicies.explorer.rules.filter((rule) =>
+        [upper, lower, adjacent].includes(rule.action),
+      ),
+    ).toEqual([
+      { action: upper, resource: '*', effect: 'deny' },
+      { action: lower, resource: '*', effect: exception },
+      { action: adjacent, resource: '*', effect: 'deny' },
+    ]);
+  },
+);
+
+test.each([
+  ['win32', 'ask'],
+  ['win32', 'allow'],
+  ['linux', 'ask'],
+  ['linux', 'allow'],
+] as const)(
+  'ordinary Windows namespace mask preserves scoped %s %s exceptions',
+  (platform, exception) => {
+    const namespace = 'FIXTURE_TOOLS_*';
+    const probe = 'fixture_tools_probe_tool';
+    const later = 'FIXTURE_TOOLS_PROBE_TOOL';
+    const adjacent = 'ADJACENT_TOOL';
+    const revoked = 'fixture_tools_revoked_tool';
+    const laterRevocation = 'FIXTURE_TOOLS_REVOKED_TOOL';
+    const nativeDeny: V2PermissionRule = {
+      action: probe,
+      resource: 'Fixture/NativeDeny',
+      effect: 'deny',
+    };
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            permission: {
+              '*': 'deny',
+              [namespace]: 'deny',
+              [probe]: { 'Fixture/*': exception },
+              [later]: { 'Fixture/Blocked': 'deny' },
+              [revoked]: exception,
+              [laterRevocation]: 'deny',
+              [adjacent]: 'deny',
+            },
+          },
+        },
+      }),
+      {
+        hostSnapshot: {},
+        platform,
+        nativePermissionsByAgent: { explorer: [nativeDeny] },
+      },
+    );
+    expect(registry.hasChildDenyCeiling('explorer')).toBe(true);
+    const native = registry.nativePolicies.explorer;
+    const wildcardHost: V2PermissionRule[] = [
+      { action: '*', resource: '*', effect: 'allow' },
+    ];
+    const replayed = registry.compileChildPermissions('explorer', wildcardHost);
+    expect(
+      replayed.some((rule) => rule.action === probe && rule.effect === 'ask'),
+    ).toBe(false);
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions('explorer', 'deny-mask'),
+    });
+    const windows = platform === 'win32';
+    for (const [action, resource, whole, denied] of [
+      ['FIXTURE_TOOLS_SIBLING_TOOL', 'Fixture/Open', true, true],
+      ['fixture_tools_sibling_tool', 'Fixture/Open', windows, windows],
+      [probe, 'Fixture/Open', false, false],
+      [probe, 'Outside/Open', false, windows],
+      [probe, 'Fixture/Blocked', false, windows],
+      [revoked, 'Fixture/Open', windows, windows],
+      [adjacent, 'Fixture/Open', true, true],
+      ['UNDECLARED_TOOL', 'Fixture/Open', false, false],
+    ] as const) {
+      expect([
+        deniesWholeAction(mask, action, platform),
+        deniesChildResource(mask, action, resource, { platform }),
+      ]).toEqual([whole, denied]);
+    }
+    expect(
+      native.rules.filter((rule) =>
+        [namespace, probe, later, revoked, laterRevocation, adjacent].includes(
+          rule.action,
+        ),
+      ),
+    ).toEqual([
+      { action: namespace, resource: '*', effect: 'deny' },
+      { action: probe, resource: 'Fixture/*', effect: exception },
+      { action: later, resource: 'Fixture/Blocked', effect: 'deny' },
+      { action: revoked, resource: '*', effect: exception },
+      { action: laterRevocation, resource: '*', effect: 'deny' },
+      { action: adjacent, resource: '*', effect: 'deny' },
+      nativeDeny,
+    ]);
+    expect(
+      deniesChildResource(native, probe, nativeDeny.resource, { platform }),
+    ).toBe(true);
+    expect(
+      deniesChildResource(mask, probe, nativeDeny.resource, { platform }),
+    ).toBe(false);
+    const hostRules = registry.compileChildPermissions('explorer', [
+      { action: '*', resource: '*', effect: 'allow' },
+      nativeDeny,
+    ]);
+    expect(hostRules).toContainEqual(nativeDeny);
+    expect(hostRules.some((rule) => rule.effect === 'ask')).toBe(false);
+  },
+);
+
+test.each([
+  ['explorer', 'fixture_tools_*', 'fixture_tools_probe_*', false],
+  ['explorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', false],
+  ['FixtureExplorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', false],
+  ['explorer', 'fixture_tools_*', 'fixture_tools_probe_*', true],
+  ['explorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', true],
+  ['FixtureExplorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', true],
+] as const)(
+  'ordinary Windows deny mask defers scoped wildcard consent for %s: %s → %s (MCP selected: %s)',
+  (agent, namespace, consent, selected) => {
+    const platform = 'win32';
+    const revoked = 'FIXTURE_TOOLS_PROBE_REVOKED';
+    const mcps = selected ? ['fixture_tools'] : [];
+    const permission = {
+      [namespace]: 'deny',
+      [consent]: { 'Fixture/*': 'ask' },
+      [revoked]: 'deny',
+    } as const;
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            permission,
+            displayName: 'FixtureExplorer',
+            mcps,
+          },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+          agent: { FixtureExplorer: { mcps, permission } },
+        },
+        platform,
+      },
+    );
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions(agent, 'deny-mask'),
+    });
+    for (const [action, resource, whole, denied] of [
+      ['fixture_tools_probe_tool', 'Fixture/Open', false, false],
+      ['fixture_tools_probe_tool', 'Adjacent/Open', false, true],
+      ['fixture_tools_sibling_tool', 'Fixture/Open', true, true],
+      [revoked.toLowerCase(), 'Fixture/Open', true, true],
+    ] as const) {
+      for (const policy of [mask, registry.nativePolicies[agent]]) {
+        expect([
+          deniesWholeAction(policy, action, platform),
+          deniesChildResource(policy, action, resource, { platform }),
+        ]).toEqual([whole, denied]);
+      }
+    }
+    expect(
+      registry.nativePolicies[agent].rules.filter(({ action }) =>
+        [namespace, consent, revoked, 'fixture_tools_*'].includes(action),
+      ),
+    ).toEqual([
+      { action: namespace, resource: '*', effect: 'deny' },
+      { action: consent, resource: 'Fixture/*', effect: 'ask' },
+      { action: revoked, resource: '*', effect: 'deny' },
+    ]);
+    expect(
+      registry
+        .compileChildPermissions(agent, [
+          { action: '*', resource: '*', effect: 'allow' },
+        ])
+        .some((rule) => rule.action === consent && rule.effect === 'ask'),
+    ).toBe(false);
+  },
+);
+
+test.each([
+  ['win32', 'explorer'],
+  ['win32', 'FixtureExplorer'],
+  ['linux', 'explorer'],
+] as const)(
+  'ordinary omitted MCP selection still generates a namespace deny on %s for %s',
+  (platform, agent) => {
+    const mcps: string[] = [];
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: { displayName: 'FixtureExplorer', mcps },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+          agent: { FixtureExplorer: { mcps } },
+        },
+        platform,
+      },
+    );
+    expect(
+      registry.nativePolicies[agent].rules.filter(
+        ({ action }) => action === 'fixture_tools_*',
+      ),
+    ).toEqual([{ action: 'fixture_tools_*', resource: '*', effect: 'deny' }]);
+    expect(
+      deniesWholeAction(
+        registry.nativePolicies[agent],
+        'fixture_tools_sibling_tool',
+        platform,
+      ),
+    ).toBe(true);
+  },
+);
+
+test.each(['explorer', 'FixtureExplorer'] as const)(
+  'ordinary omitted MCP selection keeps case-sensitive defaults on linux for %s',
+  (agent) => {
+    const mcps: string[] = [];
+    const permission = {
+      'FIXTURE_TOOLS_*': 'deny',
+      'fIxTuRe_ToOlS_pRoBe_*': { 'Fixture/*': 'ask' },
+      FIXTURE_TOOLS_PROBE_REVOKED: 'deny',
+    } as const;
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: { permission, displayName: 'FixtureExplorer', mcps },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+          agent: { FixtureExplorer: { mcps, permission } },
+        },
+        platform: 'linux',
+      },
+    );
+    expect(
+      registry.nativePolicies[agent].rules.filter(({ action }) =>
+        ['FIXTURE_TOOLS_*', 'fixture_tools_*'].includes(action),
+      ),
+    ).toEqual([
+      { action: 'FIXTURE_TOOLS_*', resource: '*', effect: 'deny' },
+      { action: 'fixture_tools_*', resource: '*', effect: 'deny' },
+    ]);
+  },
+);
+
+test.each([
+  ['linux', 'FIXTURE_TOOLS_*', 'allow'],
+  ['linux', 'fixture_tools_*', 'deny'],
+  ['linux', undefined, 'allow'],
+  ['win32', undefined, 'allow'],
+] as const)(
+  'ordinary MCP namespace default on %s with authored key %s',
+  (platform, namespace, effect) => {
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            mcps: ['fixture_tools'],
+            ...(namespace ? { permission: { [namespace]: 'deny' } } : {}),
+          },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+        },
+        platform,
+      },
+    );
+    const native = registry.nativePolicies.explorer;
+    expect(native.rules).toContainEqual({
+      action: 'fixture_tools_*',
+      resource: '*',
+      effect,
+    });
+    if (namespace === 'FIXTURE_TOOLS_*') {
+      expect(
+        deniesWholeAction(native, 'FIXTURE_TOOLS_PROBE_TOOL', platform),
+      ).toBe(true);
+      expect(
+        deniesWholeAction(native, 'fixture_tools_probe_tool', platform),
+      ).toBe(false);
+    }
+  },
+);
+
+test.each([
+  'fixture_tools_probe_tool',
+  'FIXTURE_TOOLS_PROBE_TOOL',
+  'Fixture_Tools_Probe_Tool',
+])(
+  'ordinary Windows deny mask keeps %s denied under a generated MCP grant',
+  (declaredAction) => {
+    const platform = 'win32';
+    const probe = 'fixture_tools_probe_tool';
+    const sibling = 'fixture_tools_sibling_tool';
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            mcps: ['fixture_tools'],
+            permission: { [declaredAction]: 'deny' },
+          },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+        },
+        platform,
+      },
+    );
+    const native = registry.nativePolicies.explorer;
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions('explorer', 'deny-mask'),
+    });
+    expect(
+      native.rules.filter(({ action }) =>
+        [declaredAction, 'fixture_tools_*'].includes(action),
+      ),
+    ).toEqual([
+      { action: declaredAction, resource: '*', effect: 'deny' },
+      { action: 'fixture_tools_*', resource: '*', effect: 'allow' },
+    ]);
+    const veto = (policy: typeof native, action: string) => [
+      deniesWholeAction(policy, action, platform),
+      deniesChildResource(policy, action, 'Fixture/Path', { platform }),
+    ];
+    expect(veto(native, probe)).toEqual([false, false]);
+    expect(veto(mask, sibling)).toEqual([false, false]);
+    expect(veto(mask, probe)).toEqual([true, true]);
+  },
+);
+
+test('ordinary child action mask never reopens an explicit mixed-case Windows host deny', () => {
+  const upper = 'FIXTURE_TOOLS_PROBE_TOOL';
+  const lower = 'fixture_tools_probe_tool';
+  const options = { hostSnapshot: {}, platform: 'win32' as const };
+  const registry = buildResolvedAgentRegistry(
+    runtimeFor({
+      agents: {
+        explorer: { permission: { [upper]: 'deny', [lower]: 'allow' } },
+      },
+    }),
+    options,
+  );
+  const nativeDeny: V2PermissionRule = {
+    action: upper,
+    resource: 'Private/*',
+    effect: 'deny',
+  };
+  const rules = registry.compileChildPermissions('explorer', [
+    { action: '*', resource: '*', effect: 'allow' },
+    nativeDeny,
+  ]);
+  expect(rules).toContainEqual(nativeDeny);
+  const mask = compilePermissionPolicy({ baselineRules: [], hostRules: rules });
+  expect(
+    deniesChildResource(mask, lower, 'Private/File', { platform: 'win32' }),
+  ).toBe(true);
+  expect(
+    deniesChildResource(mask, lower, 'Public/File', { platform: 'win32' }),
+  ).toBe(false);
 });
 
 const decideOf = (rules: readonly V2PermissionRule[]) =>

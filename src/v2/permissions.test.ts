@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { compilePermissionPolicy } from './permissions';
+import {
+  compilePermissionPolicy,
+  deniesChildResource,
+  deniesWholeAction,
+} from './permissions';
 import type { V2PermissionRule } from './types';
 
 const allowAll: V2PermissionRule[] = [
@@ -16,6 +20,95 @@ function emittedDecision(
     hostRules: [],
   }).decide(action, resource);
 }
+
+describe('child deny mask', () => {
+  test.each([
+    ['linux', 'read', '/Protected/*', '/protected/a', false],
+    ['linux', 'read', '/Protected/*', '/Protected/a', true],
+    ['darwin', 'edit', '/Protected/*', '/PROTECTED/a', true],
+    ['win32', 'external_directory', '/Protected/*', '/protected/a', true],
+    ['linux', 'read', 'D:/Protected/*', 'd:\\protected\\a', true],
+    ['linux', 'read', '//server/Protected/*', '\\\\server\\protected\\a', true],
+    ['linux', 'read', 'local:D:/Protected/*', 'local:d:/protected/a', true],
+    ['linux', 'read', 'paired:D:/Protected/*', 'paired:d:/protected/a', true],
+    ['linux', 'read', 'wrk_s:D:/Protected/*', 'wrk_s:d:/protected/a', true],
+    ['darwin', 'read', 'wrk_s:/Protected/*', 'wrk_s:/protected/a', false],
+    ['linux', 'read', 'paired:/Protected/*', 'paired:/protected/a', true],
+    ['linux', 'subagent', 'Observer', 'observer', false],
+    ['darwin', 'subagent', 'Observer', 'observer', false],
+    ['win32', 'subagent', 'Observer', 'observer', true],
+  ] as const)(
+    '%s matches %s rule %s against %s',
+    (platform, action, rule, resource, denied) => {
+      const mask = compilePermissionPolicy({
+        baselineRules: allowAll,
+        hostRules: [{ action, resource: rule, effect: 'deny' }],
+      });
+      expect(deniesChildResource(mask, action, resource, { platform })).toBe(
+        denied,
+      );
+      expect(
+        deniesChildResource(mask, action.toUpperCase(), resource, { platform }),
+      ).toBe(platform === 'win32' && denied);
+    },
+  );
+
+  test.each(['linux', 'win32'] as const)(
+    'matches mixed-case tool actions on %s without folding POSIX workspace paths',
+    (platform) => {
+      const mask = compilePermissionPolicy({
+        baselineRules: allowAll,
+        hostRules: [
+          { action: 'Write', resource: '*', effect: 'deny' },
+          { action: 'Read', resource: 'wrk_s:/Protected/*', effect: 'deny' },
+        ],
+      });
+      expect(deniesWholeAction(mask, 'write', platform)).toBe(
+        platform === 'win32',
+      );
+      expect(
+        deniesChildResource(mask, 'read', 'wrk_s:/Protected/a', { platform }),
+      ).toBe(platform === 'win32');
+      expect(
+        deniesChildResource(mask, 'read', 'wrk_s:/protected/a', { platform }),
+      ).toBe(false);
+    },
+  );
+
+  test('an unknown remote volume cannot gain access from folding an allow exception', () => {
+    const mask = compilePermissionPolicy({
+      baselineRules: allowAll,
+      hostRules: [
+        { action: 'read', resource: 'paired:/Protected/*', effect: 'deny' },
+        { action: 'read', resource: 'paired:/protected/*', effect: 'allow' },
+      ],
+    });
+    expect(
+      deniesChildResource(mask, 'read', 'paired:/Protected/a', {
+        platform: 'linux',
+      }),
+    ).toBe(true);
+  });
+
+  test.each(['allow', 'ask'] as const)(
+    'whole-action denial preserves a later scoped %s',
+    (effect) => {
+      const hostRules: V2PermissionRule[] = [
+        { action: 'subagent', resource: '** *', effect: 'deny' },
+        { action: 'subagent', resource: 'observer', effect },
+        { action: 'subagent', resource: 'narrow', effect: 'deny' },
+      ];
+      const denied = () =>
+        deniesWholeAction(
+          compilePermissionPolicy({ baselineRules: allowAll, hostRules }),
+          'subagent',
+        );
+      expect(denied()).toBe(false);
+      hostRules.push({ action: 'subagent', resource: '*', effect: 'deny' });
+      expect(denied()).toBe(true);
+    },
+  );
+});
 
 describe('compilePermissionPolicy', () => {
   test('uses last matching baseline and host rules in either order', () => {

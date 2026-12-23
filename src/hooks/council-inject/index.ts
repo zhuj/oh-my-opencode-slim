@@ -94,6 +94,10 @@ export interface CouncilModeOptions {
   seatNames: readonly string[];
   /** Effective council synthesizer agent name (configured display name/ID). */
   synthesisAgent: string;
+  /** Resolve native aliases and policy from the finalized generation. */
+  resolveRoster?: (
+    caller: string,
+  ) => Pick<CouncilModeOptions, 'seatNames' | 'synthesisAgent'> | undefined;
 }
 
 /**
@@ -217,8 +221,14 @@ export function createCouncilInjectHook(options: CouncilModeOptions) {
           eligibleTexts.some(matchesCouncilTrigger) &&
           (await isCaller(agent, message.info.id))
         ) {
+          const roster = options.resolveRoster?.(agent);
+          if (options.resolveRoster && !roster?.seatNames.length) continue;
           appendTaggedSyntheticPart(message, {
-            text: block,
+            text: roster
+              ? formatSystemReminder(
+                  buildCouncilModeBlock({ ...options, ...roster }),
+                )
+              : block,
             metadataKey: COUNCIL_INJECT_METADATA_KEY,
           });
           return;

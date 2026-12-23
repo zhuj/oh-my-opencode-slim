@@ -12,6 +12,7 @@
     "scripts/**/*.test.ts",
     "src/utils/session-calls.contract.ts",
     "src/v2/mirror-conformance.ts",
+    "src/v2/skill-command-conformance.ts",
     "scripts/benchmark-opencode-cache.ts",
     "scripts/optional-loading-probe.mjs",
     "scripts/e2e-windows-spawn.ts"

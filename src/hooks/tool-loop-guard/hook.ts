@@ -50,6 +50,10 @@ const LOOP_GUARD_BLOCK_AT = 5;
 const LOOP_GUARD_EXEMPT: Record<string, true> = {
   task: true,
   task_cancel: true,
+  task_message: true,
+  task_revive: true,
+  task_wait: true,
+  task_queue_manage: true,
 };
 
 /**
@@ -238,6 +242,7 @@ export function createToolLoopGuardHook(
       const tool = input.tool.toLowerCase();
 
       if (LOOP_GUARD_EXEMPT[tool]) {
+        sessions.delete(sessionID);
         resetTaskSupervision(sessionID);
         return;
       }

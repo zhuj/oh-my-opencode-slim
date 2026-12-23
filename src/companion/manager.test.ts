@@ -3094,13 +3094,27 @@ describe('CompanionManager', () => {
       },
     );
 
+    it('preserves a valid routing block when switching via the relay', () => {
+      writeFileSync(targetFile, '{"routingBlock":true}');
+      enqueue('retry-relay', 'switch', 'cheap');
+      expect(consume(relay)).toBe(true);
+      expect(targetPreset()).toMatchObject({
+        last_request_id: 'switch',
+        result_ok: true,
+      });
+      expect(JSON.parse(readFileSync(targetFile, 'utf8'))).toMatchObject({
+        routingBlock: true,
+        preset: 'cheap',
+      });
+    });
+
     it.each([
       [
         'local',
         '{"fallback":{"continuationPolicy":"continue"}}',
         'not supported',
       ],
-      ['local', '{"routingBlock":true}', 'not supported'],
+      ['local', '{"preset":', 'cannot be read or validated'],
       [
         'ancestor',
         '{"fallback":{"continuationPolicy":"continue"}}',

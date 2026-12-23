@@ -1,10 +1,14 @@
 # src/tools/
 
+**Last Updated:** 2026-10-20
+
 ## Responsibility
 
 Centralized tool factory and registry for the OpenCode plugin system. This directory defines all executable tools exposed to OpenCode agents, including:
 
-- **Task lifecycle tools**: Thin host-read controls (`task_status`, `task_cancel`, `task_reply`) and child progress reports (`task_report`); OpenCode owns child execution, completion delivery, and resume
+- **Native-session lifecycle tools**: Retained-session listing (`task_list`), exact-ID host controls (`task_status`, `task_cancel`, `task_reply`), and child progress reports (`task_report`); OpenCode owns execution, completion delivery, and resume
+- **Logical scheduler tools**: Admission queue inspection/management, dependency inspection, and completion waits; separate from native child-session lifecycle controls
+- **HITL continuation control**: V2 uses the host's native `question` boundary
 - **Code intelligence tools**: AST-grep pattern matching and transformation across languages
 - **Web capabilities**: Smart web fetching with caching and content extraction
 - **ACP integration**: External agent protocol execution

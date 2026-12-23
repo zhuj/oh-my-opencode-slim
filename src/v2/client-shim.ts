@@ -16,6 +16,11 @@ import {
 import { log } from '../utils/logger';
 import { withTimeout } from '../utils/session';
 import { admitInternalSynthetic } from './internal-admissions';
+import {
+  createLiveModelListShim,
+  createModelListShim,
+  type V2ModelListSnapshot,
+} from './model-list-shim';
 import type { V2Context } from './types';
 
 /** v2 model reference translated from a v1 prompt body. */
@@ -161,6 +166,15 @@ function toV1Message(m: Record<string, unknown>) {
       ...(m.finish !== undefined ? { finish: m.finish } : {}),
       ...(m.rawFinish !== undefined ? { rawFinish: m.rawFinish } : {}),
       ...(m.error !== undefined ? { error: m.error } : {}),
+      ...(isRecord(m.tokens) ? { tokens: m.tokens } : {}),
+      ...(isRecord(m.model)
+        ? {
+            model: {
+              providerID: m.model.providerID,
+              modelID: m.model.id ?? m.model.modelID,
+            },
+          }
+        : {}),
     },
     parts:
       text === undefined
@@ -186,8 +200,8 @@ export function resetClientShimGenerationWarnings(): void {
   warnedListUnavailable = false;
 }
 
-/** v1 body model (`{providerID, modelID}`) → v2 model ref
- * (`{id, providerID}`). */
+/** v1 body model (`{providerID, modelID, variant?}`) → v2 model ref
+ * (`{id, providerID, variant?}`). */
 function modelRefFromBody(body: {
   model?: {
     id?: string;
@@ -267,7 +281,21 @@ function toV1SessionInfo(
   if (typeof info.agent === 'string') out.agent = info.agent;
   // v2 Session.Info.outcome appears only on terminal transition.
   if (typeof info.outcome === 'string') out.outcome = info.outcome;
-  if (isRecord(info.model)) out.model = info.model;
+  if (isRecord(info.model)) {
+    out.model = {
+      ...(typeof info.model.providerID === 'string'
+        ? { providerID: info.model.providerID }
+        : {}),
+      ...(typeof (info.model.id ?? info.model.modelID) === 'string'
+        ? { modelID: info.model.id ?? info.model.modelID }
+        : {}),
+      ...(typeof info.model.variant === 'string'
+        ? { variant: info.model.variant }
+        : {}),
+    };
+  }
+  if (isRecord(info.tokens)) out.tokens = info.tokens;
+  if (isRecord(info.summary)) out.summary = info.summary;
   if (isRecord(info.metadata)) out.metadata = info.metadata;
   // v2 carries the directory on `location` (Location.Ref); v1 had it flat.
   if (isRecord(info.location)) {
@@ -375,11 +403,18 @@ export function createSessionListShim(
 export function buildPluginInput(
   ctx: V2Context,
   extras?: ExperimentalV2,
+  modelListSnapshot?: V2ModelListSnapshot,
+  liveList?: () => Promise<unknown>,
 ): Record<string, unknown> & { experimental_v2?: ExperimentalV2 } {
   // Null-safe: reduced hosts may load the factory without a session domain;
   // every method then degrades honestly instead of crashing construction.
   const s = (ctx.session ?? {}) as V2Context['session'];
   const permission = ctx.permission;
+  const modelList = modelListSnapshot
+    ? liveList
+      ? createLiveModelListShim(liveList, modelListSnapshot)
+      : createModelListShim(modelListSnapshot)
+    : undefined;
   const client = {
     session: {
       // `get` is exposed only when the host provides session.get — callers
@@ -389,12 +424,27 @@ export function buildPluginInput(
         ? {
             get: async (
               args: Record<string, unknown> & { signal?: AbortSignal },
-            ) => ({
-              data: await s.get?.(
+            ) => {
+              const response = await s.get?.(
                 { sessionID: sessionIDOf(args) },
                 args.signal ? { signal: args.signal } : undefined,
-              ),
-            }),
+              );
+              if (!isRecord(response)) return { data: response };
+              const info = isRecord(response.data) ? response.data : response;
+              const directory = isRecord(info.location)
+                ? info.location.directory
+                : undefined;
+              const model = isRecord(info.model) ? info.model : undefined;
+              return {
+                data: {
+                  ...info,
+                  ...(typeof directory === 'string' ? { directory } : {}),
+                  ...(model && typeof model.id === 'string'
+                    ? { model: { ...model, modelID: model.id } }
+                    : {}),
+                },
+              };
+            },
           }
         : {}),
       // Same rule as `get`: expose `abort` only when the host can really
@@ -601,7 +651,7 @@ export function buildPluginInput(
               const pinMatchesCurrent =
                 isRecord(current) &&
                 current.providerID === ref.providerID &&
-                current.id === ref.id;
+                (current.id ?? current.modelID) === ref.id;
               if (pinMatchesCurrent) {
                 skipSwitch = true;
               }
@@ -723,6 +773,30 @@ export function buildPluginInput(
         });
       },
     },
+    ...(modelList ? { model: { list: modelList } } : {}),
+    ...(modelList
+      ? {
+          provider: {
+            list: async () => {
+              const result = await modelList();
+              if (!result) return undefined;
+              const providers = new Map<string, Record<string, unknown>>();
+              for (const row of result.data) {
+                let provider = providers.get(row.provider);
+                if (!provider) {
+                  provider = { id: row.provider, models: {} };
+                  providers.set(row.provider, provider);
+                }
+                (provider.models as Record<string, unknown>)[row.id] = {
+                  id: row.id,
+                  limit: row.limit,
+                };
+              }
+              return { data: { all: [...providers.values()] } };
+            },
+          },
+        }
+      : {}),
   };
 
   const directory = resolveV2Directory(ctx);
@@ -744,8 +818,12 @@ export function buildPluginInput(
         ? async () => (await ctx.tool.list?.())?.some(({ id }) => id === 'cd')
         : undefined,
     },
+    project: {
+      id: ctx.location?.project?.id ?? 'global',
+      directory: ctx.location?.project?.directory ?? directory,
+    },
     directory,
-    worktree: directory,
+    worktree: ctx.location?.project?.directory ?? directory,
     ...(extras?.modelDomain ||
     extras?.resolveDefaultAgent ||
     switchModel ||

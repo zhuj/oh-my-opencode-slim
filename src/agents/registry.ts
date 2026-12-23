@@ -86,11 +86,11 @@ export interface ResolvedAgentRegistry {
   >;
   /** Whether this identity has effective declarative child restrictions. */
   hasChildDenyCeiling(agent: string): boolean;
-  /** Apply declarative child restrictions and Marketplace package caps to
-   * the host's finalized rules. */
+  /** Apply child restrictions and Marketplace caps to finalized host rules.
+   * Request 'deny-mask' for the ordinary in-memory veto policy. */
   compileChildPermissions(
     agent: string,
-    rules: readonly V2PermissionRule[],
+    input: readonly V2PermissionRule[] | 'deny-mask',
   ): readonly V2PermissionRule[];
   readonly mcpConfig: Readonly<Record<string, unknown>>;
   readonly managedMcpConfig: Readonly<Record<string, unknown>>;
@@ -115,6 +115,8 @@ export interface RegistryHostSnapshot extends HostConfigSnapshot {
 export interface RegistryBuildOptions {
   readonly hostSnapshot: RegistryHostSnapshot;
   readonly projectDirectory?: string;
+  /** Platform for ordinary child action matching. */
+  readonly platform?: NodeJS.Platform;
 
   readonly definitions?: readonly AgentDefinition[];
   readonly pluginMcps?: Readonly<Record<string, unknown>>;
@@ -435,26 +437,41 @@ function marketplaceReadSafeguards(
   ];
 }
 
+type ActionKey = (action: string) => string;
+
+const exactActionKey: ActionKey = (action) => action;
+// Fold only action comparisons in ordinary permission projection and masks.
+// Keep authored rule spelling and resource patterns intact.
+const foldAsciiActionKey: ActionKey = (action) =>
+  action.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+
 /**
  * The plugin-authored declarative deny ceiling for one agent: the specific
  * denials of its registered permission map, each riding with its declared
- * allow exceptions. Only the agent's own rules replay. Empty for agents
- * without declarations (the orchestrator); an ask is never appended: it
- * would park a background child on input nothing can answer, so a deny
- * gated by a later declared ask is not replayed at all. Denies only
- * move earlier with their exceptions; a baseline-final deny stays final in
- * the tail, so the replay can only flip allow→deny, never deny→allow.
+ * allow exceptions. Host replay omits declared asks and denies gated by them.
+ * An in-memory deny mask can keep consent exceptions: it only vetoes, so
+ * non-deny decisions still defer to the native host.
  */
 function denyCeilingTail(
   baselineRules: readonly V2PermissionRule[],
-): V2PermissionRule[] {
+  actionKey: ActionKey,
+  includeWindowsMask: boolean,
+): {
+  tail: readonly V2PermissionRule[];
+  windowsMask?: readonly V2PermissionRule[];
+} {
   const tail: V2PermissionRule[] = [];
+  const maskIndices = includeWindowsMask ? new Set<number>() : undefined;
   for (const [index, rule] of baselineRules.entries()) {
+    // A later ask can defer a veto, even when its action is a wildcard.
+    // Keep it only in the mask; the runtime still matches action and resource.
+    if (rule.effect === 'ask' && maskIndices?.size) maskIndices.add(index);
     // Specific-action denies only: a wildcard-action deny is the default
     // floor, and replaying it last erases the declared allow exceptions
     // behind it (the factory read-only matrix and the marketplace
     // projection open with `'*': 'deny'`).
     if (rule.effect !== 'deny' || rule.action === '*') continue;
+    const denyAction = actionKey(rule.action);
     // Exceptions ride with the deny in baseline order. A same-action
     // or exact-action allow inside a denied namespace is the exception of
     // the LAST same-action deny with the same resource target
@@ -470,11 +487,12 @@ function denyCeilingTail(
       laterIndex += 1
     ) {
       const later = baselineRules[laterIndex];
+      const laterAction = actionKey(later.action);
       if (
         later.effect !== 'allow' ||
-        (later.action !== rule.action &&
+        (laterAction !== denyAction &&
           (/[*?]/.test(later.action) ||
-            !resourcePatternCovers(rule.action, later.action)))
+            !resourcePatternCovers(denyAction, laterAction)))
       )
         continue;
       for (let denyIndex = laterIndex - 1; denyIndex >= index; denyIndex -= 1) {
@@ -482,7 +500,8 @@ function denyCeilingTail(
         // Keep ownership within this action's chain. A namespace denial must
         // not steal an exact action's exception and cause its broader deny
         // to be dropped by the shadow check below.
-        if (peer.action !== rule.action || peer.effect !== 'deny') continue;
+        if (actionKey(peer.action) !== denyAction || peer.effect !== 'deny')
+          continue;
         if (
           peer.resource === rule.resource ||
           (later.resource === rule.resource &&
@@ -491,13 +510,12 @@ function denyCeilingTail(
         ) {
           if (peer === rule && !seen.has(laterIndex)) {
             seen.add(laterIndex);
-            // Cross-action replay must respect the FINAL declared policy,
-            // not revive an allow superseded by a later resource denial.
-            // Keep partial grants with their narrower restrictions too.
+            maskIndices?.add(laterIndex);
+            // Bound cross-action exceptions to the final declared policy.
             exceptions.push(
-              ...(later.action === rule.action
+              ...(laterAction === denyAction
                 ? [later]
-                : boundGrantByHost(baselineRules, later)),
+                : boundGrantByHost(baselineRules, later, actionKey)),
             );
           }
           break;
@@ -511,6 +529,8 @@ function denyCeilingTail(
         }
       }
     }
+    // Keep the mask deny even when a consent exception covers part of it.
+    maskIndices?.add(index);
     // Any later same-target or strictly narrower same-action allow/ask
     // decision (a consent gate or a narrowed re-allow) shadows a deny left
     // without a riding allow; replaying no exception must not kill it. A
@@ -519,7 +539,7 @@ function denyCeilingTail(
       .slice(index + 1)
       .some(
         (later) =>
-          later.action === rule.action &&
+          actionKey(later.action) === denyAction &&
           (later.effect === 'allow' || later.effect === 'ask') &&
           (later.resource === rule.resource ||
             (rule.resource !== '*' &&
@@ -536,7 +556,7 @@ function denyCeilingTail(
       .some(
         (later) =>
           later.effect === 'ask' &&
-          resourcePatternsOverlap(later.action, rule.action) &&
+          resourcePatternsOverlap(actionKey(later.action), denyAction) &&
           resourcePatternsOverlap(later.resource, rule.resource),
       );
     if (askGated) continue;
@@ -545,7 +565,13 @@ function denyCeilingTail(
       ...exceptions.map((exception) => ({ ...exception })),
     );
   }
-  return tail;
+  // Preserve authored order so later matching denials still veto exceptions.
+  return {
+    tail,
+    windowsMask: maskIndices?.size
+      ? baselineRules.filter((_, index) => maskIndices.has(index))
+      : undefined,
+  };
 }
 
 /**
@@ -672,12 +698,14 @@ function stricterEffect(
 function boundGrantByHost(
   hostRules: readonly V2PermissionRule[],
   grant: V2PermissionRule,
+  actionKey: ActionKey,
 ): V2PermissionRule[] {
+  const grantAction = actionKey(grant.action);
   let coverIndex = -1;
   for (let index = hostRules.length - 1; index >= 0; index -= 1) {
     const rule = hostRules[index];
     if (
-      resourcePatternCovers(rule.action, grant.action) &&
+      resourcePatternCovers(actionKey(rule.action), grantAction) &&
       resourcePatternCovers(rule.resource, grant.resource)
     ) {
       coverIndex = index;
@@ -690,7 +718,9 @@ function boundGrantByHost(
   );
   const later = hostRules
     .slice(coverIndex + 1)
-    .filter((rule) => resourcePatternsOverlap(rule.action, grant.action));
+    .filter((rule) =>
+      resourcePatternsOverlap(actionKey(rule.action), grantAction),
+    );
   if (/[*?]/.test(grant.action)) {
     for (const rule of later) {
       if (rule.effect === 'allow') continue;
@@ -728,7 +758,7 @@ function boundGrantByHost(
       });
     } else if (rule.effect === 'allow') {
       if (
-        resourcePatternCovers(rule.action, grant.action) &&
+        resourcePatternCovers(actionKey(rule.action), grantAction) &&
         resourceWithinGrant(rule.resource)
       )
         tail.push({
@@ -779,9 +809,12 @@ function boundGrantByHost(
 function buildChildTail(
   hostRules: readonly V2PermissionRule[],
   denyCeiling: readonly V2PermissionRule[],
+  actionKey: ActionKey,
 ): V2PermissionRule[] {
   return denyCeiling.flatMap((rule) =>
-    rule.effect === 'deny' ? [{ ...rule }] : boundGrantByHost(hostRules, rule),
+    rule.effect === 'deny'
+      ? [{ ...rule }]
+      : boundGrantByHost(hostRules, rule, actionKey),
   );
 }
 
@@ -976,13 +1009,17 @@ function applyMcpSelection(
   requested: readonly string[],
   available: readonly string[],
   selectable: readonly string[],
-  explicit: boolean,
+  options: { readonly explicit: boolean; readonly actionKey: ActionKey },
 ): Record<string, unknown> {
   const allowed = new Set(parseList(requested, selectable));
+  const { actionKey, explicit } = options;
+  const authoredKeys = new Set(
+    Object.getOwnPropertyNames(permission).map(actionKey),
+  );
   const defaults = Object.fromEntries(
     available.flatMap((name) => {
       const key = mcpPermissionKey(name);
-      if (Object.hasOwn(permission, key)) return [];
+      if (authoredKeys.has(actionKey(key))) return [];
       return [[key, allowed.has(name) ? 'allow' : 'deny']];
     }),
   );
@@ -1299,7 +1336,15 @@ export function buildResolvedAgentRegistry(
   > = {};
   const childPolicyConstraints: Record<string, PermissionCeilings | undefined> =
     {};
-  const childDenyCeilings: Record<string, readonly V2PermissionRule[]> = {};
+  const childDenyCeilings: Record<
+    string,
+    {
+      tail: readonly V2PermissionRule[];
+      windowsMask?: readonly V2PermissionRule[];
+    }
+  > = {};
+  const windows = (options.platform ?? process.platform) === 'win32';
+  const ordinaryActionKey = windows ? foldAsciiActionKey : exactActionKey;
 
   // User/host entries win over plugin-injected built-ins on a key
   // collision (issue #1290).
@@ -1319,12 +1364,19 @@ export function buildResolvedAgentRegistry(
     const baseline = result.ceilings
       ? result.baselineRules.filter((rule) => rule.action !== 'skill')
       : result.baselineRules;
-    const tail = denyCeilingTail(baseline);
+    const { tail, windowsMask } = denyCeilingTail(
+      baseline,
+      result.ceilings ? exactActionKey : ordinaryActionKey,
+      windows && !result.ceilings,
+    );
     // Marketplace directory guards and Skill admission are already applied
     // by the native cap compiler. Do not replace the host's guard decisions.
-    childDenyCeilings[key] = result.ceilings
-      ? tail.filter((rule) => rule.action !== 'external_directory')
-      : tail;
+    childDenyCeilings[key] = {
+      tail: result.ceilings
+        ? tail.filter((rule) => rule.action !== 'external_directory')
+        : tail,
+      windowsMask,
+    };
   };
   const selectableMcpNamespaces =
     marketplaceMetadata.size > 0
@@ -1568,7 +1620,11 @@ export function buildResolvedAgentRegistry(
         requestedMcps,
         availableMcpNames,
         selectableMcpNames,
-        configuredMcps !== undefined || Array.isArray(finalEntry.mcps),
+        {
+          explicit:
+            configuredMcps !== undefined || Array.isArray(finalEntry.mcps),
+          actionKey: ordinaryActionKey,
+        },
       );
       if (configuredMcps !== undefined) finalEntry.mcps = requestedMcps;
     }
@@ -1770,7 +1826,7 @@ export function buildResolvedAgentRegistry(
           aliasHost.mcps as string[],
           availableMcpNames,
           selectableMcpNames,
-          true,
+          { explicit: true, actionKey: ordinaryActionKey },
         );
       }
       if (packageMetadata) {
@@ -1900,11 +1956,13 @@ export function buildResolvedAgentRegistry(
     tuiAgentModels: frozenTuiModels,
     tuiAgentVariants: frozenTuiVariants,
     nativePolicies: frozenPolicies,
-    hasChildDenyCeiling: (agent: string) =>
-      (ownValue(frozenChildDenyCeilings, agent)?.length ?? 0) > 0,
+    hasChildDenyCeiling: (agent: string) => {
+      const ceiling = ownValue(frozenChildDenyCeilings, agent);
+      return Boolean(ceiling?.windowsMask || ceiling?.tail.length);
+    },
     compileChildPermissions: (
       agent: string,
-      rules: readonly V2PermissionRule[],
+      input: readonly V2PermissionRule[] | 'deny-mask',
     ) => {
       if (!Object.hasOwn(frozenChildConstraints, agent)) {
         throw new Error(
@@ -1912,7 +1970,17 @@ export function buildResolvedAgentRegistry(
         );
       }
       const ceilings = frozenChildConstraints[agent];
-      const tail = ownValue(frozenChildDenyCeilings, agent);
+      const { tail, windowsMask } =
+        ownValue(frozenChildDenyCeilings, agent) ?? {};
+      const rules: readonly V2PermissionRule[] =
+        input === 'deny-mask'
+          ? [{ action: '*', resource: '*', effect: 'allow' }]
+          : input;
+      // The in-memory mask can only veto: allow/ask exceptions leave the
+      // native decision alone, without dropping the enclosing namespace deny.
+      if (input === 'deny-mask' && windowsMask) {
+        return [...rules, ...windowsMask];
+      }
       if (!ceilings && !tail?.length) return rules;
       const hostRules = keepLastRules(rules);
       const compiled = ceilings
@@ -1923,7 +1991,14 @@ export function buildResolvedAgentRegistry(
           }).rules
         : hostRules;
       return tail?.length
-        ? keepLastRules([...compiled, ...buildChildTail(compiled, tail)])
+        ? keepLastRules([
+            ...compiled,
+            ...buildChildTail(
+              compiled,
+              tail,
+              ceilings ? exactActionKey : ordinaryActionKey,
+            ),
+          ])
         : compiled;
     },
     mcpConfig: frozenMcps,

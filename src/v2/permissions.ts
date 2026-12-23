@@ -1,7 +1,7 @@
 import {
   assertSkillPermissionMap,
   assertSkillRules,
-  permissionPatternMatches,
+  permissionPatternMatches as patternMatches,
 } from '../utils/skill-policy-validation';
 import type { V2PermissionRule } from './types';
 
@@ -71,6 +71,70 @@ export function compilePermissionPolicy(
     decide: (action: string, resource: string) =>
       evaluateRules(frozenRules, action, resource),
   });
+}
+
+/** A narrow exception may still be allowed or ask via permission.evaluate. */
+export function deniesWholeAction(
+  policy: PermissionPolicy,
+  action: string,
+  platform: NodeJS.Platform = process.platform,
+) {
+  for (let i = policy.rules.length - 1; i >= 0; i--) {
+    const rule = policy.rules[i];
+    if (!patternMatches(rule.action, action, platform === 'win32')) continue;
+    if (rule.effect !== 'deny') return false;
+    if (/^\*+(?: \*)?$/.test(rule.resource)) return true;
+  }
+  return false;
+}
+
+const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|\/\/|\\\\)/;
+const PAIRED_MACHINE = /^(?!local$)[a-z][a-z0-9-]{1,62}$/;
+const MACHINE_PATH = /^(?:\/(?!\/)|~|[A-Za-z]:[\\/]|\\|\*$)/;
+const WORKSPACE = /^wrk_[A-Za-z0-9_-]+$/;
+
+function resourceCasing(
+  action: string,
+  resource: string,
+  platform: NodeJS.Platform,
+  workspace: boolean,
+): 'exact' | 'folded' | 'unknown' {
+  if (action !== 'read' && action !== 'edit' && action !== 'external_directory')
+    return platform === 'win32' ? 'folded' : 'exact';
+  if (WINDOWS_PATH.test(resource)) return 'folded';
+  const colon = resource.indexOf(':');
+  if (colon > 1) {
+    const prefix = resource.slice(0, colon);
+    const path = resource.slice(colon + 1);
+    const machine = PAIRED_MACHINE.test(prefix);
+    const sandbox = WORKSPACE.test(prefix);
+    if ((prefix === 'local' || machine || sandbox) && WINDOWS_PATH.test(path))
+      return 'folded';
+    if (sandbox) return 'exact';
+    // The hook has no access to the paired worker's case-sensitivity report.
+    if (machine && MACHINE_PATH.test(path)) return 'unknown';
+  }
+  return !workspace && (platform === 'darwin' || platform === 'win32')
+    ? 'folded'
+    : 'exact';
+}
+
+export function deniesChildResource(
+  policy: PermissionPolicy,
+  action: string,
+  resource: string,
+  { platform = process.platform, workspace = false } = {},
+): boolean {
+  const casing = resourceCasing(action, resource, platform, workspace);
+  const denies = (ignoreResourceCase: boolean) =>
+    evaluateRules(policy.rules, action, resource, {
+      ignoreActionCase: platform === 'win32',
+      ignoreResourceCase,
+    }) === 'deny';
+  return (
+    (casing !== 'folded' && denies(false)) ||
+    (casing !== 'exact' && denies(true))
+  );
 }
 
 function compileCeilingRules(
@@ -342,11 +406,12 @@ function evaluateRules(
   rules: readonly V2PermissionRule[],
   action: string,
   resource: string,
+  { ignoreActionCase = false, ignoreResourceCase = false } = {},
 ): PermissionEffect {
   const match = rules.findLast(
     (rule) =>
-      patternMatches(rule.action, action) &&
-      patternMatches(rule.resource, resource),
+      patternMatches(rule.action, action, ignoreActionCase) &&
+      patternMatches(rule.resource, resource, ignoreResourceCase),
   );
   return match?.effect ?? 'ask';
 }
@@ -394,9 +459,4 @@ function cloneCeilings(ceilings: PermissionCeilings): PermissionCeilings {
 
 function cloneRule(rule: V2PermissionRule): V2PermissionRule {
   return { action: rule.action, resource: rule.resource, effect: rule.effect };
-}
-
-/** Mirrors the host matcher: slash normalization, `?`, `*`, and `git *`. */
-function patternMatches(pattern: string, value: string): boolean {
-  return permissionPatternMatches(pattern, value);
 }

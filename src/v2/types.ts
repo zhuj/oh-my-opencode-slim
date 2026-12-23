@@ -171,9 +171,15 @@ export interface V2ToolBeforeEvent {
   readonly tool: string;
   readonly sessionID: string;
   readonly agent: string;
+  readonly info?: V2ToolActionInfo;
+  readonly codemode?: boolean;
   readonly messageID: string;
   readonly id: string;
   input: unknown;
+}
+interface V2ToolActionInfo {
+  readonly name: string;
+  readonly options?: Readonly<Pick<V2ToolOptions, 'permission' | 'namespace'>>;
 }
 export interface V2ToolAfterEvent {
   readonly tool: string;
@@ -199,6 +205,16 @@ export interface V2PermissionRule {
   readonly resource: string;
   readonly effect: 'allow' | 'deny' | 'ask';
 }
+/** Fields consumed by the deny-only native permission evaluation hook. */
+export interface V2PermissionEvaluationEvent {
+  readonly sessionID: string;
+  readonly agent?: string;
+  readonly action: string;
+  readonly resources: readonly string[];
+  effect: V2PermissionRule['effect'];
+  message?: string;
+}
+
 /** Pending native permission request fields consumed by the thin controls. */
 interface V2PermissionRequest {
   readonly id: string;
@@ -342,7 +358,7 @@ export interface V2Context {
     list(): Promise<unknown>;
   };
   tool: {
-    list?(): Promise<readonly { id: string }[]>;
+    list?(): Promise<readonly ({ id: string } & Partial<V2ToolActionInfo>)[]>;
     transform(cb: (draft: V2ToolDraft) => void): Promise<V2Registration>;
     hook(
       name: 'execute.before' | 'execute.after',
@@ -482,6 +498,10 @@ export interface V2Context {
     ): AsyncIterable<Record<string, unknown>>;
   };
   permission?: {
+    hook?(
+      name: 'evaluate',
+      cb: (event: V2PermissionEvaluationEvent) => void | Promise<void>,
+    ): Promise<V2Registration>;
     list?(input: {
       sessionID: string;
     }): Promise<readonly V2PermissionRequest[]>;
