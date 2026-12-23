@@ -227,7 +227,7 @@ Full text of the Apache License, Version 2.0:
    limitations under the License.
 ```
 
-## turndown (7.2.4) - MIT
+## turndown (7.2.5) - MIT
 
 ```text
 MIT License
@@ -283,7 +283,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## zod (4.6.5; also the nested 4.1.8 copy under @opencode-ai/plugin, same license text) - MIT
+## zod (4.6.7; also the nested 4.1.8 copy under @opencode-ai/plugin, same license text) - MIT
 
 ```text
 MIT License
@@ -309,7 +309,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## lru-cache (11.5.3) - BlueOak-1.0.0
+## lru-cache (11.6.6) - BlueOak-1.0.0
 
 ```text
 # Blue Oak Model License
@@ -369,7 +369,7 @@ will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim.***
 ```
 
-## semver (7.8.5) - ISC
+## semver (7.8.6) - ISC
 
 ```text
 The ISC License
@@ -389,7 +389,7 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
 IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
-## @opencode-ai/plugin (1.18.32) - MIT
+## @opencode-ai/plugin (1.19.6) - MIT
 
 ```text
 MIT License

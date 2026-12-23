@@ -1,7 +1,11 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, test } from 'bun:test';
-import { createResolveModelTool, findModelMatches } from './resolve-model';
+import {
+  createResolveModelTool,
+  type FindModelMatch,
+  findModelMatches,
+} from './resolve-model';
 
 const CANDIDATES = [
   'openai/gpt-5.6-sol',
@@ -43,7 +47,7 @@ describe('resolve_model', () => {
       provider: 'openai',
       model: 'gpt-6-sol',
       ref: 'openai/gpt-6-sol',
-    });
+    } satisfies FindModelMatch);
   });
 
   test('normalizes Unicode compatibility characters', () => {

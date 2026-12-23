@@ -5,8 +5,10 @@ import { MINIMUM_OPENCODE_VERSION } from './config/opencode-version';
 
 type PackageManifest = {
   dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
   engines?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
+  packageManager?: string;
   peerDependencies?: Record<string, string>;
   version?: string;
 };
@@ -21,6 +23,12 @@ const rootManifest = await readManifest('../package.json');
 const openCodePluginManifest = await readManifest(
   '../node_modules/@opencode-ai/plugin/package.json',
 );
+const nativePluginManifest = await readManifest(
+  '../node_modules/@opencode/plugin/package.json',
+);
+const solidJsManifest = await readManifest(
+  '../node_modules/solid-js/package.json',
+);
 const openTuiSolidManifest = await readManifest(
   '../node_modules/@opentui/solid/package.json',
 );
@@ -30,6 +38,28 @@ describe('dependency compatibility contract', () => {
     expect(rootManifest.engines?.opencode).toBe(
       `>=${MINIMUM_OPENCODE_VERSION}`,
     );
+  });
+
+  test('pins Bun and its types together above the supported floor', () => {
+    const version = rootManifest.devDependencies?.['bun-types'];
+    const range = rootManifest.engines?.bun;
+    expect(range).toBe('>=1.5.0');
+    expect(rootManifest.packageManager).toBe(`bun@${version}`);
+    expect(Bun.semver.satisfies(version ?? '', range ?? '')).toBe(true);
+  });
+
+  test('keeps the native SDK family and Effect in sync', () => {
+    const dev = rootManifest.devDependencies;
+    const version = dev?.['@opencode/plugin'];
+    expect(nativePluginManifest.version).toBe(version);
+    expect(
+      Bun.semver.satisfies(version ?? '', `>=${MINIMUM_OPENCODE_VERSION}`),
+    ).toBe(true);
+    for (const name of ['@opencode/client', '@opencode/util']) {
+      expect(dev?.[name]).toBe(version);
+      expect(nativePluginManifest.dependencies?.[name]).toBe(version);
+    }
+    expect(nativePluginManifest.dependencies?.effect).toBe(dev?.effect);
   });
 
   test('keeps OpenCode plugin and SDK on one exact version', () => {
@@ -55,18 +85,23 @@ describe('dependency compatibility contract', () => {
     expect(openTuiSolidManifest.dependencies?.['@opentui/core']).toBe(
       coreVersion,
     );
-    expect(openTuiSolidManifest.peerDependencies?.['solid-js']).toBe(
-      solidJsVersion,
+    expect(solidJsManifest.version).toBe(solidJsVersion);
+    const solidPeer = openTuiSolidManifest.peerDependencies?.['solid-js'];
+    expect(solidPeer).toBeDefined();
+    expect(Bun.semver.satisfies(solidJsVersion ?? '', solidPeer ?? '')).toBe(
+      true,
     );
 
     for (const packageName of ['@opentui/core', '@opentui/solid']) {
-      const peerRange = openCodePluginManifest.peerDependencies?.[packageName];
       const installedVersion = rootManifest.optionalDependencies?.[packageName];
-      expect(peerRange).toBeDefined();
       expect(installedVersion).toBeDefined();
-      expect(
-        Bun.semver.satisfies(installedVersion ?? '', peerRange ?? ''),
-      ).toBe(true);
+      for (const plugin of [openCodePluginManifest, nativePluginManifest]) {
+        const peerRange = plugin.peerDependencies?.[packageName];
+        expect(peerRange).toBeDefined();
+        expect(
+          Bun.semver.satisfies(installedVersion ?? '', peerRange ?? ''),
+        ).toBe(true);
+      }
     }
   });
 });

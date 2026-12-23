@@ -6,7 +6,7 @@ import {
 } from './rules-context-usage';
 
 describe('V1 context usage', () => {
-  test('resolves latest assistant input against its model context limit (SDK 1.18.32 top-level)', async () => {
+  test('resolves latest assistant input against its model context limit (SDK top-level fields)', async () => {
     const timers = createTimerHarness();
     const reader = createV1RemainingContextTokensReader(
       async () => ({

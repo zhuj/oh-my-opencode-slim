@@ -52,7 +52,7 @@ function absoluteStrings(value: unknown): string[] {
 }
 
 /** Read only V1 assistant input usage and its matching provider model limit.
- * Confirmed against installed @opencode-ai/sdk 1.18.32 (types.gen.d.ts):
+ * In @opencode-ai/sdk (types.gen.d.ts),
  * AssistantMessage carries providerID/modelID top-level, not nested under `model`;
  * the code supports both shapes for fail-closed compatibility. */
 export function createV1RemainingContextTokensReader(
