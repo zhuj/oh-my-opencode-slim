@@ -3,7 +3,7 @@
  * Registered in-process from src/skills/ via the host's `ctx.skill` channel
  * at plugin load — never copied to the OpenCode skills directory.
  */
-export interface CustomSkill {
+interface CustomSkill {
   /** Skill name (folder name) */
   name: string;
   /** Human-readable description */
@@ -36,6 +36,12 @@ export const CUSTOM_SKILLS: CustomSkill[] = [
     description: 'Clone important dependency source for local inspection',
     allowedAgents: ['orchestrator'],
     sourcePath: 'src/skills/clonedeps',
+  },
+  {
+    name: 'delegation',
+    description: 'Lossless model reference selection for delegated host calls',
+    allowedAgents: ['orchestrator'],
+    sourcePath: 'src/skills/delegation',
   },
   {
     name: 'deepwork',
