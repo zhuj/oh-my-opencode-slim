@@ -135,7 +135,7 @@ async function startDashboard() {
 }
 
 function interviewDirFor(dir: string): string {
-  return path.join(dir, '.local', 'interview');
+  return path.join(dir, '.local', '.slim', 'interview');
 }
 
 async function writeInterviewFile(

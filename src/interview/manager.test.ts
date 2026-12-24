@@ -144,7 +144,7 @@ describe('interview manager - per-session mode', () => {
       });
 
       // Interview should still exist (file not deleted)
-      const interviewDir = `${tempDir}/.local/interview`;
+      const interviewDir = `${tempDir}/.local/.slim/interview`;
       const remainingFiles = await fs.readdir(interviewDir);
       expect(remainingFiles.length).toBe(1);
       // Status is only tracked in memory, not written to markdown
@@ -379,7 +379,7 @@ describe('interview manager - state push callback wiring', () => {
     );
 
     // Should create a markdown file (proof that server was initialized)
-    const interviewDir = `${tempDir}/.local/interview`;
+    const interviewDir = `${tempDir}/.local/.slim/interview`;
     const files = await fs.readdir(interviewDir);
     expect(files.length).toBe(1);
   });
@@ -489,7 +489,7 @@ describe('interview manager - session registration', () => {
     expect(stateResponse.status).toBe(404);
 
     // Interview file should still exist
-    const interviewDir = `${tempDir}/.local/interview`;
+    const interviewDir = `${tempDir}/.local/.slim/interview`;
     const files = await fs.readdir(interviewDir);
     expect(files.length).toBe(1);
     // Status is only tracked in memory, not written to markdown
@@ -976,8 +976,8 @@ describe('interview manager - edge cases', () => {
       await disposal;
       expect(submitAttempts).toBe(1);
 
-      const files = await fs.readdir(`${tempDir}/.local/interview`);
-      const documentPath = `${tempDir}/.local/interview/${files.find((file) => file.endsWith('.md'))}`;
+      const files = await fs.readdir(`${tempDir}/.local/.slim/interview`);
+      const documentPath = `${tempDir}/.local/.slim/interview/${files.find((file) => file.endsWith('.md'))}`;
       const replacement = createDashboardManager(
         ctx,
         config,
@@ -1488,7 +1488,7 @@ describe('interview manager - dashboard election failure fallback', () => {
       expect(output.parts[0].text).toContain('<interview_state>');
 
       // Verify interview file was created (per-session mode writes markdown)
-      const interviewDir = `${tempDir}/.local/interview`;
+      const interviewDir = `${tempDir}/.local/.slim/interview`;
       const files = await fs.readdir(interviewDir);
       expect(files.length).toBe(1);
     } finally {
@@ -1501,7 +1501,7 @@ describe('computeInterviewMode', () => {
   test('undefined config resolves to per-session defaults', () => {
     expect(computeInterviewMode(undefined)).toEqual({
       dashboardEnabled: false,
-      outputFolder: join('.local', 'interview'),
+      outputFolder: join('.local', '.slim', 'interview'),
       dashboardPort: DEFAULT_DASHBOARD_PORT,
     });
   });
@@ -1517,7 +1517,7 @@ describe('computeInterviewMode', () => {
       }),
     ).toEqual({
       dashboardEnabled: true,
-      outputFolder: join('.local', 'interview'),
+      outputFolder: join('.local', '.slim', 'interview'),
       dashboardPort: DEFAULT_DASHBOARD_PORT,
     });
   });
@@ -1533,12 +1533,12 @@ describe('computeInterviewMode', () => {
       }),
     ).toEqual({
       dashboardEnabled: true,
-      outputFolder: join('.local', 'interview'),
+      outputFolder: join('.local', '.slim', 'interview'),
       dashboardPort: 4321,
     });
   });
 
-  test('places a custom output folder under .local', () => {
+  test('places a custom output folder under .local/.slim', () => {
     expect(
       computeInterviewMode({
         maxQuestions: 3,
@@ -1549,7 +1549,7 @@ describe('computeInterviewMode', () => {
       }),
     ).toEqual({
       dashboardEnabled: false,
-      outputFolder: join('.local', 'specs', 'interviews'),
+      outputFolder: join('.local', '.slim', 'specs', 'interviews'),
       dashboardPort: DEFAULT_DASHBOARD_PORT,
     });
   });

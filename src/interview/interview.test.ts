@@ -243,7 +243,7 @@ describe('interview service', () => {
       );
 
       // Check that interview directory and file were created
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       const files = await fs.readdir(interviewDir);
       expect(files.length).toBe(1);
       // The readable slug is followed by a UUID so concurrent interviews
@@ -312,7 +312,7 @@ describe('interview service', () => {
       await service.submitAnswers(requiredInterviewId, answers);
 
       // Read the markdown file
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       const files = await fs.readdir(interviewDir);
       const content = await fs.readFile(
         path.join(interviewDir, files[0]),
@@ -400,7 +400,7 @@ describe('interview service', () => {
       ]);
 
       // Read file after submission
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       const files = await fs.readdir(interviewDir);
       const content = await fs.readFile(
         path.join(interviewDir, files[0]),
@@ -455,7 +455,7 @@ describe('interview service', () => {
         { questionId: 'q-1', answer: 'Web' },
       ]);
 
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       const files = await fs.readdir(interviewDir);
       const content = await fs.readFile(
         path.join(interviewDir, files[0]),
@@ -1008,14 +1008,18 @@ describe('interview service', () => {
   });
 
   describe('configurable output folder', () => {
-    test('creates interview in configured output folder', async () => {
+    test.each([
+      'custom-interviews',
+      '.local/custom-interviews',
+      '.local/.slim/custom-interviews',
+    ])('creates an interview in %s', async (outputFolder) => {
       const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Create service with custom output folder config
       const service = createInterviewService(ctx, {
         maxQuestions: 2,
-        outputFolder: 'custom-interviews',
+        outputFolder,
         autoOpenBrowser: true,
       });
       service.setBaseUrlResolver(async () => 'http://localhost:9999');
@@ -1031,7 +1035,7 @@ describe('interview service', () => {
       );
 
       // Check that file was created in custom folder
-      const customDir = path.join(tempDir, '.local', 'custom-interviews');
+      const customDir = path.join(tempDir, '.local/.slim', 'custom-interviews');
       const files = await fs.readdir(customDir);
       expect(files.length).toBe(1);
       expect(files[0]).toMatch(/^custom-folder-idea-[0-9a-f-]+\.md$/);
@@ -1066,7 +1070,7 @@ describe('interview service', () => {
       );
 
       // Check that file was created in nested folder
-      const nestedDir = path.join(tempDir, '.local', 'docs', 'interviews');
+      const nestedDir = path.join(tempDir, '.local/.slim/docs/interviews');
       const files = await fs.readdir(nestedDir);
       expect(files.length).toBe(1);
       expect(files[0]).toMatch(/^nested-path-idea-[0-9a-f-]+\.md$/);
@@ -1102,7 +1106,7 @@ describe('interview service', () => {
       const ctx = createMockContext({ directory: tempDir });
 
       // Pre-create an existing interview file
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       const existingFilePath = path.join(interviewDir, 'existing-idea.md');
       await fs.writeFile(
@@ -1129,7 +1133,7 @@ describe('interview service', () => {
       expect(outputText).toContain('Resume the interview');
       expect(outputText).toContain('Existing Idea');
       expect(outputText).toContain(
-        path.join('.local', 'interview', 'existing-idea.md'),
+        path.join('.local', '.slim', 'interview', 'existing-idea.md'),
       );
       expect(outputText).not.toContain('Existing spec content');
       expect(outputText).not.toContain('Q: What platform?');
@@ -1139,51 +1143,56 @@ describe('interview service', () => {
       expect(outputText).not.toContain('Initial idea:');
     });
 
-    test('resumes an explicit legacy path without relocating the file', async () => {
-      const tempDir = makeTempDir();
-      const ctx = createMockContext({ directory: tempDir });
+    test.each(['interview', '.local/interview'])(
+      'resumes an explicit legacy path without relocating the file (%s)',
+      async (legacyFolder) => {
+        const tempDir = makeTempDir();
+        const ctx = createMockContext({ directory: tempDir });
 
-      // Pre-create an existing interview file in custom location
-      const customDir = path.join(tempDir, 'docs');
-      await fs.mkdir(customDir, { recursive: true });
-      const existingFilePath = path.join(customDir, 'my-project.md');
-      await fs.writeFile(
-        existingFilePath,
-        '# My Project\n\n## Current spec\n\nProject spec here.\n\n## Q&A history\n\nNo answers yet.\n',
-        'utf8',
-      );
+        // Pre-create an existing interview file in custom location
+        const customDir = path.join(tempDir, legacyFolder);
+        await fs.mkdir(customDir, { recursive: true });
+        const existingFilePath = path.join(customDir, 'my-project.md');
+        await fs.writeFile(
+          existingFilePath,
+          '# My Project\n\n## Current spec\n\nProject spec here.\n\n## Q&A history\n\nNo answers yet.\n',
+          'utf8',
+        );
 
-      const service = createInterviewService(ctx);
-      service.setBaseUrlResolver(async () => 'http://localhost:9999');
-      const output = { parts: [] as Array<{ type: string; text?: string }> };
+        const service = createInterviewService(ctx);
+        service.setBaseUrlResolver(async () => 'http://localhost:9999');
+        const output = { parts: [] as Array<{ type: string; text?: string }> };
 
-      // Resume by referencing the relative path
-      await service.handleCommandExecuteBefore(
-        {
-          command: 'interview',
-          sessionID: 'session-resume-path',
-          arguments: 'docs/my-project.md',
-        },
-        output,
-      );
+        // Resume by referencing the relative path
+        await service.handleCommandExecuteBefore(
+          {
+            command: 'interview',
+            sessionID: 'session-resume-path',
+            arguments: path.join(legacyFolder, 'my-project.md'),
+          },
+          output,
+        );
 
-      const outputText = extractOutputText(output);
-      expect(outputText).toContain('Resume the interview');
-      expect(outputText).toContain('My Project');
-      expect(await fs.readFile(existingFilePath, 'utf8')).toContain(
-        'sessionID: session-resume-path',
-      );
-      await expect(
-        fs.stat(path.join(tempDir, '.local', 'interview', 'my-project.md')),
-      ).rejects.toThrow();
-    });
+        const outputText = extractOutputText(output);
+        expect(outputText).toContain('Resume the interview');
+        expect(outputText).toContain('My Project');
+        expect(await fs.readFile(existingFilePath, 'utf8')).toContain(
+          'sessionID: session-resume-path',
+        );
+        await expect(
+          fs.stat(
+            path.join(tempDir, '.local/.slim/interview', 'my-project.md'),
+          ),
+        ).rejects.toThrow();
+      },
+    );
 
     test('reuses same file when resuming multiple times', async () => {
       const tempDir = makeTempDir();
       const ctx = createMockContext({ directory: tempDir });
 
       // Pre-create an existing interview file
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       const existingFilePath = path.join(interviewDir, 'reusable.md');
       await fs.writeFile(
@@ -1267,7 +1276,7 @@ describe('interview service', () => {
       const ctx = createMockContext({ directory: tempDir });
 
       // Pre-create an existing file to trigger resume
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       await fs.writeFile(
         path.join(interviewDir, 'resume-max.md'),
@@ -1440,7 +1449,7 @@ describe('interview service', () => {
       );
 
       // Initial file should use slugified user input
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       let files = await fs.readdir(interviewDir);
       expect(files.length).toBe(1);
       expect(files[0]).toMatch(
@@ -1502,7 +1511,7 @@ describe('interview service', () => {
         output,
       );
 
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       let files = await fs.readdir(interviewDir);
       expect(files[0]).toMatch(/^simple-idea-[0-9a-f-]+\.md$/);
 
@@ -1542,7 +1551,7 @@ describe('interview service', () => {
       });
 
       // Pre-create a file with the target name
-      const interviewDir = path.join(tempDir, '.local', 'interview');
+      const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
       await fs.mkdir(interviewDir, { recursive: true });
       await fs.writeFile(
         path.join(interviewDir, 'target-name.md'),
@@ -2379,14 +2388,14 @@ describe('/implement', () => {
     );
     const text = extractOutputText(output);
     expect(text).toContain('Implement the markdown');
-    expect(text).toContain(`${path.join('.local', 'interview')}${path.sep}`);
+    expect(text).toContain(`${path.join('.local/.slim/interview')}${path.sep}`);
     expect(text).not.toContain('A unique finished specification sentence.');
     expect(text).not.toContain('<interview_state>');
   });
 
   test('uses the newest completed file after a restart', async () => {
     const tempDir = makeTempDir('interview-implement-restart-');
-    const interviewDir = path.join(tempDir, '.local', 'interview');
+    const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
     await fs.mkdir(interviewDir, { recursive: true });
     const older = path.join(interviewDir, 'older.md');
     const newer = path.join(interviewDir, 'newer-plan.md');
@@ -2407,7 +2416,7 @@ describe('/implement', () => {
       output,
     );
     const text = extractOutputText(output);
-    expect(text).toContain(path.join('.local', 'interview', 'newer-plan.md'));
+    expect(text).toContain(path.join('.local/.slim/interview/newer-plan.md'));
     expect(text).toContain('Implement the markdown');
     expect(text).not.toContain('Newer plan body sentence.');
     expect(text).not.toContain('Older plan body sentence.');

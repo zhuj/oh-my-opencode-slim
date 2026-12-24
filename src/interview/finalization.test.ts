@@ -305,7 +305,11 @@ describe('interview finalization', () => {
 
   test('prevents a second session from resuming the owned document', async () => {
     const directory = createTempDir('interview-resume-lock-');
-    const documentPath = path.join(directory, '.local/interview', 'shared.md');
+    const documentPath = path.join(
+      directory,
+      '.local/.slim/interview',
+      'shared.md',
+    );
     await fs.mkdir(path.dirname(documentPath), { recursive: true });
     await fs.writeFile(
       documentPath,
@@ -397,7 +401,11 @@ describe('interview finalization', () => {
 
   test('allows the owning session to resume through another service instance', async () => {
     const directory = createTempDir('interview-owner-resume-');
-    const documentPath = path.join(directory, '.local/interview', 'owned.md');
+    const documentPath = path.join(
+      directory,
+      '.local/.slim/interview',
+      'owned.md',
+    );
     await fs.mkdir(path.dirname(documentPath), { recursive: true });
     await fs.writeFile(
       documentPath,

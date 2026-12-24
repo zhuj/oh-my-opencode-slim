@@ -17,7 +17,8 @@
   - local HTTP UI server and shared dashboard mode.
 - Keep interview lifecycle synchronized across:
   - in-memory session/interview maps,
-  - markdown artifacts under `.local/<outputFolder>` (default `.local/interview`),
+  - markdown artifacts under `.local/.slim/` (default `.local/.slim/interview`),
+    with explicit paths still supported for specs in older locations,
   - dashboard cache used for cross-process recovery and browser polling.
 - Support two runtime modes:
   - **per-session mode** (local interview server)

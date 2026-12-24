@@ -223,6 +223,7 @@ describe('v2 interview bridge', () => {
     const localOutputDirectory = path.join(
       context.location.directory,
       '.local',
+      '.slim',
       directory,
     );
     const localFiles = await fs
@@ -271,11 +272,11 @@ describe('v2 interview bridge', () => {
   test('uses the v2 project directory for interview files', async () => {
     await withTmpDir(async (projectDir) => {
       const outputFolder = 'specs';
-      await fs.mkdir(path.join(projectDir, '.local', outputFolder), {
+      await fs.mkdir(path.join(projectDir, '.local', '.slim', outputFolder), {
         recursive: true,
       });
       await fs.writeFile(
-        path.join(projectDir, '.local', outputFolder, 'feature.md'),
+        path.join(projectDir, '.local', '.slim', outputFolder, 'feature.md'),
         '# Feature\n\n## Summary\nA feature',
       );
 

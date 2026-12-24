@@ -41,7 +41,7 @@ async function withTempInterviewDir<T>(
   callback: (tempDir: string) => Promise<T>,
 ): Promise<T> {
   return withTmpDir(async (tempDir) => {
-    const interviewDir = path.join(tempDir, '.local', 'interview');
+    const interviewDir = path.join(tempDir, '.local', '.slim', 'interview');
     await fs.mkdir(interviewDir, { recursive: true });
     return callback(tempDir);
   });
@@ -126,7 +126,7 @@ function recoveredID(filePath: string): string {
 describe('dashboard server', () => {
   test('recovers distinct long filenames and resumes the original document', async () => {
     await withTmpDir(async (directory) => {
-      await fs.mkdir(path.join(directory, '.local', 'interview'), {
+      await fs.mkdir(path.join(directory, '.local', '.slim', 'interview'), {
         recursive: true,
       });
       const { baseUrl, authToken, cleanup } = await startDashboard();
@@ -137,7 +137,7 @@ describe('dashboard server', () => {
         ];
         for (const [index, name] of names.entries()) {
           await fs.writeFile(
-            path.join(directory, '.local', 'interview', `${name}.md`),
+            path.join(directory, '.local', '.slim', 'interview', `${name}.md`),
             `---\nsessionID: session-${index}\n---\n\n# Interview ${index}\n\n## Current spec\n\nSpec ${index}\n\n## Q&A history\n`,
           );
         }
@@ -239,11 +239,11 @@ describe('dashboard server', () => {
           path.join(configDir, 'oh-my-opencode-slim.json'),
           JSON.stringify({ interview: { outputFolder: 'specs' } }),
         );
-        await fs.mkdir(path.join(tempDir, '.local', 'specs'), {
+        await fs.mkdir(path.join(tempDir, '.local', '.slim', 'specs'), {
           recursive: true,
         });
         await fs.writeFile(
-          path.join(tempDir, '.local', 'specs', 'foo.md'),
+          path.join(tempDir, '.local', '.slim', 'specs', 'foo.md'),
           '# Foo\n\n## Summary\nA spec',
         );
 
@@ -288,14 +288,14 @@ describe('dashboard server', () => {
           path.join(ownerDir, '.opencode', 'oh-my-opencode-slim.json'),
           JSON.stringify({ interview: { outputFolder: 'specs' } }),
         );
-        await fs.mkdir(path.join(ownerDir, '.local', 'specs'), {
+        await fs.mkdir(path.join(ownerDir, '.local', '.slim', 'specs'), {
           recursive: true,
         });
-        await fs.mkdir(path.join(secondDir, '.local', 'interview'), {
+        await fs.mkdir(path.join(secondDir, '.local', '.slim', 'interview'), {
           recursive: true,
         });
         await fs.writeFile(
-          path.join(secondDir, '.local', 'interview', 'x.md'),
+          path.join(secondDir, '.local', '.slim', 'interview', 'x.md'),
           '# X\n\n## Summary\nA spec',
         );
 
@@ -351,11 +351,11 @@ describe('dashboard server', () => {
           path.join(repoDir, '.opencode', 'oh-my-opencode-slim.json'),
           JSON.stringify({ interview: { dashboard: true } }),
         );
-        await fs.mkdir(path.join(repoDir, '.local', 'specs'), {
+        await fs.mkdir(path.join(repoDir, '.local', '.slim', 'specs'), {
           recursive: true,
         });
         await fs.writeFile(
-          path.join(repoDir, '.local', 'specs', 'x.md'),
+          path.join(repoDir, '.local', '.slim', 'specs', 'x.md'),
           '# X\n\n## Summary\nA spec',
         );
 
@@ -394,7 +394,7 @@ describe('dashboard server', () => {
         });
         try {
           for (const folder of ['first', 'second']) {
-            const target = path.join(directory, '.local', folder);
+            const target = path.join(directory, '.local', '.slim', folder);
             await fs.mkdir(target, { recursive: true });
             await fs.writeFile(
               path.join(target, `${folder}.md`),
@@ -408,18 +408,26 @@ describe('dashboard server', () => {
               registeredAt: folder === 'first' ? 1 : 2,
             });
           }
+          const legacyDir = path.join(directory, '.local', 'first');
+          await fs.mkdir(legacyDir);
+          const legacyFile = path.join(legacyDir, 'legacy.md');
+          await fs.writeFile(
+            legacyFile,
+            '---\nsessionID: legacy\n---\n# legacy',
+          );
           await dashboard.refreshFiles();
+          expect(dashboard.getState(recoveredID(legacyFile))).toBeUndefined();
           for (const folder of ['first', 'second']) {
-            expect(
-              dashboard.getState(
-                recoveredID(
-                  path.join(directory, '.local', folder, `${folder}.md`),
-                ),
-              ),
-            ).toMatchObject({
+            const filePath = path.join(
+              directory,
+              '.local/.slim',
+              folder,
+              `${folder}.md`,
+            );
+            expect(dashboard.getState(recoveredID(filePath))).toMatchObject({
               sessionID: folder,
               mode: 'session-disconnected',
-              filePath: path.join(directory, '.local', folder, `${folder}.md`),
+              filePath,
             });
           }
         } finally {
@@ -433,7 +441,7 @@ describe('dashboard server', () => {
       async (registration) => {
         await withTmpDir(async (directory) => {
           for (const folder of ['first', 'second']) {
-            const target = path.join(directory, '.local', folder);
+            const target = path.join(directory, '.local', '.slim', folder);
             await fs.mkdir(target, { recursive: true });
             await fs.writeFile(
               path.join(target, `${folder}.md`),
@@ -515,6 +523,7 @@ describe('dashboard server', () => {
               markdownPath: path.join(
                 directory,
                 '.local',
+                '.slim',
                 'second',
                 'shared.md',
               ),
@@ -532,7 +541,7 @@ describe('dashboard server', () => {
           await startDashboard();
         try {
           for (const folder of ['first', 'second']) {
-            const target = path.join(directory, '.local', folder);
+            const target = path.join(directory, '.local', '.slim', folder);
             await fs.mkdir(target, { recursive: true });
             await fs.writeFile(
               path.join(target, `${folder}.md`),
@@ -580,7 +589,12 @@ describe('dashboard server', () => {
             expect(response.status).toBe(200);
             expect(await response.json()).toMatchObject({
               document: `# ${folder}`,
-              markdownPath: path.join(directory, '.local', folder, 'shared.md'),
+              markdownPath: path.join(
+                directory,
+                '.local/.slim',
+                folder,
+                'shared.md',
+              ),
             });
           }
         } finally {
@@ -598,7 +612,7 @@ describe('dashboard server', () => {
           await fs.mkdir(configDir);
           const configPath = path.join(configDir, 'oh-my-opencode-slim.json');
           for (const folder of ['first', 'second']) {
-            const target = path.join(directory, '.local', folder);
+            const target = path.join(directory, '.local', '.slim', folder);
             await fs.mkdir(target, { recursive: true });
             await fs.writeFile(
               path.join(target, `${folder}.md`),
@@ -613,7 +627,9 @@ describe('dashboard server', () => {
           await dashboard.refreshFiles();
           expect(
             dashboard.getState(
-              recoveredID(path.join(directory, '.local', 'first', 'first.md')),
+              recoveredID(
+                path.join(directory, '.local/.slim', 'first', 'first.md'),
+              ),
             )?.mode,
           ).toBe('session-disconnected');
           const list = async () => {
@@ -637,11 +653,16 @@ describe('dashboard server', () => {
           expect(
             dashboard.getState(
               recoveredID(
-                path.join(directory, '.local', 'second', 'second.md'),
+                path.join(directory, '.local', '.slim', 'second', 'second.md'),
               ),
             )?.mode,
           ).toBe('session-disconnected');
-          const filePath = path.join(directory, '.local', 'first', 'first.md');
+          const filePath = path.join(
+            directory,
+            '.local/.slim',
+            'first',
+            'first.md',
+          );
           const state = async () => {
             const response = await fetch(
               `${baseUrl}/api/interviews/${recoveredID(filePath)}/state?token=${authToken}`,
@@ -1115,11 +1136,11 @@ describe('dashboard server', () => {
         try {
           delete process.env.OPENCODE_CONFIG_DIR;
           process.env.XDG_CONFIG_HOME = userConfigDir;
-          await fs.mkdir(path.join(tempDir, '.local', 'specs'), {
+          await fs.mkdir(path.join(tempDir, '.local', '.slim', 'specs'), {
             recursive: true,
           });
           await fs.writeFile(
-            path.join(tempDir, '.local', 'specs', 'x.md'),
+            path.join(tempDir, '.local', '.slim', 'specs', 'x.md'),
             '# X\n\n## Summary\nA spec',
           );
           const { baseUrl, authToken, dashboard, cleanup } =
@@ -1167,11 +1188,11 @@ describe('dashboard server', () => {
         try {
           delete process.env.OPENCODE_CONFIG_DIR;
           process.env.XDG_CONFIG_HOME = userConfigDir;
-          await fs.mkdir(path.join(tempDir, '.local', 'interview'), {
+          await fs.mkdir(path.join(tempDir, '.local', '.slim', 'interview'), {
             recursive: true,
           });
           await fs.writeFile(
-            path.join(tempDir, '.local', 'interview', 'x.md'),
+            path.join(tempDir, '.local', '.slim', 'interview', 'x.md'),
             '# X\n\n## Summary\nA spec',
           );
           const { baseUrl, authToken, dashboard, cleanup } =
@@ -1579,6 +1600,7 @@ describe('dashboard server', () => {
           const mdPath = path.join(
             tempDir,
             '.local',
+            '.slim',
             'interview',
             'doc-test.md',
           );
@@ -2625,6 +2647,7 @@ describe('dashboard server', () => {
           const mdPath = path.join(
             tempDir,
             '.local',
+            '.slim',
             'interview',
             'test-file.md',
           );

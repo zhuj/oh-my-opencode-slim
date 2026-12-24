@@ -168,7 +168,7 @@ async function startInterview(
 }
 
 async function lockFileCount(directory: string): Promise<number> {
-  const interviewDir = path.join(directory, '.local', 'interview');
+  const interviewDir = path.join(directory, '.local', '.slim', 'interview');
   const entries = await fs.readdir(interviewDir);
   return entries.filter((entry) => entry.endsWith('.lock')).length;
 }
