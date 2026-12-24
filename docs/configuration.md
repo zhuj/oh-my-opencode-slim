@@ -174,7 +174,7 @@ agent; configure a model that accepts images. When `image_routing` is omitted,
 it resolves to `auto` with Observer enabled and `direct` otherwise. Explicit
 `auto` requires Observer. Vision-capable request models keep their attachments
 inline; `direct` leaves Observer available for manual delegation. Supported
-pasted images saved under `.opencode/images/<session>/` remain until you remove
+pasted images saved under `.local/.slim/images/<session>/` remain until you remove
 them. PDFs, remote-only images and tool-produced media are not automatically
 saved by this relay.
 

@@ -116,7 +116,7 @@ harness mirrors this wiring.
 
 - **Cache safety**: all injection goes through the tagged/volatile helpers to
   preserve provider prompt-cache prefixes.
-- **Image assets**: auto-routed attachments persist under `.opencode/images/`
+- **Image assets**: auto-routed attachments persist under `.local/.slim/images/`
   until the user removes them explicitly; no cleanup timer deletes them.
 - **Runtime status**: reconciliation runs on timers, not per-event.
 - **Bounded state**: cache monitor and wake gate cap tracked sessions; idle

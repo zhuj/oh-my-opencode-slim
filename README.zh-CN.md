@@ -477,7 +477,7 @@ ping all agents
 ### Observer：静默的见证者
 
 > [!NOTE]
-> **为什么要独立出一个智能体？** 如果您的 Orchestrator 模型不是多模态模型，可以启用 Observer 来处理图像、屏幕截图和其他视觉文件。Observer 默认是禁用的，它在无需您更改核心推理模型的情况下，为 Orchestrator 赋予了专用的多模态读取能力。只需在您的配置中设置 `disabled_agents: []` 并指定一个 `observer` 模型即可。自带的 `opencode-go` 安装预设会自动执行此操作，因为其 GLM Orchestrator 不是多模态模型。省略 `image_routing` 会保留现有的条件式 Observer 行为。`image_routing: "auto"` 具备能力感知：接受图片输入的模型将附件内联保留（原生视觉直读）；非视觉链路则将附件存入 `.opencode/images/<session>/` 并按路径委派 Observer。`"direct"` 则始终将图片附件内联直达。
+> **为什么要独立出一个智能体？** 如果您的 Orchestrator 模型不是多模态模型，可以启用 Observer 来处理图像、屏幕截图和其他视觉文件。Observer 默认是禁用的，它在无需您更改核心推理模型的情况下，为 Orchestrator 赋予了专用的多模态读取能力。只需在您的配置中设置 `disabled_agents: []` 并指定一个 `observer` 模型即可。自带的 `opencode-go` 安装预设会自动执行此操作，因为其 GLM Orchestrator 不是多模态模型。省略 `image_routing` 会保留现有的条件式 Observer 行为。`image_routing: "auto"` 具备能力感知：接受图片输入的模型将附件内联保留（原生视觉直读）；非视觉链路则将附件存入 `.local/.slim/images/<session>/` 并按路径委派 Observer。`"direct"` 则始终将图片附件内联直达。
 
 > [!NOTE]
 > **`disabled_agents` 只跳过 Slim 注册。** 它不会删除同 ID 的宿主智能体（默认：`observer`）。若要将被禁用的智能体重建为主智能体，请使用精确的注册 ID 在宿主 `agent/<id>.md` 中定义，并在 `opencode.json[c]` 中添加 `agents.<id>.permissions`。同一目录下 Markdown frontmatter 在 JSON 之后应用，最后一个原生定义生效；若要抑制它，请在最后一个定义中设置 `disabled: true`。运行 `/reload` 并用 `/api/agent` 验证。

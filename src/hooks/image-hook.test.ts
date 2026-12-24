@@ -43,13 +43,13 @@ const MAX_MEDIA_INGEST_BYTES = 20 * 1024 * 1024;
 
 function makeTestDir(name: string): { workDir: string; saveDir: string } {
   const workDir = path.join(TEST_DIR, name);
-  const saveDir = path.join(workDir, '.local', 'images');
+  const saveDir = path.join(workDir, '.local', '.slim', 'images');
   mkdirSync(saveDir, { recursive: true });
   return { workDir, saveDir };
 }
 
 function gitignorePath(workDir: string): string {
-  return path.join(workDir, '.local', '.gitignore');
+  return path.join(workDir, '.local', '.slim', '.gitignore');
 }
 
 function makeUserMsg(parts: MessageWithParts['parts']): MessageWithParts {
@@ -116,7 +116,7 @@ describe('processImageAttachments routing', () => {
       expect(from.mock.calls.some(([input]) => input === data)).toBe(false);
       expect(message.parts.slice(0, attachments.length)).toEqual(attachments);
       expect(message.parts).not.toContain(IMG);
-      const files = savedFiles(path.join(workDir, '.local', 'images'));
+      const files = savedFiles(path.join(workDir, '.local', '.slim', 'images'));
       expect(files).toHaveLength(1);
       expect(readFileSync(files[0])).toEqual(IMG_BYTES);
     } finally {
@@ -236,10 +236,12 @@ describe('processImageAttachments routing', () => {
     expect(processAuto([message], workDir)).toBe(false);
     expect(imagePartCount(message)).toBe(0);
     expect(nudgeText(message)).toBe(
-      `[Image saved to:\n- ${path.join(workDir, '.local', 'images', 's1', IMG_CONTENT_NAME)}\nDelegate to @observer.]`,
+      `[Image saved to:\n- ${path.join(workDir, '.local', '.slim', 'images', 's1', IMG_CONTENT_NAME)}\nDelegate to @observer.]`,
     );
     expect(readFileSync(gitignorePath(workDir), 'utf8')).toBe(IMAGES_GITIGNORE);
-    expect(savedFiles(path.join(workDir, '.local', 'images'))).toHaveLength(1);
+    expect(
+      savedFiles(path.join(workDir, '.local', '.slim', 'images')),
+    ).toHaveLength(1);
   });
 
   it('does not migrate the retired legacy wildcard gitignore', () => {
@@ -272,7 +274,7 @@ describe('processImageAttachments routing', () => {
 
   it('appends images/ once when a new image is written', () => {
     const workDir = path.join(TEST_DIR, 'gitignore-custom');
-    mkdirSync(path.join(workDir, '.local'), { recursive: true });
+    mkdirSync(path.join(workDir, '.local', '.slim'), { recursive: true });
     writeFileSync(gitignorePath(workDir), '# local rules\n*.tmp');
 
     processAuto([makeUserMsg([IMG])], workDir);
@@ -286,7 +288,7 @@ describe('processImageAttachments routing', () => {
 
   it('preserves a binary gitignore prefix while appending images/', () => {
     const workDir = path.join(TEST_DIR, 'gitignore-binary');
-    mkdirSync(path.join(workDir, '.local'), { recursive: true });
+    mkdirSync(path.join(workDir, '.local', '.slim'), { recursive: true });
     const prefix = Buffer.from([0xff, 0xfe, 0x00, 0x23, 0x0a]);
     writeFileSync(gitignorePath(workDir), prefix);
 
@@ -300,7 +302,7 @@ describe('processImageAttachments routing', () => {
   it('does not mutate an external gitignore symlink', () => {
     const workDir = path.join(TEST_DIR, 'gitignore-symlink');
     const external = path.join(TEST_DIR, 'gitignore-symlink-external');
-    mkdirSync(path.join(workDir, '.local'), { recursive: true });
+    mkdirSync(path.join(workDir, '.local', '.slim'), { recursive: true });
     writeFileSync(external, '# external\n');
     symlinkSync(external, gitignorePath(workDir));
 
@@ -318,6 +320,20 @@ describe('processImageAttachments routing', () => {
     mkdirSync(workDir, { recursive: true });
     mkdirSync(external, { recursive: true });
     symlinkSync(external, path.join(workDir, '.local'));
+
+    const message = makeUserMsg([IMG]);
+    processAuto([message], workDir);
+
+    expect(imagePartCount(message)).toBe(1);
+    expect(readdirSync(external)).toEqual([]);
+  });
+
+  it('refuses a symlinked .slim directory without touching its target', () => {
+    const workDir = path.join(TEST_DIR, 'slim-symlink');
+    const external = path.join(TEST_DIR, 'slim-symlink-external');
+    mkdirSync(path.join(workDir, '.local'), { recursive: true });
+    mkdirSync(external, { recursive: true });
+    symlinkSync(external, path.join(workDir, '.local', '.slim'));
 
     const message = makeUserMsg([IMG]);
     processAuto([message], workDir);
@@ -529,7 +545,7 @@ describe('processImageAttachments routing', () => {
     expect(text).toContain('compress or crop');
     expect(text).not.toContain('@observer');
     expect(
-      savedFiles(path.join(TEST_DIR, 'oversized', '.local', 'images')),
+      savedFiles(path.join(TEST_DIR, 'oversized', '.local', '.slim', 'images')),
     ).toHaveLength(1);
   }, 30_000);
 
@@ -756,7 +772,14 @@ describe('v2.0.14+ Media.Asset parts (#1247)', () => {
     expect(text).not.toContain('@observer');
     expect(
       savedFiles(
-        path.join(TEST_DIR, 'asset-oversized', '.local', 'images', 's1'),
+        path.join(
+          TEST_DIR,
+          'asset-oversized',
+          '.local',
+          '.slim',
+          'images',
+          's1',
+        ),
       ),
     ).toHaveLength(1);
   }, 30_000);
@@ -871,7 +894,7 @@ describe('resolveImageRouting', () => {
 });
 
 describe('image workspace and collision regressions', () => {
-  it('leaves a symlinked .opencode tree untouched while saving under .local', () => {
+  it('leaves a symlinked .opencode tree untouched while saving under .local/.slim', () => {
     const workDir = path.join(TEST_DIR, 'symlink-opencode-dir');
     const externalDir = path.join(TEST_DIR, 'symlink-opencode-dir-external');
     mkdirSync(workDir, { recursive: true });
@@ -897,13 +920,13 @@ describe('image workspace and collision regressions', () => {
     expect(existsSync(path.join(externalDir, 'images'))).toBe(false);
     expect(
       existsSync(
-        path.join(workDir, '.local', 'images', 's1', IMG_CONTENT_NAME),
+        path.join(workDir, '.local', '.slim', 'images', 's1', IMG_CONTENT_NAME),
       ),
     ).toBe(true);
     expect(logs.some((m) => m.includes('symlinked .opencode'))).toBe(false);
   });
 
-  it('git check-ignore treats images/ as ignored under .local', () => {
+  it('git check-ignore treats images/ as ignored under .local/.slim', () => {
     const workDir = path.join(TEST_DIR, 'gitignore-check-ignore');
     mkdirSync(workDir, { recursive: true });
     const gitEnv = {
@@ -935,6 +958,7 @@ describe('image workspace and collision regressions', () => {
     const nestedImage = path.join(
       workDir,
       '.local',
+      '.slim',
       'images',
       's1',
       'probe.png',
@@ -968,7 +992,7 @@ describe('image workspace and collision regressions', () => {
 
   it('suffixed resolution is not memoized: canonical path returns when obstacle is gone', () => {
     const { workDir } = makeTestDir('memo-suffix');
-    const sessionDir = path.join(workDir, '.local', 'images', 's1');
+    const sessionDir = path.join(workDir, '.local', '.slim', 'images', 's1');
     mkdirSync(sessionDir, { recursive: true });
     const canonical = path.join(sessionDir, IMG_CONTENT_NAME);
     const external = path.join(TEST_DIR, 'memo-suffix-external.bin');

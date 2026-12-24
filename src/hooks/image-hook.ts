@@ -25,8 +25,12 @@ function localDirPath(workDir: string): string {
   return join(workDir, '.local');
 }
 
-function localGitignorePath(workDir: string): string {
-  return join(localDirPath(workDir), '.gitignore');
+function slimDirPath(workDir: string): string {
+  return join(localDirPath(workDir), '.slim');
+}
+
+function slimGitignorePath(workDir: string): string {
+  return join(slimDirPath(workDir), '.gitignore');
 }
 
 function pathIsSymlink(target: string): boolean {
@@ -45,29 +49,27 @@ function isRegularFile(target: string): boolean {
   }
 }
 
-/**
- * Refuse to create/overwrite/append `.local/.gitignore` when the ignore file
- * or its `.local` parent is a symlink (would mutate an external target).
- */
-function isUnsafeLocalGitignorePath(workDir: string): boolean {
+// Neither the project-local root nor the Slim root may redirect writes.
+function hasSymlinkedArtifactRoot(workDir: string): boolean {
   return (
-    pathIsSymlink(localDirPath(workDir)) ||
-    pathIsSymlink(localGitignorePath(workDir))
+    pathIsSymlink(localDirPath(workDir)) || pathIsSymlink(slimDirPath(workDir))
+  );
+}
+
+function isUnsafeSlimGitignorePath(workDir: string): boolean {
+  return (
+    hasSymlinkedArtifactRoot(workDir) ||
+    pathIsSymlink(slimGitignorePath(workDir))
   );
 }
 
 function imagesDirPath(workDir: string): string {
-  return join(localDirPath(workDir), 'images');
+  return join(slimDirPath(workDir), 'images');
 }
 
-/**
- * Refuse mkdir/cleanup/writes when `.local` or `.local/images` is a
- * symlink (would create, delete, or write through an external target).
- */
 function isUnsafeImageSavePath(workDir: string): boolean {
   return (
-    pathIsSymlink(localDirPath(workDir)) ||
-    pathIsSymlink(imagesDirPath(workDir))
+    hasSymlinkedArtifactRoot(workDir) || pathIsSymlink(imagesDirPath(workDir))
   );
 }
 
@@ -84,10 +86,12 @@ function ensureImagesGitignore(
   workDir: string,
   logFn: (msg: string) => void,
 ): boolean {
-  const gitignorePath = localGitignorePath(workDir);
+  const gitignorePath = slimGitignorePath(workDir);
   try {
-    if (isUnsafeLocalGitignorePath(workDir)) {
-      logFn('[image-hook] refusing to update symlinked .local/.gitignore');
+    if (isUnsafeSlimGitignorePath(workDir)) {
+      logFn(
+        '[image-hook] refusing to update symlinked .local/.slim/.gitignore',
+      );
       return false;
     }
 
@@ -262,7 +266,9 @@ export function processImageAttachments(args: {
 
   const saveDir = imagesDirPath(workDir);
   if (isUnsafeImageSavePath(workDir)) {
-    log('[image-hook] refusing to write via symlinked .local/images path');
+    log(
+      '[image-hook] refusing to write via symlinked .local/.slim/images path',
+    );
     return false;
   }
 
