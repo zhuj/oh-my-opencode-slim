@@ -192,6 +192,11 @@ interface InterviewSyncSnapshot {
   blocks: SpecBlock[];
 }
 
+interface InterviewSelection {
+  readonly interview: InterviewRecord;
+  readonly document: string;
+}
+
 export function createInterviewService(
   ctx: { directory: string },
   config: InterviewConfig | undefined,
@@ -402,6 +407,13 @@ export function createInterviewService(
   }
 
   function bindInterview(record: InterviewRecord): void {
+    // Preparation can overlap another selection. Retire the record that is
+    // active at handoff, without awaiting between abandonment and binding.
+    const activeId = activeInterviewIds.get(record.sessionID);
+    const active = activeId ? interviewsById.get(activeId) : undefined;
+    if (active?.status === 'active') {
+      abandonInterview(active);
+    }
     activeInterviewIds.set(record.sessionID, record.id);
     interviewsById.set(record.id, record);
     fileCache = null;
@@ -433,27 +445,27 @@ export function createInterviewService(
       });
   }
 
+  async function reopenInterview(interview: InterviewRecord): Promise<string> {
+    if (!interview.completed) {
+      return fs.readFile(interview.markdownPath, 'utf8');
+    }
+    const document = await withInterviewDocumentLock(
+      interview.markdownPath,
+      () => markInterviewDocumentIncomplete(interview),
+    );
+    interview.completed = false;
+    return document;
+  }
+
   async function createInterview(
     sessionID: string,
     idea: string,
-  ): Promise<InterviewRecord> {
+  ): Promise<InterviewSelection> {
     const normalizedIdea = idea.trim();
     const activeId = activeInterviewIds.get(sessionID);
-    if (activeId) {
-      const active = interviewsById.get(activeId);
-      if (active && active.status === 'active') {
-        if (active.idea === normalizedIdea) {
-          if (active.completed) {
-            await withInterviewDocumentLock(active.markdownPath, () =>
-              markInterviewDocumentIncomplete(active),
-            );
-            active.completed = false;
-          }
-          return active;
-        }
-
-        abandonInterview(active);
-      }
+    const active = activeId ? interviewsById.get(activeId) : undefined;
+    if (active?.status === 'active' && active.idea === normalizedIdea) {
+      return { interview: active, document: await reopenInterview(active) };
     }
 
     const messages = await loadMessages(sessionID);
@@ -474,33 +486,25 @@ export function createInterviewService(
       baseMessageID: lastHostMessageID(messages),
     };
 
-    await withInterviewDocumentLock(record.markdownPath, () =>
-      ensureInterviewFile(record),
+    const document = await withInterviewDocumentLock(
+      record.markdownPath,
+      async () => {
+        await ensureInterviewFile(record);
+        return fs.readFile(record.markdownPath, 'utf8');
+      },
     );
     bindInterview(record);
-    return record;
+    return { interview: record, document };
   }
 
   async function resumeInterview(
     sessionID: string,
     markdownPath: string,
-  ): Promise<InterviewRecord> {
+  ): Promise<InterviewSelection> {
     const activeId = activeInterviewIds.get(sessionID);
-    if (activeId) {
-      const active = interviewsById.get(activeId);
-      if (active && active.status === 'active') {
-        if (active.markdownPath === markdownPath) {
-          if (active.completed) {
-            await withInterviewDocumentLock(active.markdownPath, () =>
-              markInterviewDocumentIncomplete(active),
-            );
-            active.completed = false;
-          }
-          return active;
-        }
-
-        abandonInterview(active);
-      }
+    const active = activeId ? interviewsById.get(activeId) : undefined;
+    if (active?.status === 'active' && active.markdownPath === markdownPath) {
+      return { interview: active, document: await reopenInterview(active) };
     }
 
     const messages = await loadMessages(sessionID);
@@ -523,15 +527,11 @@ export function createInterviewService(
       baseMessageID: lastHostMessageID(messages),
     };
 
-    if (record.completed) {
-      await withInterviewDocumentLock(record.markdownPath, () =>
-        markInterviewDocumentIncomplete(record),
-      );
-      record.completed = false;
-    }
-
+    const readyDocument = record.completed
+      ? await reopenInterview(record)
+      : document;
     bindInterview(record);
-    return record;
+    return { interview: record, document: readyDocument };
   }
 
   function syncInterview(interview: InterviewRecord): Promise<InterviewState> {
@@ -1627,9 +1627,9 @@ export function createInterviewService(
       }
     }
     if (resumePath) {
-      let interview: InterviewRecord;
+      let selection: InterviewSelection;
       try {
-        interview = await resumeInterview(input.sessionID, resumePath);
+        selection = await resumeInterview(input.sessionID, resumePath);
       } catch (error) {
         if (error instanceof InterviewDocumentFormatError) {
           output.parts.push(createInternalAgentTextPart(error.message));
@@ -1645,7 +1645,7 @@ export function createInterviewService(
         }
         throw error;
       }
-      const document = await fs.readFile(interview.markdownPath, 'utf8');
+      const { interview, document } = selection;
       await notifyInterviewUrl(input.sessionID, interview);
       openTurn(input.sessionID);
       turnFor(input.sessionID).serviceInitiated = true;
@@ -1661,8 +1661,10 @@ export function createInterviewService(
       return;
     }
 
-    const interview = await createInterview(input.sessionID, idea);
-    const document = await fs.readFile(interview.markdownPath, 'utf8');
+    const { interview, document } = await createInterview(
+      input.sessionID,
+      idea,
+    );
     const existingSummary = extractSummarySection(document).trim();
     const hasExistingSpec =
       existingSummary !== '' &&

@@ -30,6 +30,12 @@ incorrect field. The installer adds the plugin in `opencode.json[c]`, generates
 Slim configuration in the same user directory, and enables LSP only when the
 host has no explicit `lsp` setting. `OPENCODE_CONFIG_DIR` selects that directory.
 
+If a configuration step fails, the installer reports which stages finished and
+where the failure occurred. A completed stage may have left its file unchanged;
+a failed write may already have changed it. Check the reported path and any
+backup, fix the error, then rerun without `--reset` to keep existing Slim
+configuration.
+
 A `bunx` invocation using an exact version or a non-`latest` tag pins the resolved
 package version in the host configuration. `npx` does not expose the original
 request in its cache path, so its installer entry is unpinned.
@@ -165,7 +171,7 @@ from Slim. See [Background Orchestration](background-orchestration.md).
 
 | Symptom                                     | Check                                                                                        |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| Installer failure                           | `install --help`, writable configuration paths and dependency installation                   |
+| Installer failure                           | Check the reported stage, file and any backup. Fix the error before rerunning without `--reset`. |
 | Existing configuration message              | Keep it, or explicitly choose `--reset`; do not confuse it with activation failure           |
 | Agent does not answer                       | `opencode auth list`, available models, `/plugins`, and project `doctor` output              |
 | Missing Slim task tools                     | Host floor, `backgroundJobs.mode`, and `disabled_tools`; native subagents work in `off` too  |

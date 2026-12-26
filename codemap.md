@@ -18,7 +18,9 @@ This codemap covers the plugin repository itself and excludes the nested `openco
 | Path | Role |
 |---|---|
 | `package.json` | Package manifest, dependency graph, release scripts, published file list. |
-| `src/index.ts` | Main plugin bootstrap: wires agents (incl. dynamic councillors), tools, MCPs, hooks, native task controls, interview support, cache monitor, TUI preset switching, and health checks. Does not touch multiplexer pane lifecycle (client-only). Published entry points use `src/plugin.ts` and expose only OpenCode 2 setup. |
+| `src/plugin.ts` | Published OpenCode 2 server entry (`{ id, setup }`), used by the package root and `./server`. |
+| `src/index.ts` | Shared plugin factory: wires agents, tools, MCPs, hooks, native task controls, interview support, cache monitor, and health checks. Multiplexer pane lifecycle stays in the TUI client. |
+| `src/v2/tui.ts` | Published `./tui` entry. Checks the TUI gate before loading the render stack and preset/queue UI. |
 | `src/cli/index.ts` | CLI entrypoint for installation/bootstrap workflows. |
 | `src/config/schema.ts` | Source-of-truth runtime config schema used by validation and schema generation. |
 | `src/config/runtime.ts` | Per-directory `RuntimeConfig` singleton: derived getters over the frozen plugin config, pre-mutation host-config snapshot, and preset/model overrides. |
@@ -55,7 +57,7 @@ This codemap covers the plugin repository itself and excludes the nested `openco
 | `src/skills/codemap/` | Repository-mapping skill package and codemap state-management script. | [View Map](src/skills/codemap/codemap.md) |
 | `src/skills/clonedeps/` | Workflow-only dependency source mirroring skill that routes discovery/ref resolution through explorer and direct orchestrator git operations. | [View Map](src/skills/clonedeps/codemap.md) |
 | `src/skills/simplify/` | Behavior-preserving simplification skill package. | [View Map](src/skills/simplify/codemap.md) |
-| `src/tools/` | Tool factory surface for AST-grep, smartfetch, ACP, model/session/time helpers, retained task inventory, queue/dependency controls, and task lifecycle controls (cancel/status/revive/wait-for-user, plus v1-only `task_message`), plus shared task-status policy and activity trackers and on-disk preset-switching helpers. | [View Map](src/tools/codemap.md) |
+| `src/tools/` | Tool factories for AST-grep, webfetch, ACP, model/session/time helpers, retained task inventory, queue/dependency controls, native task controls, and on-disk preset helpers. See [Background Orchestration](docs/background-orchestration.md) for the supported task surface. | [View Map](src/tools/codemap.md) |
 | `src/tools/ast-grep/` | AST-grep binary management and AST-aware search/replace tool flow. | [View Map](src/tools/ast-grep/codemap.md) |
 | `src/tools/smartfetch/` | Fetch/extract/cache pipeline for web content and binary persistence. | [View Map](src/tools/smartfetch/codemap.md) |
 | `src/utils/` | Cross-cutting helpers: logging, session metadata, live session-status reads, in-process opencode client access, task parsing, env, compat/zip, and client call-shape contracts. | [View Map](src/utils/codemap.md) |
@@ -72,7 +74,7 @@ This codemap covers the plugin repository itself and excludes the nested `openco
    - Agent definitions (incl. dynamic councillors) are produced by `src/agents/`.
    - Tool factories from `src/tools/` and MCP definitions from `src/mcp/` are registered.
    - Hooks from `src/hooks/` are attached; the observation-only cache monitor is created only when its `disabled_hooks` entry is absent.
-   - OpenCode owns child execution and Slim registers thin host-read controls. Interview support, TUI preset switching, and the init health check are initialized per their own gates. Each optional subsystem is skipped entirely when its master switch is off (`backgroundJobs.mode`, `interview.enabled`, `marketplace.enabled`, `autoUpdate`); the TUI surface/state follows `tui` (with `sidebar` narrowing it) and the live config watcher follows `liveConfigRefresh`. The server imports the sidebar state module only when the sidebar gate is enabled. (Multiplexer pane lifecycle is initialized by the TUI client in `src/tui.ts`, never by the server entry.)
+   - OpenCode owns child execution. Slim enables optional task controls, Interview, Marketplace, update notices, and live config watching through feature gates. `tui` controls the client UI and `sidebar` narrows sidebar state; multiplexer pane lifecycle runs only in the TUI client.
 
 2. **Interactive request handling**
    - The orchestrator prompt drives routing decisions.
@@ -81,9 +83,9 @@ This codemap covers the plugin repository itself and excludes the nested `openco
    - Prompt content is injected only through the cache-safe helpers in `src/hooks/cache-safe-injection.ts` so provider prompt-cache prefixes stay byte-stable.
 
 3. **Delegated execution**
-   - OpenCode 2.6.0+ owns native background child execution, same-session continuation, steering, Job persistence, completion delivery, and restart recovery. The plugin registers title lookup and exact-ID `task_status`/`task_cancel`/`task_reply` and child `task_report`; it reads host sessions on demand and adds no second completion message. Optional dependency admission keeps process-local coordination records and observes native execution; it does not persist a second child-job ledger.
-   - The TUI client (`src/tui.ts` → `src/multiplexer/client/`) optionally mirrors those sessions into tmux, Zellij, Herdr, Rex, cmux-tui, kitty, WezTerm, or Orca panes/surfaces; each client anchors new panes to its own pane resolved from the client environment at spawn time (never a shared registry).
-   - Results flow back into the parent session through notifications/output polling.
+   - OpenCode 2.6.0+ owns background execution, same-session continuation, steering, durable Jobs, completion delivery, and restart recovery. The host delivers completion notices to the parent; Slim does not add a second notice.
+   - Slim supplies optional task controls, dependency admission, and parent-facing queue views. Its process-local coordination state is not another job ledger. See [Background Orchestration](docs/background-orchestration.md) and [native tools](docs/native-tools.md) for the controls and their limits.
+   - The TUI client (`src/v2/tui.ts` → `src/tui.ts` → `src/multiplexer/client/`) can mirror child sessions in terminal panes. Each client anchors new panes to its own pane resolved from the client environment at spawn time.
 
 4. **Install/release path**
    - `src/cli/` configures host OpenCode instances.
@@ -105,10 +107,10 @@ This codemap covers the plugin repository itself and excludes the nested `openco
   independently of OMOS background-job settings.
 - Optional subsystems are cold-gated by one pure `resolveFeatureGates` projection: `backgroundJobs.mode`, `sessionPresetRouting` (defaults from the mode), `replaceBuiltinSubagents`, `interview.enabled`, `marketplace.enabled`, `autoUpdate`, `tui` (which also stops server sidebar state; `sidebar` narrows TUI only), and `liveConfigRefresh`. A disabled subsystem is not constructed (no tools, listeners, timers, state files, or server), and its implementation modules load only inside the branch that owns the enabled feature. The enhanced `webfetch` is skipped entirely when disabled; when enabled its JSDOM parser loads only for HTML extraction, not startup.
 
-- `src/tools/preset-switch.ts` + `src/tui-preset.ts` + `src/preset-editor-domain.ts` implement `/preset` switching: the preset name (or preset edits) is persisted to the user config file. Agent definitions are never hot-swapped mid-session; on v2 hosts the write requests the live refresh and only the inference fields (`model`, `variant`, `temperature`, `options`) apply to NEW child sessions (frozen for each child before its first request via the awaited `session.prompt` hook) plus the sidebar, while prompts/tools/permissions/skills/MCPs stay frozen for existing sessions; a malformed config is rejected before any swap (last-known-good state kept). v1 hosts apply on the next reload. The `preset-editor-domain` module holds the pure domain helpers (name validation, sentinel-safe choices, descriptions, inheritance, immutable edits, parsing) shared by the v1 JSX editor and the v2 promise-dialog editor.
+- `/preset` has separate session and global scopes. The current-session command binds subagent inference in host plugin storage; preset definitions and the global default are configuration writes. See [Preset Switching](docs/presets/preset-switching.md) for when changes affect new children and continuations.
 - `src/tui-kill.ts` interrupts active children through the host.
 - `src/hooks/cache-monitor/` watches `message.updated` cache telemetry across all sessions and logs prompt-cache-bust/plateau warnings; it is observation-only and never mutates messages.
-- `src/v2/` wraps the v1 factory for the v2 host: `setup(ctx)` shims a v1 `PluginInput`, runs the v1 `config()` hook, and adapts agent/tool/command/hook registrations into v2 domains.
+- `src/v2/setup.ts` adapts the shared factory to the host’s native registration and lifecycle APIs. Its internal compatibility types do not expose an OpenCode 1 entry.
 - Role defaults, Slim selectors and `permission` maps feed native registration. Host permissions and `skill.use`/`mcp.use` policies govern access. Managed child sessions retain specific role denials and Marketplace packages also have manifest ceilings. The plugin does not rewrite `<available_skills>` in conversation text.
 - `src/interview/` hooks into plugin command/event surfaces exposed by `src/index.ts`.
   `patch.ts` applies body-relative unified diffs, `history.ts` performs the
@@ -135,11 +137,9 @@ This codemap covers the plugin repository itself and excludes the nested `openco
   event filters freeze the required type union once; Interview has one eager
   owner and drops unrelated per-session lifecycle/text traffic before state
   handling, while deletion always reaches cleanup.
-- Native v2 owns package checks and installation; Slim's server-side v1
-  updater loads only on v1, and the TUI keeps its own notice on both hosts.
-  Optional implementations are
-  emitted as packaged ESM chunks; entry paths remain unchanged. See
-  [Runtime Efficiency](docs/runtime-efficiency.md) and release import checks.
+- OpenCode owns package checks and installation; Slim keeps its TUI update notice.
+  Optional implementations ship as ESM chunks. See
+  [Runtime Efficiency](docs/runtime-efficiency.md) and the release import checks.
 
 ## Root Assets
 
@@ -152,8 +152,8 @@ This codemap covers the plugin repository itself and excludes the nested `openco
 - `scripts/verify-release-artifact.ts`: release artifact validation script.
 - `src/health-check.ts`: plugin init health-check thresholds (`HEALTH_CHECK`) and `minimumExpectedToolCount` (accounts for disabled baseline tools); kept internal — never re-exported from the package root — so the legacy plugin loader cannot mis-invoke helpers as plugin factories (issue #894).
 - `src/plugin-entry.ts`: `INSTALLER_MANAGED_PLUGIN_OPTION` marker and `PluginEntry` type for installer-managed config entries.
-- `src/tui-preset.ts`: three-level TUI `/preset` manager (preset list → agents → agent edit) using `api.ui` dialogs, persisting via `src/tools/preset-switch.ts`. The pure domain logic (name validation, wrapping, descriptions, inheritance, immutable edits, temperature/options parsing) is shared with the v2 editor through `src/preset-editor-domain.ts`; `src/v2/preset-manager.ts` is the promise-dialog counterpart.
-- `src/preset-editor-domain.ts`: pure, host-agnostic preset-editor domain helpers shared by the v1 JSX editor and the v2 promise-dialog editor.
+- `src/v2/preset-manager.ts` implements the three-level TUI preset manager with `src/preset-editor-domain.ts` and `src/tools/preset-switch.ts`. See [Preset Switching](docs/presets/preset-switching.md) for storage and apply semantics.
+- `src/preset-editor-domain.ts`: host-agnostic helpers for preset validation, inheritance, edits, and parsing.
 
 ## Recommended Reading Order
 

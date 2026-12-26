@@ -55,6 +55,7 @@ You can also resume by basename if it exists in the configured output folder:
 
 Resumed documents must contain the interview's `## Current spec` and
 `## Q&A history` sections; unrelated Markdown files are not modified.
+If a replacement cannot be prepared, the current interview stays active.
 When an owning OpenCode session is deleted, its interview documents are released
 for another session to resume.
 
