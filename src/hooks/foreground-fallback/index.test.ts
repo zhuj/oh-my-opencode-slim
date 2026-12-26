@@ -1087,8 +1087,15 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
       type: 'session.created',
       properties: { info: { id: 'native-child', parentID: 'parent' } },
     });
-    for (const event of mapV2EventToV1(noRoute('native-child')))
+    const failure = { ...noRoute('native-child'), id: 'evt_native_no_route' };
+    for (const event of mapV2EventToV1(failure))
       await manager.handleEvent(event);
+    await expect(manager.pendingExecutionOutcome(failure)).resolves.toBe(
+      'test/b',
+    );
+    const repeated = { ...failure, id: 'evt_native_no_route_repeat' };
+    await manager.handleEvent(repeated);
+    expect(manager.pendingExecutionOutcome(repeated)).toBeUndefined();
     expect(switchModel).toHaveBeenCalledWith('native-child', {
       providerID: 'test',
       id: 'b',

@@ -86,6 +86,7 @@ const matchesConfiguredEntry = (
 type V2RetrySwitchModel = NonNullable<ExperimentalV2['switchModel']>;
 export type ForegroundFallbackService = Pick<
   ForegroundFallbackManager,
+  | 'pendingExecutionOutcome'
   | 'pendingRefusalOutcome'
   | 'refusalRecovery'
   | 'setPolicyLoader'
@@ -1102,6 +1103,7 @@ export class ForegroundFallbackManager {
   private readonly startedAt: number;
   private readonly v2Steps = new Map<string, V2RefusalStep>();
   private readonly childOutcomes = new Map<string, ChildOutcome>();
+  private readonly executionOutcomes = new WeakMap<object, ChildOutcome>();
   private readonly refusalRecoveries = new Map<
     string,
     { outcome: ChildOutcome; message: string }
@@ -1307,6 +1309,7 @@ export class ForegroundFallbackManager {
     rawFinish?: unknown,
     probe?: FallbackDescent,
     failure = classifyFailure(error),
+    execution?: object,
   ): Promise<string | undefined> {
     const key = `${sessionID}\0${step.assistantMessageID}`;
     const existing = this.childOutcomes.get(key);
@@ -1317,6 +1320,9 @@ export class ForegroundFallbackManager {
         ? this.continueAfterProbeRollback(sessionID, step, probe)
         : this.handleV2Refusal(sessionID, step, failure, rawFinish),
     );
+    // The transcript anchor still owns retry dedupe. Only the raw failure
+    // that actually claimed it may project this outcome onto an admission.
+    if (execution) this.executionOutcomes.set(execution, outcome);
     const { message } = failure;
     if (typeof message === 'string' && message)
       this.refusalRecoveries.set(sessionID, { outcome, message });
@@ -1339,6 +1345,10 @@ export class ForegroundFallbackManager {
 
   pendingRefusalOutcome(sessionID: string, assistantMessageID: string) {
     return this.childOutcomes.get(`${sessionID}\0${assistantMessageID}`);
+  }
+
+  pendingExecutionOutcome(event: object) {
+    return this.executionOutcomes.get(event);
   }
 
   /** Model switches persist across external turns. */
@@ -2253,6 +2263,7 @@ export class ForegroundFallbackManager {
             : {}),
           time: { completed: rawEvent.created, created: rawEvent.created },
         },
+        rawEvent,
         probe,
         failure,
       );
@@ -2956,6 +2967,7 @@ export class ForegroundFallbackManager {
     sessionID: string,
     error: Record<string, unknown>,
     entry: Record<string, unknown>,
+    execution: object,
     probe?: FallbackDescent,
     reason = classifyFailure(error),
   ): Promise<'obsolete' | undefined> {
@@ -3134,6 +3146,7 @@ export class ForegroundFallbackManager {
         undefined,
         probe,
         reason,
+        execution,
       );
     } catch (error) {
       log('[foreground-fallback] v2 no-route lookup failed', {
