@@ -119,7 +119,7 @@
     "@opencode-ai/sdk": "1.19.6",
     "jsonc-parser": "^3.3.1",
     "leven": "4.1.0",
-    "lru-cache": "^11.6.6",
+    "lru-cache": "^11.6.8",
     "picomatch": "^4.0.7",
     "semver": "^7.8.6",
     "turndown": "^7.2.5",
