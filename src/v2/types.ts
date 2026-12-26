@@ -35,6 +35,7 @@ export interface V2ToolDefinition {
   name: string;
   description: string;
   input: unknown;
+  output?: unknown;
   options?: V2ToolOptions;
   execute: (input: unknown, context: unknown) => Promise<unknown>;
 }
@@ -325,8 +326,8 @@ interface V2ProviderDomain {
 }
 
 /** Native v2 event subscribe options (host `shared-events.SubscribeOptions`
- * subset): filter by event type names; `server.connected` always passes and
- * must not be listed. The mirror uses `string` element types — the pinned
+ * subset): filter the live in-process stream by type. There is no
+ * server.connected handshake. The mirror uses string element types; the pinned
  * name union is enforced against the host surface in `mirror-conformance.ts`. */
 interface V2EventSubscribeOptions {
   readonly types?: ReadonlyArray<string>;
@@ -475,15 +476,18 @@ export interface V2Context {
     /** v2 session.synthetic — like prompt but not persisted as user
      * input. `delivery` routes the inbox entry ("steer" | "queue");
      * `resume: false` admits the input WITHOUT waking the session. */
-    synthetic?(input: {
-      sessionID: string;
-      id?: string;
-      text: string;
-      description?: string;
-      metadata?: Record<string, unknown>;
-      delivery?: 'steer' | 'queue';
-      resume?: boolean;
-    }): Promise<unknown>;
+    synthetic?(
+      input: {
+        sessionID: string;
+        id?: string;
+        text: string;
+        description?: string;
+        metadata?: Record<string, unknown>;
+        delivery?: 'steer' | 'queue';
+        resume?: boolean;
+      },
+      options?: { signal?: AbortSignal },
+    ): Promise<unknown>;
     /** v2 session.switchAgent ({sessionID, agent}). */
     switchAgent?(input: Record<string, unknown>): Promise<unknown>;
   };

@@ -7,6 +7,7 @@ serial transactions, write/abort/dispose fences) stay load-bearing.
 These tests do NOT build the whole v1 plugin.
 */
 import { describe, expect, test } from 'bun:test';
+import { createTimerHarness, tick } from '../utils/test-timers';
 import { sessionPresetRpc } from './preset-rpc';
 import type { SessionPresetRecord, SessionTeamBundle } from './session-presets';
 import { createSessionPresets } from './session-presets';
@@ -27,6 +28,7 @@ function makeHarness(options?: {
   directory?: string;
   named?: (name: string) => Promise<SessionTeamBundle>;
   current?: () => SessionTeamBundle;
+  timers?: ReturnType<typeof createTimerHarness>;
 }) {
   const storage = new Map<string, unknown>();
   const getCalls: Array<unknown> = [];
@@ -58,6 +60,7 @@ function makeHarness(options?: {
   };
   const presets = createSessionPresets({
     storage: backend,
+    resumeIdentityTimers: options?.timers,
     session: { get },
     directory: options?.directory ?? DIRECTORY,
     current: options?.current ?? (() => BUNDLE),
@@ -611,4 +614,98 @@ describe('adoptExecution', () => {
       h.presets.adoptExecution('child', adoptedRecord()),
     ).rejects.toThrow('snapshot write failed');
   });
+});
+
+test.each([
+  'storage deadline',
+  'storage abort',
+  'serial deadline',
+  'serial abort',
+] as const)('G5: implicit admission is bounded across %s', async (scenario) => {
+  const timers = createTimerHarness();
+  const h = makeHarness({ timers });
+  h.setGetResponse({
+    id: 'child',
+    agent: 'explorer',
+    parentID: 'parent',
+    directory: DIRECTORY,
+  });
+  await h.presets.bindChild('child', 'parent', BUNDLE);
+  const read = h.backend.get;
+  const write = h.backend.set;
+  const entered = Promise.withResolvers<void>();
+  const hold = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  let blocker: Promise<unknown> | undefined;
+  if (scenario.startsWith('serial')) {
+    h.backend.set = async (...args) => {
+      entered.resolve();
+      await hold.promise;
+      return write(...args);
+    };
+    blocker = h.presets.ensureAdmission('child', undefined, true, 'parent');
+    await entered.promise;
+  } else {
+    h.backend.get = async (id) => {
+      const snapshot = await read(id);
+      entered.resolve();
+      await hold.promise;
+      return snapshot;
+    };
+  }
+  const start = () =>
+    h.presets.ensureAdmission('child', controller.signal, undefined, 'parent', {
+      verifyImplicit: true,
+    });
+  try {
+    const result = start().then(
+      () => 'launched',
+      (err) => String(err),
+    );
+    await entered.promise;
+    const initial = h.presets.peek('child');
+    const logLength = h.log.length;
+    if (scenario.endsWith('abort'))
+      controller.abort(new Error('Caller aborted'));
+    else await timers.advance(5_000);
+    expect(await Promise.race([result, tick().then(() => 'waiting')])).toMatch(
+      scenario.endsWith('abort') ? /Caller aborted/ : /timed out/,
+    );
+    expect(h.presets.peek('child')).toBe(initial);
+    expect(h.log).toHaveLength(logLength);
+    h.backend.get = read;
+    h.backend.set = write;
+    const recheck = h.presets.ensureAdmission(
+      'child',
+      undefined,
+      undefined,
+      'parent',
+      { verifyImplicit: true },
+    );
+    if (blocker) {
+      expect(await Promise.race([recheck, tick().then(() => 'locked')])).toBe(
+        'locked',
+      );
+      hold.resolve();
+      await blocker;
+    }
+    await expect(recheck).resolves.toMatchObject({
+      identity: { agent: 'explorer' },
+    });
+    expect(h.log.slice(logLength)).toEqual([
+      ...(blocker ? ['kv-write'] : []),
+      'identity',
+      'kv-read',
+    ]);
+    const current = h.presets.peek('child');
+    const after = h.log.length;
+    hold.resolve();
+    await tick();
+    expect(h.presets.peek('child')).toBe(current);
+    expect(h.log).toHaveLength(after);
+  } finally {
+    hold.resolve();
+    await blocker;
+    await h.presets.dispose();
+  }
 });

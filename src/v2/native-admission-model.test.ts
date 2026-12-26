@@ -43,7 +43,41 @@ describe('native admission model accounting', () => {
       agent: { list: async () => ({ data: [agent] }) },
     }) as Pick<V2Context, 'agent' | 'session'>;
 
-  test('counts the finalized native agent model with its literal model ID', async () => {
+  test('R8: only named child absence is advisory for model accounting', async () => {
+    const missing = Object.assign(new Error('Session not found'), {
+      _tag: 'SessionNotFoundError',
+      sessionID: 'ses_missing',
+    });
+    let error: Error = missing;
+    const ctx = context({}, { id: 'explorer' });
+    ctx.session.get = async () => {
+      throw error;
+    };
+    const input = { agent: 'explorer', sessionID: 'ses_missing' };
+    await expect(
+      resolveNativeAdmissionModel(ctx, input, 'ses_parent'),
+    ).resolves.toBeUndefined();
+    await expect(
+      resolveNativeAdmissionModel(
+        ctx,
+        { sessionID: input.sessionID },
+        'ses_parent',
+      ),
+    ).rejects.toBe(missing);
+    await expect(
+      resolveNativeAdmissionModel(
+        ctx,
+        { ...input, sessionID: 'ses_other' },
+        'ses_parent',
+      ),
+    ).rejects.toBe(missing);
+    error = new Error('Cannot account');
+    await expect(
+      resolveNativeAdmissionModel(ctx, input, 'ses_parent'),
+    ).rejects.toBe(error);
+  });
+
+  test('retains the literal model ID and variant for activation identity', async () => {
     const ctx = context(
       { model: { providerID: 'openai', id: 'selected' } },
       {
@@ -61,7 +95,7 @@ describe('native admission model accounting', () => {
         { agent: 'explorer' },
         'ses_parent',
       ),
-    ).toBe('proxy/team/model:latest');
+    ).toBe('proxy/team/model:latest#high');
   });
 
   test('inherits the native parent selection when the agent has no pin', async () => {
@@ -93,6 +127,8 @@ describe('native admission model accounting', () => {
   test('an unchanged native continuation retains the child selection', async () => {
     const ctx = context(
       {
+        id: 'ses_child',
+        parentID: 'ses_parent',
         agent: 'explorer',
         model: { providerID: 'openai', id: 'manual-child' },
       },
@@ -109,6 +145,8 @@ describe('native admission model accounting', () => {
 
   test('a native agent switch uses its new model, or retains the child model without one', async () => {
     const session = {
+      id: 'ses_child',
+      parentID: 'ses_parent',
       agent: 'fixer',
       model: { providerID: 'openai', id: 'manual-child' },
     };
@@ -141,4 +179,28 @@ describe('native admission model accounting', () => {
       ),
     ).toBeUndefined();
   });
+
+  test.each([
+    { id: 'ses_child', parentID: 'ses_other' },
+    { id: 'ses_other', parentID: 'ses_parent' },
+  ])(
+    'F2: no admission model from an unowned or mismatched child (%j)',
+    async (identity) => {
+      const ctx = context(
+        {
+          ...identity,
+          agent: 'explorer',
+          model: { providerID: 'private', id: 'child' },
+        },
+        { id: 'explorer' },
+      );
+      expect(
+        await resolveNativeAdmissionModel(
+          ctx,
+          { agent: 'explorer', sessionID: 'ses_child' },
+          'ses_parent',
+        ),
+      ).toBeUndefined();
+    },
+  );
 });

@@ -1,8 +1,17 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import { isRecord } from '../utils/guards';
 import { log } from '../utils/logger';
+import { withTimeout } from '../utils/session';
+import type { TimerSeam } from '../utils/timer-seam';
+import {
+  implicitResumeIdentity,
+  type ResumeIdentityEvidence,
+  resumeIdentityEvidence,
+} from './delegation';
 import { fromNativeModel, sameEntry } from './model-selection';
+import { watchNativeResumeSelection } from './native-admission-recovery';
 import { SessionPresetLocationMismatch } from './preset-rpc';
 import type { V2AgentRuntimeProfiles } from './runtime-profiles';
 import type { V2Context } from './types';
@@ -127,6 +136,8 @@ export type SessionTeamAdmission = {
   /** Null explicitly leaves execution to the host, never a missing capture. */
   bundle: SessionTeamBundle | null;
   explicitModel: boolean;
+  /** First host proof used to route an agentless continuation. */
+  readonly resumeProof?: ResumeIdentityEvidence;
   /** Preset model choice kept for override logging when explicitModel is true. */
   model?: string;
   inheritedProviderID?: string;
@@ -206,6 +217,8 @@ export function createSessionPresets(options: {
   directory: string;
   current: () => SessionTeamBundle;
   named: (name: string) => Promise<SessionTeamBundle>;
+  allowClaimedPublication?: () => boolean;
+  resumeIdentityTimers?: TimerSeam;
 }) {
   const cache = new Map<string, SessionPresetRecord | undefined>();
   const pending = new Map<string, Promise<unknown>>();
@@ -214,10 +227,13 @@ export function createSessionPresets(options: {
     typeof options.storage?.set === 'function' &&
     typeof options.storage?.remove === 'function' &&
     typeof options.session?.get === 'function';
+  const identityRetirement = new AbortController();
+  let retiring = false;
   let retired = false;
   const key = (id: string) => `session-preset/v1/${id}`;
   const check = (signal?: AbortSignal) => {
-    if (retired) throw new Error('Session preset generation retired');
+    if (retired || (retiring && !options.allowClaimedPublication?.()))
+      throw new Error('Session preset generation retired');
     signal?.throwIfAborted();
   };
   const requireAvailable = () => {
@@ -251,6 +267,7 @@ export function createSessionPresets(options: {
   async function read(
     id: string,
     signal?: AbortSignal,
+    mode: 'transaction' | 'advisory' = 'transaction',
   ): Promise<SessionPresetRecord | undefined> {
     check(signal);
     try {
@@ -258,17 +275,17 @@ export function createSessionPresets(options: {
       const value = await (signal ? untilAborted(pending, signal) : pending);
       check(signal);
       if (value === undefined) {
-        cache.delete(id);
+        if (mode === 'transaction') cache.delete(id);
         return undefined;
       }
       assertJSON(value);
       const record = freeze(
         recordSchema.parse(JSON.parse(JSON.stringify(value))),
       );
-      cache.set(id, record);
+      if (mode === 'transaction') cache.set(id, record);
       return record;
     } catch (error) {
-      cache.delete(id);
+      if (mode === 'transaction') cache.delete(id);
       throw error;
     }
   }
@@ -300,12 +317,16 @@ export function createSessionPresets(options: {
   /** Host identity read for one session id, unwrapping the `{data}` envelope.
    * The cast mirrors the previous inline read: a missing envelope still
    * yields a falsy value at runtime, caught by the `!info` guard below. */
-  async function readSession(id: string) {
+  async function readSession(id: string, signal?: AbortSignal) {
     const session = options.session;
     if (!session || typeof session.get !== 'function') {
       throw new Error('Session preset identity unavailable');
     }
-    const response = await session.get({ sessionID: id });
+    signal?.throwIfAborted();
+    const response = signal
+      ? await session.get({ sessionID: id }, { signal })
+      : await session.get({ sessionID: id });
+    signal?.throwIfAborted();
     check();
     const value = response as Record<string, unknown>;
     return (value?.data ?? value) as Record<string, unknown>;
@@ -313,9 +334,9 @@ export function createSessionPresets(options: {
   /** Best-effort parent identity read for the session_move fallback:
    * any failure proves nothing, so it reports absence and the caller
    * keeps the strict rejection. */
-  async function readSessionQuiet(id: string) {
+  async function readSessionQuiet(id: string, signal?: AbortSignal) {
     try {
-      return await readSession(id);
+      return await readSession(id, signal);
     } catch {
       return undefined;
     }
@@ -336,12 +357,16 @@ export function createSessionPresets(options: {
       path.resolve(directory) === path.resolve(options.directory)
     );
   }
-  async function identity(id: string, classifyLocationMismatch = false) {
+  async function identity(
+    id: string,
+    classifyLocationMismatch = false,
+    signal?: AbortSignal,
+  ) {
     check();
     if (!id || typeof options.session?.get !== 'function') {
       throw new Error('Session preset identity unavailable');
     }
-    const info = await readSession(id);
+    const info = await readSession(id, signal);
     const directory = sessionDirectory(info, id);
     if (inPluginDirectory(directory)) return info;
     // #1915: a child that moved itself after creation (session_move)
@@ -355,7 +380,7 @@ export function createSessionPresets(options: {
     let parentDirectory: string | undefined;
     if (directory !== undefined && parentID) {
       parentDirectory = sessionDirectory(
-        await readSessionQuiet(parentID),
+        await readSessionQuiet(parentID, signal),
         parentID,
       );
       if (inPluginDirectory(parentDirectory)) return info;
@@ -453,16 +478,30 @@ export function createSessionPresets(options: {
     signal?: AbortSignal,
     explicitModel?: boolean,
     expected?: string | { parentID: string; agent?: string },
+    lookup?: {
+      readonly verifyImplicit?: boolean;
+      readonly onIdentity?: (
+        identity: SessionPresetAdmissionIdentity | null,
+      ) => void;
+    },
   ): Promise<SessionPresetAdmission | undefined> {
     check(signal);
     if (!available) return undefined;
-    return serial(id, async () => {
-      const info = await absentWhenUnknown(id);
-      if (!info) return undefined;
-      check(signal);
+    const admit = async (readSignal?: AbortSignal) => {
+      check(readSignal ?? signal);
+      const operation = absentWhenUnknown(id, readSignal);
+      const info = await (readSignal
+        ? untilAborted(operation, readSignal)
+        : operation);
+      check(readSignal ?? signal);
+      if (!info) {
+        lookup?.onIdentity?.(null);
+        return undefined;
+      }
+      const verified = admissionIdentity(info);
+      lookup?.onIdentity?.(verified);
       if (typeof expected === 'string') {
-        // A continuation probe is not a first turn or model selection for an
-        // unrelated session. Leave the refusal to the native executor.
+        // Leave refusal of an unrelated named target to native execution.
         if (info.parentID !== expected) return undefined;
       } else if (
         expected &&
@@ -470,17 +509,46 @@ export function createSessionPresets(options: {
       ) {
         throw new Error('Subagent resume identity changed');
       }
+      if (lookup?.verifyImplicit) {
+        // The pre-dispatch implicit path never adopts or changes a preset.
+        const record = await read(id, readSignal, 'advisory');
+        if (record && record.parentID !== verified.parentID)
+          throw new Error('Session preset parent identity mismatch');
+        return { record, identity: verified };
+      }
       const record = await ensureTransaction(id, signal, explicitModel, info);
-      return { record, identity: admissionIdentity(info) };
-    });
+      return { record, identity: verified };
+    };
+    if (!lookup?.verifyImplicit) return serial(id, admit);
+    return boundedResumeRead(
+      (stop) => serialAdvisory(id, stop, () => admit(stop)),
+      signal,
+    );
+  }
+
+  async function serialAdvisory<T>(
+    id: string,
+    stop: AbortSignal,
+    readOnly: () => Promise<T>,
+  ) {
+    // Wait outside the serial chain. Cancellation must not release a writer
+    // or leave an expired reader queued behind it.
+    for (let previous = pending.get(id); previous; previous = pending.get(id))
+      await untilAborted(
+        previous.catch(() => {}),
+        stop,
+      );
+    check(stop);
+    return serial(id, readOnly);
   }
   /** Advisory lookup: only the public 2.6 SessionNotFoundError becomes
    * absence; the native executor owns the missing-ID refusal. */
   async function absentWhenUnknown(
     id: string,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown> | undefined> {
     try {
-      return await identity(id);
+      return await identity(id, false, signal);
     } catch (error) {
       if (
         (error as { _tag?: string } | undefined)?._tag ===
@@ -488,6 +556,28 @@ export function createSessionPresets(options: {
       )
         return undefined;
       throw error;
+    }
+  }
+
+  async function boundedResumeRead<T>(
+    operation: (signal: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ) {
+    const cancellation = new AbortController();
+    const stop = AbortSignal.any([
+      cancellation.signal,
+      identityRetirement.signal,
+      ...(signal ? [signal] : []),
+    ]);
+    try {
+      return await withTimeout(
+        untilAborted(operation(stop), stop),
+        5_000,
+        'Native resume identity lookup timed out',
+        options.resumeIdentityTimers,
+      );
+    } finally {
+      cancellation.abort();
     }
   }
 
@@ -581,7 +671,41 @@ export function createSessionPresets(options: {
   return {
     available,
     ensure,
+    boundedResumeRead,
+    readResumeParent(id: string, stop: AbortSignal) {
+      return serialAdvisory(id, stop, async () => {
+        const info = await untilAborted(absentWhenUnknown(id, stop), stop);
+        check(stop);
+        if (!info) return undefined;
+        const record = await read(id, stop, 'advisory');
+        const parentID =
+          typeof info.parentID === 'string' ? info.parentID : undefined;
+        if (record && record.parentID !== parentID)
+          throw new Error('Session preset parent identity mismatch');
+        // Match unbound-root routing without starting a write on a hook
+        // which the host may interrupt without notifying this Promise.
+        const binding: SessionPresetRecord | undefined =
+          record ??
+          (parentID === undefined
+            ? {
+                schemaVersion: 1,
+                bundle: options.current(),
+                selection: 'default',
+              }
+            : undefined);
+        return { info, binding };
+      });
+    },
     ensureAdmission,
+    async readAdmissionIdentity(id: string, signal?: AbortSignal) {
+      check(signal);
+      const info = await boundedResumeRead(
+        (stop) => absentWhenUnknown(id, stop),
+        signal,
+      );
+      check(signal);
+      return info ? admissionIdentity(info) : undefined;
+    },
     bindChild,
     async adoptExecution(
       id: string,
@@ -742,8 +866,13 @@ export function createSessionPresets(options: {
         await storage().remove(key(id));
       });
     },
+    beginRetirement() {
+      retiring = true;
+      identityRetirement.abort(new Error('Session preset generation retired'));
+    },
     async dispose() {
       retired = true;
+      identityRetirement.abort(new Error('Session preset generation retired'));
       await Promise.allSettled([...pending.values()]);
       cache.clear();
     },
@@ -757,6 +886,11 @@ export type SessionPresets = ReturnType<typeof createSessionPresets>;
  * its snapshot only after execute succeeds (including a running return). */
 export function wrapSessionPresetSubagent(options: {
   execute: (input: unknown, context: unknown) => Promise<unknown>;
+  prepare?: (
+    input: unknown,
+    context: { sessionID: string; signal: AbortSignal },
+  ) => Promise<unknown>;
+  queueChecksIdentity?: boolean;
   presets: SessionPresets;
   capture: (callID: string, parentID: string) => Promise<SessionTeamAdmission>;
   effectiveBinding?: (sessionID: string) => SessionPresetRecord | undefined;
@@ -778,24 +912,93 @@ export function wrapSessionPresetSubagent(options: {
     const admission = await options.capture(context.id, context.sessionID);
     const { bundle } = admission;
     options.presets.checkActive(context.signal);
-    if (!bundle) return options.execute(input, rawContext);
+    const slimAutoSelectedModel = !admission.explicitModel;
+    const proof = admission.resumeProof;
+    if (
+      proof &&
+      (!isRecord(input) ||
+        proof.sessionID !== input.sessionID ||
+        proof.identity?.parentID !== context.sessionID ||
+        proof.identity.agent !== input.agent)
+    )
+      throw new Error('Subagent resume identity changed');
+    const dispatch = async (args: unknown, executionContext: unknown) => {
+      const prepared = options.prepare
+        ? await options.prepare(args, context)
+        : args;
+      options.presets.checkActive(context.signal);
+      if (proof && (!bundle || !options.queueChecksIdentity)) {
+        const selection = watchNativeResumeSelection(
+          proof.sessionID,
+          {},
+          context.signal,
+        );
+        try {
+          const latest = await options.presets.readAdmissionIdentity(
+            proof.sessionID,
+            context.signal,
+          );
+          options.presets.checkActive(context.signal);
+          if (
+            !isRecord(prepared) ||
+            prepared.sessionID !== proof.sessionID ||
+            prepared.agent !== proof.identity?.agent ||
+            latest?.parentID !== proof.identity?.parentID ||
+            latest?.agent !== proof.identity?.agent ||
+            selection.changed(false)
+          )
+            throw new Error('Subagent resume identity changed');
+        } finally {
+          selection.close();
+        }
+      }
+      return options.execute(prepared, executionContext);
+    };
+    if (!bundle)
+      return dispatch(input, {
+        ...context,
+        ...(proof
+          ? { [implicitResumeIdentity]: proof, [resumeIdentityEvidence]: proof }
+          : {}),
+        slimAutoSelectedModel,
+      });
     const args = input as Record<string, unknown>;
     const existingID =
       typeof args.sessionID === 'string' ? args.sessionID : undefined;
-    const resume = (id: string, explicitModel?: boolean) =>
-      options.presets.ensureAdmission(
-        id,
+    let previous: SessionPresetAdmission | undefined;
+    let resumeEvidence = proof;
+    if (existingID) {
+      previous = await options.presets.ensureAdmission(
+        existingID,
         context.signal,
-        explicitModel,
+        undefined,
         context.sessionID,
+        {
+          verifyImplicit: proof !== undefined,
+          onIdentity: (identity) => {
+            if (proof) {
+              const first = proof.identity;
+              if (
+                (first === null) !== (identity === null) ||
+                first?.parentID !== identity?.parentID ||
+                first?.agent !== identity?.agent
+              )
+                throw new Error('Subagent resume identity changed');
+            } else {
+              resumeEvidence = { sessionID: existingID, identity };
+            }
+          },
+        },
       );
-    const previous = existingID ? await resume(existingID) : undefined;
+    }
     const retained = existingID
       ? options.effectiveBinding?.(existingID)
       : undefined;
     const agent = previous?.identity.agent;
     const sameAgent = Boolean(
-      agent && agent === args.agent && bundle.profiles[agent],
+      agent &&
+        (args.agent === undefined || agent === args.agent) &&
+        bundle.profiles[agent],
     );
     const changed = Boolean(
       previous?.record?.parentID === context.sessionID &&
@@ -827,10 +1030,15 @@ export function wrapSessionPresetSubagent(options: {
     let submitted = false;
     let committed = false;
     try {
-      const result = await options.execute(
+      const result = await dispatch(
         resumeModel ? { ...args, model: resumeModel } : input,
         {
           ...context,
+          ...(proof ? { [implicitResumeIdentity]: proof } : {}),
+          ...(resumeEvidence
+            ? { [resumeIdentityEvidence]: resumeEvidence }
+            : {}),
+          slimAutoSelectedModel,
           progress: async (update: Record<string, unknown>) => {
             options.presets.checkActive(context.signal);
             if (typeof update.sessionID === 'string') {

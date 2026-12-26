@@ -1,5 +1,5 @@
 // Setup-fixed subset of the pinned host event union. The mirror guard checks
-// each name; server.connected passes automatically through native filters.
+// each name. The in-process stream has no server.connected handshake.
 const IDENTITY_TYPES = [
   'session.created',
   'session.deleted',
@@ -62,7 +62,8 @@ export type V2EventSubscriptionType =
   | (typeof INPUT_TYPES)[number]
   | (typeof INTERVIEW_TEXT_TYPES)[number]
   | (typeof SKILL_INVENTORY_TYPES)[number]
-  | (typeof QUEUE_TYPES)[number];
+  | (typeof QUEUE_TYPES)[number]
+  | 'session.tool.failed';
 
 export interface V2EventSubscriptionOptions {
   sidebar: boolean;
@@ -73,6 +74,8 @@ export interface V2EventSubscriptionOptions {
   interview: boolean;
   skills?: boolean;
   queue?: boolean;
+  trackedQueue?: boolean;
+  toolFailures?: boolean;
 }
 
 export function buildV2EventSubscriptionTypes(
@@ -88,9 +91,10 @@ export function buildV2EventSubscriptionTypes(
   ) {
     for (const type of LIFECYCLE_TYPES) types.add(type);
   }
-  if (options.queue) {
+  if (options.queue || options.trackedQueue) {
     for (const type of QUEUE_TYPES) types.add(type);
   }
+  if (options.toolFailures) types.add('session.tool.failed');
   if (options.fallback) {
     for (const type of STEP_TYPES) types.add(type);
     for (const type of INBOX_TYPES) types.add(type);

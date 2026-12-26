@@ -18,12 +18,18 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import fs from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
-import { Schema } from 'effect';
+import { Schema, type StandardSchemaV1 } from 'effect';
 import * as agentFactory from '../agents';
 import { DISABLED_HOOKS_VALUES } from '../config/schema';
 import { MarketplaceStore } from '../marketplace/store';
 import { createTmpDir, removeTmpDir } from '../test-utils';
+import { rewriteDelegationSchema } from '../utils/delegation-description';
+import { createTimerHarness, tick } from '../utils/test-timers';
 import * as configWatch from './config-watch';
+import {
+  nativeAdmissionObservers,
+  nativeAdmissionScope,
+} from './native-admission-recovery';
 import { sessionPresetRpc } from './preset-rpc';
 import { createV2Setup } from './setup';
 import type { V2Context, V2SessionContextEvent } from './types';
@@ -198,7 +204,9 @@ function makeCtx(
       get: async ({ sessionID }: { sessionID: string }) => ({
         id: sessionID,
         directory: projectDir,
-        agent: 'orchestrator',
+        ...(sessionID === 'ses_gate_child'
+          ? { agent: 'explorer', parentID: delegationEvent().sessionID }
+          : { agent: 'orchestrator' }),
       }),
       hook: async (name: string, cb: (event: never) => Promise<void>) => {
         hooks.push(`session:${name}`);
@@ -279,9 +287,13 @@ function subagentSchema(tool: Record<string, unknown>) {
   return tool.input as typeof nativeSubagentInput;
 }
 
-function expectQueueSchema(tool: Record<string, unknown>, enabled: boolean) {
+function expectQueueSchema(
+  tool: Record<string, unknown>,
+  enabled: boolean,
+  presetOnly = false,
+) {
   const nativeFields = Object.keys(nativeSubagentInput.fields);
-  if (!enabled) {
+  if (!enabled && !presetOnly) {
     expect(Object.keys(subagentSchema(tool).fields)).toEqual(nativeFields);
     return;
   }
@@ -301,27 +313,29 @@ function expectQueueSchema(tool: Record<string, unknown>, enabled: boolean) {
   const input = standard.jsonSchema.input();
   expect(Object.keys(input.properties)).toEqual([
     ...nativeFields,
-    'id',
-    'depends_on',
+    ...(enabled ? ['id', 'depends_on'] : []),
   ]);
-  expect(input.required).toEqual(['agent', 'description', 'prompt']);
+  expect(input).toMatchObject({
+    required: ['description', 'prompt'],
+    anyOf: [{ required: ['agent'] }, { required: ['sessionID'] }],
+  });
   expect(input.properties.sessionID).toMatchObject({ pattern: '^ses' });
 
   const args = {
     agent: 'explorer',
     description: 'Review',
     prompt: 'Review this',
-    id: 'review',
-    depends_on: ['prepare'],
+    ...(enabled ? { id: 'review', depends_on: ['prepare'] } : {}),
   };
   expect(standard.validate(args)).toEqual({ value: args });
   expect(standard.validate({ ...args, sessionID: 'bad-id' })).toHaveProperty(
     'issues',
   );
   expect(standard.validate({ ...args, model: 42 })).toHaveProperty('issues');
-  expect(standard.validate({ ...args, depends_on: [null] })).toHaveProperty(
-    'issues',
-  );
+  if (enabled)
+    expect(standard.validate({ ...args, depends_on: [null] })).toHaveProperty(
+      'issues',
+    );
 }
 
 /** A v2 delegation the `execute.before` bridge must admit (or reject). */
@@ -951,7 +965,7 @@ describe('v2 setup feature gates', () => {
           expect(subagentTool.execute).not.toBe(nativeSubagentExecute);
         else expect(subagentTool.execute).toBe(nativeSubagentExecute);
         expect(eventTypes[0]).toEqual(
-          queueEnabled
+          queueEnabled || label === 'explicit native'
             ? [
                 ...detachedNativeEvents.slice(0, 4),
                 ...admissionEventTypes,
@@ -1000,7 +1014,7 @@ describe('v2 setup feature gates', () => {
       const cleanup = await createV2Setup()(ctx);
       try {
         expect(storageCalls).toEqual({ get: 0, set: 0, remove: 0, scan: 0 });
-        expectQueueSchema(subagentTool, false);
+        expectQueueSchema(subagentTool, false, mode === 'native');
         if (mode === 'native')
           expect(subagentTool.execute).not.toBe(nativeSubagentExecute);
         else expect(subagentTool.execute).toBe(nativeSubagentExecute);
@@ -1121,16 +1135,29 @@ describe('v2 setup feature gates', () => {
   // Regression: a continuation (`sessionID` without `agent`) must reach the
   // host. The preset wrapper consumes an admission for EVERY call, so the
   // bridge must capture one for resumes too, not only for `agent` launches.
-  for (const [label, backgroundJobs] of [
-    ['mode "native"', { mode: 'native' }],
-    ['mode "off"', { mode: 'off' }],
+  for (const [label, backgroundJobs, sessionPresetRouting] of [
+    ['mode "native"', { mode: 'native', queue: { enabled: true } }, true],
+    [
+      'queue without presets',
+      { mode: 'native', queue: { enabled: true } },
+      false,
+    ],
+    ['I4: preset-only', { mode: 'native', queue: { enabled: false } }, true],
+    ['mode "off"', { mode: 'off' }, false],
   ] as const) {
     test(`${label}: a resume without agent runs the wrapped executor`, async () => {
       await writeProjectConfig({
         companion: { enabled: false },
+        sessionPresetRouting,
         backgroundJobs: backgroundJobs as Record<string, unknown>,
       });
       const { ctx, beforeHooks, subagentTool } = makeCtx(projectDir);
+      const dispatched: unknown[] = [];
+      const nativeExecute = async (input: unknown) => {
+        dispatched.push(input);
+        return {};
+      };
+      subagentTool.execute = nativeExecute;
       const cleanup = await createV2Setup()(ctx);
       try {
         const hook = beforeHooks[0];
@@ -1138,26 +1165,533 @@ describe('v2 setup feature gates', () => {
         const event = {
           ...delegationEvent(),
           id: 'call_gate_resume',
-          input: { sessionID: 'ses_gate_child', prompt: 'Continue' },
+          input: {
+            sessionID: 'ses_gate_child',
+            description: 'Continue the probe',
+            prompt: 'Continue',
+          },
         };
+        const expected = { ...event.input, agent: 'explorer' };
+        if (label === 'I4: preset-only') {
+          const advertised = subagentTool.input as StandardSchemaV1 & {
+            '~standard': { jsonSchema: { input(): unknown } };
+          };
+          const original = rewriteDelegationSchema(nativeSubagentInput);
+          if (!Schema.isSchema(original))
+            throw new Error('Missing native schema');
+          const renderNative = (schema: typeof original) =>
+            Schema.toJsonSchemaDocument(schema, {
+              onExcessProperty: 'error',
+              referencePolicy: () => undefined,
+            }).schema;
+          const render = Schema.isSchema(subagentTool.input)
+            ? renderNative(subagentTool.input)
+            : advertised['~standard'].jsonSchema.input();
+          const baseline = renderNative(original);
+          expect(render).toMatchObject({
+            required: ['description', 'prompt'],
+            anyOf: [{ required: ['agent'] }, { required: ['sessionID'] }],
+          });
+          expect(render).toMatchObject({
+            properties: { sessionID: { pattern: '^ses' } },
+          });
+          expect(render).toMatchObject({ properties: baseline.properties });
+          expect(
+            Buffer.byteLength(JSON.stringify(render)) -
+              Buffer.byteLength(JSON.stringify(baseline)),
+          ).toBe(52);
+          for (const key of ['id', 'depends_on', 'activate_admission_id']) {
+            expect(render).not.toHaveProperty(['properties', key]);
+          }
+          const { sessionID, ...named } = expected;
+          const validate = advertised['~standard'].validate;
+          expect(await validate(named)).toEqual({ value: named });
+          for (const invalid of [
+            event.input,
+            { ...named, sessionID: 'bad-id' },
+            { ...named, prompt: 42 },
+            { ...named, agent: undefined },
+          ]) {
+            expect(await validate(invalid)).toHaveProperty('issues');
+          }
+          await expect(
+            hook({ ...event, sessionID: 'ses_non_owner' } as never),
+          ).rejects.toThrow('Subagent resume identity changed');
+        }
         await hook(event as never);
         const execute = subagentTool.execute as (
           input: unknown,
           context: unknown,
         ) => Promise<unknown>;
+        let input: unknown;
+        if (backgroundJobs.mode === 'off') {
+          expect(execute).toBe(nativeExecute);
+          expect(event.input).not.toHaveProperty('agent');
+          const decode = Schema.decodeUnknownSync(nativeSubagentInput);
+          expect(() => decode(event.input)).toThrow();
+          input = decode(expected);
+        } else {
+          expect(execute).not.toBe(nativeExecute);
+          const schema = subagentTool.input as StandardSchemaV1;
+          if (!sessionPresetRouting) {
+            expect(event.input).not.toHaveProperty('agent');
+            const withoutProof = Object.fromEntries(
+              Object.entries(event.input),
+            );
+            expect(
+              await schema['~standard'].validate(withoutProof),
+            ).toHaveProperty('issues');
+          }
+          const decoded = await schema['~standard'].validate(event.input);
+          expect(decoded).toMatchObject({ value: expected });
+          if (!('value' in decoded))
+            throw new Error('Native validation failed');
+          input = decoded.value;
+        }
         await expect(
-          execute(event.input, {
+          execute(input, {
             sessionID: event.sessionID,
             id: event.id,
             signal: new AbortController().signal,
             progress: async () => {},
           }),
         ).resolves.toEqual({});
+        expect(dispatched).toEqual([expected]);
       } finally {
         await cleanup();
       }
     }, 20_000);
   }
+
+  test.each(['off', 'preset', 'queue'] as const)(
+    'K4: native subagent description applies only to managed continuation (%s)',
+    async (mode) => {
+      const enabled = mode === 'queue';
+      await writeProjectConfig({
+        companion: { enabled: false },
+        backgroundJobs: {
+          mode: mode === 'off' ? 'off' : 'native',
+          queue: { enabled },
+        },
+      });
+      const { ctx, subagentTool } = makeCtx(projectDir);
+      const pinned =
+        'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message each time the child goes idle, including after later work.';
+      const followup =
+        'Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.';
+      const nativeDescription = `${pinned}\n${followup}`;
+      subagentTool.description = nativeDescription;
+      const cleanup = await createV2Setup()(ctx);
+      try {
+        const baseline = enabled
+          ? nativeDescription.replace(
+              'the call returns immediately with a sessionID',
+              'the call may wait for admission before returning a sessionID',
+            )
+          : nativeDescription;
+        expect(subagentTool.description).toBe(
+          mode === 'off'
+            ? baseline
+            : baseline.replace(
+                'joins its current run',
+                'may join its current run',
+              ),
+        );
+        if (typeof subagentTool.description === 'string')
+          expect(
+            Buffer.byteLength(subagentTool.description) -
+              Buffer.byteLength(baseline),
+          ).toBe(mode === 'off' ? 0 : 3);
+        expectQueueSchema(subagentTool, enabled, mode === 'preset');
+      } finally {
+        await cleanup();
+      }
+    },
+  );
+
+  test.each([
+    ...(['native', 'off'] as const).flatMap((mode) =>
+      (['exact', 'unrelated', 'abort', 'retire'] as const).map(
+        (kind) => [mode, kind] as const,
+      ),
+    ),
+    ['off', 'retired peer'],
+  ] as const)(
+    'U1: V1: preset-only %s final resume read with %s selection evidence',
+    async (mode, kind) => {
+      await writeProjectConfig({
+        companion: { enabled: false },
+        sessionPresetRouting: true,
+        backgroundJobs: { mode, queue: { enabled: false } },
+      });
+      const { ctx, beforeHooks, subagentTool, toolAdds } = makeCtx(projectDir);
+      const { ctx: peer } = makeCtx(projectDir);
+      const location = { directory: projectDir, workspaceID: 'wrk_gate_peer' };
+      Object.assign(peer.location, location);
+      const received = Promise.withResolvers<void>();
+      const next = Promise.withResolvers<Record<string, unknown> | undefined>();
+      const stopPeer = Promise.withResolvers<void>();
+      peer.event.subscribe = ({ types }) => {
+        expect(types).toContain('session.agent.selected');
+        if (mode === 'off')
+          expect(types).not.toContain('session.model.selected');
+        return {
+          async *[Symbol.asyncIterator]() {
+            const event = await next.promise;
+            if (!event) return;
+            yield event;
+            received.resolve();
+            await stopPeer.promise;
+          },
+        };
+      };
+      const child = 'ses_gate_child';
+      const dispatched: unknown[] = [];
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const abort = new AbortController();
+      let agent = 'explorer';
+      let remaining = -1;
+      const get = ctx.session.get;
+      ctx.session.get = async (input) => {
+        if (input.sessionID !== child) return get?.(input);
+        const snapshot = {
+          id: child,
+          directory: projectDir,
+          agent,
+          parentID: delegationEvent().sessionID,
+        };
+        // Once execute begins, the first read prepares the preset; the
+        // second is its final authoritative dispatch read.
+        if (--remaining === 0) {
+          entered.resolve();
+          await release.promise;
+        }
+        return snapshot;
+      };
+      subagentTool.execute = async (input: unknown) => {
+        dispatched.push(input);
+      };
+      const dispose = await createV2Setup()(ctx);
+      const disposePeer = await createV2Setup()(peer);
+      try {
+        const feeds = nativeAdmissionObservers(nativeAdmissionScope(location));
+        expect(feeds?.size ?? 0).toBe(mode === 'native' ? 1 : 0);
+        expect(toolAdds).not.toContain('task_wait');
+        expectQueueSchema(subagentTool, false, true);
+        const before = beforeHooks[0];
+        if (!before) throw new Error('Missing before hook');
+        const prepare = async (id: string, signal: AbortSignal) => {
+          const event = {
+            ...delegationEvent(),
+            id,
+            input: {
+              sessionID: child,
+              description: 'Resume',
+              prompt: 'Continue',
+            },
+          };
+          await before(event as never);
+          const input = Schema.decodeUnknownSync(nativeSubagentInput)(
+            event.input,
+          );
+          const execute = subagentTool.execute as (
+            input: unknown,
+            context: unknown,
+          ) => Promise<unknown>;
+          return () =>
+            execute(input, {
+              sessionID: event.sessionID,
+              id,
+              signal,
+              progress: async () => {},
+            });
+        };
+        const run = await prepare('call_u1_first', abort.signal);
+        remaining = 2;
+        const result = run().then(
+          () => 'dispatched',
+          (error: unknown) => String(error),
+        );
+        expect(
+          await Promise.race([entered.promise.then(() => 'reading'), result]),
+        ).toBe('reading');
+        if (kind === 'abort') abort.abort();
+        else if (kind === 'retire') await dispose();
+        else {
+          const retired = kind === 'retired peer' ? disposePeer() : undefined;
+          const sessionID = kind === 'unrelated' ? 'ses_gate_other' : child;
+          if (kind === 'exact') agent = 'fixer';
+          next.resolve({
+            type: 'session.agent.selected',
+            location,
+            created: 30,
+            durable: { aggregateID: sessionID, seq: 30 },
+            data: { sessionID, agent: 'fixer' },
+          });
+          if (retired) {
+            stopPeer.resolve();
+            await retired;
+          } else await received.promise;
+        }
+        release.resolve();
+        if (kind === 'unrelated' || kind === 'retired peer') {
+          expect(await result).toBe('dispatched');
+          expect(dispatched).toEqual([
+            expect.objectContaining({ agent: 'explorer' }),
+          ]);
+        } else {
+          expect(await result).toMatch(/identity changed|abort|retired/i);
+          expect(dispatched).toEqual([]);
+          if (kind !== 'retire') {
+            const fresh = await prepare(
+              'call_u1_fresh',
+              new AbortController().signal,
+            );
+            await fresh();
+            expect(dispatched).toEqual([expect.objectContaining({ agent })]);
+          }
+        }
+      } finally {
+        release.resolve();
+        next.resolve(undefined);
+        stopPeer.resolve();
+        await disposePeer();
+        expect(nativeAdmissionObservers(nativeAdmissionScope(location))).toBe(
+          undefined,
+        );
+        await dispose();
+      }
+    },
+  );
+
+  test.each(['agent', 'parent'] as const)(
+    'native repair: preset-only foreign continuation refuses changed %s without writing',
+    async (field) => {
+      await writeProjectConfig({
+        companion: { enabled: false },
+        backgroundJobs: { mode: 'native', queue: { enabled: false } },
+      });
+      const { ctx, beforeHooks, subagentTool, storageCalls } =
+        makeCtx(projectDir);
+      const parentID = delegationEvent().sessionID;
+      let identity = { agent: 'foreign', parentID };
+      const get = ctx.session.get;
+      ctx.session.get = async (input) =>
+        input.sessionID === 'ses_gate_child'
+          ? { id: input.sessionID, directory: projectDir, ...identity }
+          : get?.(input);
+      const dispatched: unknown[] = [];
+      subagentTool.execute = async (input: unknown) => dispatched.push(input);
+      const cleanup = await createV2Setup()(ctx);
+      try {
+        const event = {
+          ...delegationEvent(),
+          input: {
+            sessionID: 'ses_gate_child',
+            description: 'Resume',
+            prompt: 'Continue',
+          },
+        };
+        const before = beforeHooks[0];
+        if (!before) throw new Error('Missing before hook');
+        await before(event as never);
+        const input = Schema.decodeUnknownSync(nativeSubagentInput)(
+          event.input,
+        );
+        expect(input.agent).toBe('foreign');
+        identity =
+          field === 'agent'
+            ? { ...identity, agent: 'other' }
+            : { ...identity, parentID: 'ses_other' };
+        const execute = subagentTool.execute as (
+          input: unknown,
+          context: unknown,
+        ) => Promise<unknown>;
+        await expect(
+          execute(input, {
+            sessionID: parentID,
+            id: event.id,
+            signal: new AbortController().signal,
+            progress: async () => {},
+          }),
+        ).rejects.toThrow('Subagent resume identity changed');
+        expect(dispatched).toEqual([]);
+        expect(storageCalls.set).toBe(0);
+      } finally {
+        await cleanup();
+      }
+    },
+  );
+
+  test('F7: implicit hydration times out before capture or native launch', async () => {
+    await writeProjectConfig({
+      companion: { enabled: false },
+      backgroundJobs: { mode: 'native', queue: { enabled: false } },
+    });
+    const { ctx, beforeHooks, subagentTool } = makeCtx(projectDir);
+    const timers = createTimerHarness();
+    const blocked = Promise.withResolvers<never>();
+    const entered = Promise.withResolvers<void>();
+    const get = ctx.session.get;
+    ctx.session.get = async (input, options) => {
+      if (input.sessionID !== 'ses_gate_child') return get?.(input, options);
+      entered.resolve();
+      return blocked.promise;
+    };
+    let launches = 0;
+    subagentTool.execute = async () => {
+      launches++;
+    };
+    const cleanup = await createV2Setup(undefined, {
+      resumeIdentityTimers: timers,
+    })(ctx);
+    try {
+      const before = beforeHooks[0];
+      if (!before) throw new Error('Missing tool before hook');
+      const call = {
+        ...delegationEvent(),
+        id: 'call_timeout',
+        input: {
+          sessionID: 'ses_gate_child',
+          description: 'Resume',
+          prompt: 'Continue',
+        },
+      };
+      const outcome = before(call as never).then(
+        () => 'accepted',
+        (error: unknown) => String(error),
+      );
+      await entered.promise;
+      await timers.advance(5_000);
+      expect(
+        await Promise.race([outcome, tick().then(() => 'waiting')]),
+      ).toMatch(/identity lookup timed out/i);
+      expect(call.input).not.toHaveProperty('agent');
+      const execute = subagentTool.execute as (
+        input: unknown,
+        context: unknown,
+      ) => Promise<unknown>;
+      await expect(
+        execute(
+          { ...call.input, agent: 'explorer' },
+          {
+            sessionID: call.sessionID,
+            id: call.id,
+            signal: new AbortController().signal,
+            progress: async () => {},
+          },
+        ),
+      ).rejects.toThrow(/capture missing/i);
+      expect(launches).toBe(0);
+      expect(timers.pending()).toBe(0);
+    } finally {
+      blocked.reject(new Error('Test cleanup'));
+      await cleanup();
+    }
+  });
+
+  test('native repair: completed and invalid implicit resumes do not exhaust captures without an after hook', async () => {
+    await writeProjectConfig({
+      companion: { enabled: false },
+      backgroundJobs: { mode: 'native', queue: { enabled: false } },
+    });
+    const { ctx, beforeHooks, subagentTool } = makeCtx(projectDir);
+    const hostHook = ctx.tool.hook;
+    ctx.tool.hook = (name, callback) => {
+      if (name === 'execute.after')
+        return Promise.reject(new Error('Absent after hook'));
+      return hostHook(name, callback);
+    };
+    const failed = Promise.withResolvers<Record<string, unknown>>();
+    ctx.event.subscribe = ({ types } = {}) =>
+      (async function* () {
+        if (types?.includes('session.tool.failed')) yield await failed.promise;
+      })();
+    const get = ctx.session.get;
+    const parentID = delegationEvent().sessionID;
+    ctx.session.get = async (input) =>
+      input.sessionID === 'ses_gate_child'
+        ? {
+            id: input.sessionID,
+            directory: projectDir,
+            agent: 'foreign',
+            parentID,
+          }
+        : get?.(input);
+    let dispatched = 0;
+    subagentTool.execute = async () => {
+      dispatched += 1;
+    };
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const before = beforeHooks[0];
+      if (!before) throw new Error('Missing before hook');
+      const decode = Schema.decodeUnknownSync(nativeSubagentInput);
+      const execute = subagentTool.execute as (
+        input: unknown,
+        context: unknown,
+      ) => Promise<unknown>;
+      const eventFor = (n: number, valid: boolean) => ({
+        ...delegationEvent(),
+        id: `call_resume_${n}`,
+        input: {
+          sessionID: 'ses_gate_child',
+          ...(valid
+            ? { description: 'Resume', prompt: 'Continue' }
+            : n % 2
+              ? { prompt: 'Continue' }
+              : { description: 'Resume' }),
+        },
+      });
+      const submit = async (n: number, valid: boolean) => {
+        const event = eventFor(n, valid);
+        await before(event as never);
+        if (!valid) {
+          expect(() => decode(event.input)).toThrow();
+          return;
+        }
+        await execute(decode(event.input), {
+          sessionID: parentID,
+          id: event.id,
+          signal: new AbortController().signal,
+          progress: async () => {},
+        });
+      };
+      const rejected = eventFor(-1, true);
+      await before(rejected as never);
+      failed.resolve({
+        type: 'session.tool.failed',
+        durable: { aggregateID: parentID, seq: 1 },
+        data: {
+          sessionID: parentID,
+          id: rejected.id,
+          assistantMessageID: rejected.messageID,
+        },
+      });
+      await tick();
+      const callContext = (id: string) => ({
+        sessionID: parentID,
+        id,
+        signal: new AbortController().signal,
+        progress: async () => {},
+      });
+      await expect(
+        execute(decode(rejected.input), callContext(rejected.id)),
+      ).rejects.toThrow(/capture missing/i);
+      const expired = eventFor(-2, true);
+      await before(expired as never);
+      for (let n = 0; n < 1300; n++) await submit(n, n % 5 === 0);
+      await expect(
+        execute(decode(expired.input), callContext(expired.id)),
+      ).rejects.toThrow(/capture missing/i);
+      await submit(1300, true);
+      expect(dispatched).toBe(261);
+    } finally {
+      failed.resolve({});
+      await cleanup();
+    }
+  });
 
   test('off constructs no preset RPC, server command, or storage access', async () => {
     await writeProjectConfig({

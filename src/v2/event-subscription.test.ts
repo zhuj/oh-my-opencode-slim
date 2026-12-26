@@ -122,6 +122,13 @@ describe('buildV2EventSubscriptionTypes', () => {
     expect(disabled).not.toContain('skill.updated');
     expect(disabled).not.toContain('plugin.updated');
   });
+  test('G2: a queue-off destination observes tracked move outcomes without other consumers', () => {
+    const types = buildV2EventSubscriptionTypes({ ...off, trackedQueue: true });
+    expect(types).toContain('session.inbox.delivered');
+    expect(types).toContain('session.execution.succeeded');
+    expect(types).toContain('session.model.selected');
+    expect(types).not.toContain('session.status');
+  });
 
   test('queue observes native execution events without status or idle', () => {
     const types = buildV2EventSubscriptionTypes({ ...off, queue: true });
@@ -133,6 +140,19 @@ describe('buildV2EventSubscriptionTypes', () => {
       'session.inbox.cancelled',
       'session.model.selected',
     ]);
+  });
+
+  test('activation repair subscribes to native tool refusals only when enabled', () => {
+    expect(
+      buildV2EventSubscriptionTypes({ ...off, queue: true }),
+    ).not.toContain('session.tool.failed');
+    expect(
+      buildV2EventSubscriptionTypes({
+        ...off,
+        queue: true,
+        toolFailures: true,
+      }),
+    ).toContain('session.tool.failed');
   });
 
   test('cache re-arming, skill discovery, and admission share one event filter', () => {

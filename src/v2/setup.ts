@@ -86,6 +86,7 @@ import {
   assertSkillRules,
   InvalidSkillPolicyError,
 } from '../utils/skill-policy-validation';
+import type { TimerSeam } from '../utils/timer-seam';
 import {
   adaptTool,
   applyAgentToDraft,
@@ -103,7 +104,10 @@ import {
 } from './config-watch';
 import {
   DELEGATION_TOOL_V2,
+  implicitResumeIdentity,
   normalizeNewSessionResume,
+  projectPresetResumeInput,
+  type ResumeIdentityEvidence,
   subagentArgsToV1,
   toolNameToV1,
   v1ArgsToSubagent,
@@ -129,6 +133,7 @@ import {
 import type { V2InterviewBridge } from './interview-bridge';
 import { createModelListSnapshot } from './model-list-shim';
 import { readNativeModel } from './model-selection';
+import type { NativeActivationOptions } from './native-admission-activation';
 import {
   compilePermissionPolicy,
   deniesChildResource,
@@ -182,6 +187,13 @@ import type {
 } from './types';
 
 /** Probe callback editing first; object-only hosts need an inspectable snapshot. */
+function qualifyNativeFollowup(description: string | undefined) {
+  return description?.replace(
+    'A follow-up to a running child joins its current run.',
+    'A follow-up to a running child may join its current run.',
+  );
+}
+
 function updateToolDraft(
   draft: V2ToolDraft,
   id: string,
@@ -744,7 +756,10 @@ export interface V2SessionPromptBridge {
    * `observeContext`) so it is delivered with parts + agent together.
    * The raw admission feed (when wired) still fires immediately, before
    * that deferral. */
-  handlePrompt(event: V2SessionPromptEvent): Promise<void>;
+  handlePrompt(
+    event: V2SessionPromptEvent,
+    checkActive?: () => void,
+  ): Promise<void>;
   /** Early synchronous external-prompt intent observer. Runs on the first line
    *  of the registered `prompt` callback before any permission or profile awaits. */
   observePromptIntent(event: V2SessionPromptEvent): (() => void) | undefined;
@@ -1075,6 +1090,44 @@ function isVisiblePrimary(agent: Record<string, unknown>): boolean {
   );
 }
 
+function nativeAdmissionAgent(listed: unknown, name: unknown) {
+  if (!Array.isArray(listed)) return undefined;
+  const agents = listed.filter(isRecord);
+  return (
+    agents.find((entry) => entry.id === name) ??
+    agents.find((entry) => entry.name === name)
+  );
+}
+
+function nativeResumeModel(
+  session: Record<string, unknown>,
+  agent: Record<string, unknown>,
+) {
+  return session.agent === agent.id
+    ? session.model
+    : (agent.model ?? session.model);
+}
+
+async function resolveNamedResumeModel(
+  domain: V2Context['agent'],
+  name: string,
+  session: Record<string, unknown>,
+) {
+  const response = await withTimeout(
+    Promise.resolve(domain.list?.()),
+    PERMISSION_RULES_OPERATION_TIMEOUT_MS,
+    'Native admission agent lookup timed out',
+  );
+  const listed =
+    isRecord(response) && response.data !== undefined
+      ? response.data
+      : response;
+  const agent = nativeAdmissionAgent(listed, name);
+  if (typeof agent?.id !== 'string' || agent.mode === 'primary') return;
+  const model = readNativeModel(nativeResumeModel(session, agent), true)?.id;
+  if (model) return { agent: agent.id, model };
+}
+
 /** Observe native selection for admission accounting without selecting a model.
  * The official executor still owns overrides, agent changes and validation. */
 export async function resolveNativeAdmissionModel(
@@ -1085,35 +1138,41 @@ export async function resolveNativeAdmissionModel(
 ): Promise<string | undefined> {
   const unwrap = (value: unknown): unknown =>
     isRecord(value) && value.data !== undefined ? value.data : value;
-  const sessionID =
-    typeof input.sessionID === 'string' ? input.sessionID : parentSessionID;
+  const target =
+    typeof input.sessionID === 'string' ? input.sessionID : undefined;
+  const sessionRead = ctx.session
+    .get?.({ sessionID: target ?? parentSessionID })
+    .then(unwrap, (error: unknown) => {
+      if (
+        target &&
+        typeof input.agent === 'string' &&
+        isRecord(error) &&
+        error._tag === 'SessionNotFoundError' &&
+        error.sessionID === target
+      )
+        return;
+      throw error;
+    });
   const [session, listed] = await withTimeout(
-    Promise.all([
-      ctx.session.get?.({ sessionID }).then(unwrap),
-      ctx.agent.list?.().then(unwrap),
-    ]),
+    Promise.all([sessionRead, ctx.agent.list?.().then(unwrap)]),
     PERMISSION_RULES_OPERATION_TIMEOUT_MS,
     'Native admission model lookup timed out',
   );
-  const agent = Array.isArray(listed)
-    ? listed.find(
-        (entry) =>
-          isRecord(entry) &&
-          (entry.id === input.agent || entry.name === input.agent),
-      )
-    : undefined;
+  if (
+    target !== undefined &&
+    (!isRecord(session) ||
+      session.id !== target ||
+      session.parentID !== parentSessionID)
+  )
+    return;
+  const agent = nativeAdmissionAgent(listed, input.agent);
   const current = isRecord(session) ? session.model : undefined;
-  const configured = isRecord(agent) ? agent.model : undefined;
-  const resumed = typeof input.sessionID === 'string';
-  const unchanged =
-    resumed &&
-    isRecord(session) &&
-    isRecord(agent) &&
-    session.agent === agent.id;
-  const selected = unchanged
-    ? current
-    : (configured ?? current ?? (resumed ? undefined : knownParentModel));
-  return readNativeModel(selected, true)?.id;
+  const selected =
+    target !== undefined && isRecord(session) && agent
+      ? nativeResumeModel(session, agent)
+      : (agent?.model ?? current ?? (target ? undefined : knownParentModel));
+  const model = readNativeModel(selected, true);
+  return model?.variant ? `${model.id}#${model.variant}` : model?.id;
 }
 
 /** Registry as finalized by the setup closure's agent transform. */
@@ -1209,6 +1268,7 @@ export interface V2PermissionRulesOptions {
     sessionRules: readonly V2PermissionRule[],
   ): Promise<readonly V2PermissionRule[]>;
   marketplaceAgentNames(): ReadonlySet<string>;
+  allowAdmission?: () => boolean;
 }
 
 const MARKETPLACE_PERMISSION_KEY =
@@ -1334,7 +1394,8 @@ export function createPermissionRulesBridge(
 
   function active(attempt?: { expired: boolean }) {
     if (attempt?.expired) throw new Error('Permission admission expired');
-    if (disposed) throw new Error('permission rules bridge is disposed');
+    if (disposed || options.allowAdmission?.() === false)
+      throw new Error('permission rules bridge is disposed');
   }
   async function update(
     sessionID: string,
@@ -1412,6 +1473,7 @@ export function createPermissionRulesBridge(
     pruneSessionMap(admitted);
   }
   async function ensurePromptPermission(sessionID: string) {
+    active();
     let task = pending.get(sessionID);
     if (!task) {
       if (pending.size >= MAX_PENDING_PERMISSION_UPDATES) {
@@ -1659,7 +1721,7 @@ export function createSessionPromptBridge(
         pendingPrompts.delete(sessionID);
     },
 
-    async handlePrompt(event) {
+    async handlePrompt(event, checkActive) {
       if (!event || typeof event !== 'object') return;
       const sessionID = event.sessionID;
       const messageID = event.messageID;
@@ -1737,6 +1799,7 @@ export function createSessionPromptBridge(
       if (pending) {
         pendingPrompts.delete(sessionID);
         await deliver('prompt-hook', pending.input);
+        checkActive?.();
       }
       if (seenAdmissions.get(sessionID) !== admission) return;
       pendingPrompts.set(sessionID, { input, admission });
@@ -1829,6 +1892,8 @@ export function createSessionPromptBridge(
 export interface V2ToolBridgeEvents {
   beforeBridge: (
     event: Record<string, unknown> & { input: unknown },
+    resumeProof?: ResumeIdentityEvidence,
+    signal?: AbortSignal,
   ) => Promise<void>;
   afterBridge: (
     event: Record<string, unknown> & { result?: unknown },
@@ -1934,11 +1999,15 @@ export function createToolExecuteBridges(
     parentSessionID: string;
     callID: string;
     args: Record<string, unknown>;
+    resumeProof?: ResumeIdentityEvidence;
+    signal?: AbortSignal;
   }) => string | undefined | Promise<string | undefined>,
   resultPaths?: (tool: string, result: unknown) => readonly string[],
 ): V2ToolBridgeEvents {
   const beforeBridge = async (
     event: Record<string, unknown> & { input: unknown },
+    resumeProof?: ResumeIdentityEvidence,
+    signal?: AbortSignal,
   ): Promise<void> => {
     if (!before) return;
     const e = event as unknown as V2ToolBeforeEvent;
@@ -1964,15 +2033,19 @@ export function createToolExecuteBridges(
         parentSessionID: e.sessionID,
         callID: e.id,
         args: argsView,
+        resumeProof,
+        signal,
       });
       if (model && typeof argsView.model !== 'string') argsView.model = model;
     }
+    signal?.throwIfAborted();
     const out: { args: unknown } = { args: argsView };
     // Rethrow: the host must reject a call that a shared tool guard refuses.
     await before(
       { tool: toolNameToV1(e.tool), sessionID: e.sessionID, callID: e.id },
       out,
     );
+    signal?.throwIfAborted();
     // Hooks like apply-patch replace output.args with recovered/normalized
     // arguments; write back (translated back to v2 names for delegation)
     // so v2 executes the repaired input instead of the original.
@@ -2137,6 +2210,12 @@ function assertSupportedV2Host(ctx: V2Context): void {
  * change what any bridge observes.
  */
 export interface V2SetupSeams {
+  /** Drives the existing shutdown timeout in deterministic setup tests. */
+  publicationDrainTimers?: TimerSeam;
+  /** Drives the resume identity deadline in deterministic mock tests. */
+  resumeIdentityTimers?: TimerSeam;
+  /** Drives deferred handoffs with a guarded notifier only in mock tests. */
+  guardedActivationNotice?: NativeActivationOptions['notify'];
   /** Receives the production reader (calling it drives the real cache) and
    * the roster Set the production writer refills in place. */
   agentNameSets?: (state: {
@@ -2150,6 +2229,7 @@ export function createV2Setup(
   seams: V2SetupSeams = {},
 ): (ctx: V2Context) => Promise<V2Cleanup> {
   return async (ctx: V2Context): Promise<V2Cleanup> => {
+    let beginPresetRetirement: (() => void) | undefined;
     let retireSessionPresets: (() => Promise<void>) | undefined;
     initLogger();
     // First logged line: identify the build that produced every following
@@ -2204,6 +2284,8 @@ export function createV2Setup(
     const eventDirectoryScope = createEventDirectoryScope(directory);
     const disposers: Array<() => Promise<void> | void> = [];
     let generationDisposed = false;
+    let publicationOpen = true;
+    let retireNativeAdmission: (() => void) | undefined;
     let stopPermissionPromptAdmission: (() => Promise<void>) | undefined;
     let stopPermissionEventIntake: (() => Promise<void>) | undefined;
     let v1Hooks: Record<string, unknown> | undefined;
@@ -2339,26 +2421,37 @@ export function createV2Setup(
           ? sidebarState.withTuiSnapshotBatch(operation)
           : operation();
       const admissionRecovery = await import('./native-admission-recovery');
+      const eventSource = { directory, workspaceID: ctx.location?.workspaceID };
       const eventHook = v1Hooks.event as
         | ((input: { event: Record<string, unknown> }) => Promise<void>)
         | undefined;
       const refusalRecovery = fallback?.refusalRecovery.bind(fallback);
+      const refusalOutcome = fallback?.pendingRefusalOutcome.bind(fallback);
+      const projectedAdmissionFailures = new WeakSet<Record<string, unknown>>();
       // A moved child can use this location's fallback even if this location
       // has no admission queue. The shared observer calls exactly one live
       // destination resolver before deciding the existing reservation.
       disposers.push(
         admissionRecovery.registerNativeAdmissionRecovery(
-          directory,
-          (raw, sessionID, message) => {
+          eventSource,
+          (raw, sessionID, _message, evidence) => {
             if (generationDisposed || eventDirectoryScope.isForeign(raw))
               return undefined;
             return batchEvent(async () => {
+              const stepRecovery = evidence?.stepID
+                ? refusalOutcome?.(sessionID, evidence.stepID)
+                : undefined;
               if (eventHook) {
-                for (const event of mapV2EventToV1(raw))
-                  await eventHook({ event });
+                // Publish the failed round's lifecycle before fallback can
+                // wake a new round on the independently drained event feed.
+                if (!projectedAdmissionFailures.has(raw)) {
+                  projectedAdmissionFailures.add(raw);
+                  for (const event of mapV2EventToV1(raw).slice(1))
+                    await eventHook({ event });
+                }
               }
-              const recovery = refusalRecovery?.(sessionID);
-              return recovery?.message === message ? recovery.model : undefined;
+              await eventHook?.({ event: raw });
+              return stepRecovery ?? fallback?.pendingExecutionOutcome(raw);
             });
           },
         ),
@@ -2372,7 +2465,18 @@ export function createV2Setup(
         pluginConfig.backgroundJobs?.concurrency,
         { mirror: sidebarEnabled },
       );
-      if (nativeAdmission) disposers.push(() => nativeAdmission.release());
+      if (nativeAdmission) {
+        retireNativeAdmission = nativeAdmission.retire;
+        disposers.push(() => nativeAdmission.release());
+      }
+      const canPublishClaim = () =>
+        publicationOpen && nativeAdmission?.publishingClaim() === true;
+      const canFinishNativeAdmission = () =>
+        !generationDisposed || canPublishClaim();
+      const checkNativeAdmission = () => {
+        if (!canFinishNativeAdmission())
+          throw new Error('Native prompt admission retired');
+      };
       const isPrimarySession = v1Hooks['v2.isPrimarySession'] as
         | ((sessionID: string) => boolean)
         | undefined;
@@ -2761,7 +2865,8 @@ export function createV2Setup(
 
       function checkChildSnapshot() {
         if (permissionSnapshotFailure) throw permissionSnapshotFailure;
-        if (generationDisposed) throw new Error('Permission scope retired');
+        if (!canFinishNativeAdmission())
+          throw new Error('Permission scope retired');
       }
       async function awaitChildSnapshot() {
         if (!permissionSnapshotReady) {
@@ -2930,14 +3035,18 @@ export function createV2Setup(
             | { ok: false; reason: string }
           >)
         | undefined;
-      const refreshProfiles = async (options?: {
-        allowInvalidFallback?: boolean;
-        configSnapshot?: PluginConfigSnapshot;
-      }) => {
+      const refreshProfiles = async (
+        options?: {
+          allowInvalidFallback?: boolean;
+          configSnapshot?: PluginConfigSnapshot;
+        },
+        checkActive?: () => void,
+      ) => {
         const registryAtResolution = finalizedRegistry;
         if (!factoryRefreshProfiles)
           return { ok: false as const, reason: 'Runtime profiles unavailable' };
         const result = await factoryRefreshProfiles(options);
+        checkActive?.();
         if (result.ok) {
           modelCatalogCache.promise = undefined;
           const profiles = reconcileRuntimeProfileOptionKeys(
@@ -2957,6 +3066,8 @@ export function createV2Setup(
       if (presetRoutingEnabled) {
         const { createSessionPresets } = await import('./session-presets');
         const presets = createSessionPresets({
+          allowClaimedPublication: canPublishClaim,
+          resumeIdentityTimers: seams.resumeIdentityTimers,
           storage: ctx.storage,
           session: ctx.session,
           directory,
@@ -2990,8 +3101,16 @@ export function createV2Setup(
           },
         });
         sessionPresets = presets;
-        disposers.push(() => presets.dispose());
-        retireSessionPresets = () => presets.dispose();
+        beginPresetRetirement = presets.beginRetirement;
+        const disposePresets = boundedPermissionStop(
+          () => presets.dispose(),
+          'Session preset shutdown timed out',
+        );
+        retireSessionPresets = () =>
+          disposePresets().catch((error) => {
+            log('[v2] session preset shutdown failed', String(error));
+          });
+        disposers.push(retireSessionPresets);
         const setSessionTeamResolver = v1Hooks['v2.setSessionTeamResolver'] as
           | ((
               resolver: (sessionID: string) => SessionTeamBundle | undefined,
@@ -3065,11 +3184,20 @@ export function createV2Setup(
       // startup's first projection. Resolve that finalized inference baseline
       // once, before the first managed admission (never after root binding).
       let finalizedProfilesRefresh: Promise<void> | undefined;
-      const ensureFinalizedProfiles = async () => {
+      const ensureFinalizedProfiles = async (signal?: AbortSignal) => {
         if (!runtimeProfilesNeeded) return;
         if (profilesRegistry === finalizedRegistry) return;
         finalizedProfilesRefresh ??= (async () => {
-          const result = await refreshProfiles({ allowInvalidFallback: true });
+          const check = () => {
+            signal?.throwIfAborted();
+            checkNativeAdmission();
+          };
+          check();
+          const result = await refreshProfiles(
+            { allowInvalidFallback: true },
+            check,
+          );
+          check();
           if (!result.ok) throw new Error(result.reason);
           registeredProfiles = result.profiles;
           currentProfiles = reconcileRuntimeProfileOptionKeys(
@@ -3120,7 +3248,13 @@ export function createV2Setup(
           }
           if (!disabledTools.has('task_wait')) {
             const { createTaskWaitTool } = await import('../tools/task-wait');
-            Object.assign(tools, createTaskWaitTool(options));
+            Object.assign(
+              tools,
+              createTaskWaitTool({
+                ...options,
+                scheduler: { waitForTasks: nativeAdmission.waitForTasks },
+              }),
+            );
           }
           if (!disabledTools.has('task_dependency_tree')) {
             const { createTaskDependencyTreeTool } = await import(
@@ -3545,6 +3679,7 @@ export function createV2Setup(
           '../utils/model-image-capability'
         );
         sessionProfileBridge = createSessionProfileBridge({
+          checkActive: checkNativeAdmission,
           profiles: () => currentProfiles,
           profilesForSession: async (sessionID) =>
             sessionAdmissionProfiles(
@@ -3573,6 +3708,7 @@ export function createV2Setup(
       if (ctx.session) {
         if (typeof ctx.session.get === 'function') {
           permissionRulesBridge = createPermissionRulesBridge(ctx.session, {
+            allowAdmission: canFinishNativeAdmission,
             permissionForAgent: async (agent, sessionRules) => {
               const registry = finalizedRegistry;
               if (!registry) throw new Error('Agent registry unavailable');
@@ -3611,6 +3747,7 @@ export function createV2Setup(
             : undefined;
           promptBridge = bridge;
           const preparePrompt = async (event: V2SessionPromptEvent) => {
+            checkNativeAdmission();
             if (!permissionSnapshotReady) {
               await withTimeout(
                 permissionSnapshotReadiness,
@@ -3618,6 +3755,7 @@ export function createV2Setup(
                 'Agent permission snapshot readiness timed out',
               );
             }
+            checkNativeAdmission();
             if (permissionSnapshotFailure) {
               if (
                 permissionSnapshotFailure.message.startsWith(
@@ -3634,7 +3772,9 @@ export function createV2Setup(
             if (permissionBridge) {
               await permissionBridge.ensurePromptPermission(event.sessionID);
             }
+            checkNativeAdmission();
             await ensureFinalizedProfiles();
+            checkNativeAdmission();
             const presets = sessionPresets;
             const profiles = sessionProfileBridge;
             if (presets && profiles) {
@@ -3642,6 +3782,7 @@ export function createV2Setup(
               // input's first model request; the event stream is only a
               // prewarm.
               const admission = await presets.ensureAdmission(event.sessionID);
+              checkNativeAdmission();
               const binding =
                 profiles.effectiveBinding(event.sessionID) ?? admission?.record;
               // A resumed, already-profiled child may acquire an explicit
@@ -3662,10 +3803,18 @@ export function createV2Setup(
                   : undefined,
               );
             }
-            await bridge?.handlePrompt(event);
-            nativeAdmission?.capturePrompt(event);
+            checkNativeAdmission();
+            await bridge?.handlePrompt(event, checkNativeAdmission);
+            checkNativeAdmission();
+            admissionRecovery.captureNativeAdmissionPrompt(
+              event,
+              typeof ctx.location?.directory === 'string'
+                ? eventSource
+                : undefined,
+            );
           };
           const promptReg = await ctx.session.hook('prompt', async (event) => {
+            checkNativeAdmission();
             const finishIntent = bridge?.observePromptIntent(event);
             try {
               await preparePrompt(event);
@@ -3912,6 +4061,11 @@ export function createV2Setup(
 
         // ── Tool execute hooks ──
         let requiredToolGuardReady = !enforceNativeChildCeilings;
+        let activationHooksReady = false;
+        let eventObserverLive = false;
+        let forgetFailedCapture:
+          | ((event: Record<string, unknown>) => void)
+          | undefined;
         try {
           const before = v1Hooks['tool.execute.before'] as
             | ((
@@ -3943,10 +4097,42 @@ export function createV2Setup(
             | undefined;
           const prepareCouncil = councilSeats?.prepare;
           const captures = presetRoutingEnabled
-            ? new Map<string, SessionTeamAdmission>()
+            ? new Map<
+                string,
+                { admission: SessionTeamAdmission; messageID?: string }
+              >()
             : undefined;
           const captureKey = (parentID: string, callID: string) =>
             JSON.stringify([parentID, callID]);
+          const hydrateResume = async (
+            call: V2ToolBeforeEvent,
+            signal?: AbortSignal,
+          ) => {
+            const args = subagentArgsToV1(call.input);
+            if (args.subagent_type !== undefined) return;
+            normalizeNewSessionResume(args);
+            const sessionID = args.task_id;
+            if (typeof sessionID !== 'string') return;
+            const target = sessionPresets?.available
+              ? await sessionPresets.readAdmissionIdentity(sessionID, signal)
+              : await withTimeout(
+                  readPermissionSession(ctx.session, sessionID),
+                  PERMISSION_RULES_OPERATION_TIMEOUT_MS,
+                  'Native resume identity lookup timed out',
+                );
+            signal?.throwIfAborted();
+            if (
+              generationDisposed ||
+              target?.parentID !== call.sessionID ||
+              typeof target.agent !== 'string' ||
+              target.agent.trim() === ''
+            )
+              throw new Error('Subagent resume identity changed');
+            const identity = { parentID: call.sessionID, agent: target.agent };
+            args.subagent_type = identity.agent;
+            call.input = v1ArgsToSubagent(args);
+            return { sessionID, identity };
+          };
           let nativePresetWrapperReady = false;
           let councilWrapperReady = false;
           disposers.push(() => {
@@ -3958,7 +4144,7 @@ export function createV2Setup(
             admission: SessionTeamAdmission,
           ) => {
             if (!captures) return;
-            captures.set(key, admission);
+            captures.set(key, { admission });
             // A host refusal or interruption can leave a before-hook capture
             // without execute/after. Never recapture an evicted admission.
             if (captures.size > 1024) {
@@ -3977,7 +4163,7 @@ export function createV2Setup(
               throw new Error(
                 `Subagent team admission capture missing for ${parentID}`,
               );
-            return captured;
+            return captured.admission;
           };
           const resolvePresetRouting = presetRoutingEnabled
             ? (() => {
@@ -3990,40 +4176,42 @@ export function createV2Setup(
                   parentSessionID,
                   callID,
                   args,
+                  resumeProof,
+                  signal,
                 }: {
                   agentType: string;
                   parentSessionID: string;
                   callID: string;
                   args: Record<string, unknown>;
+                  resumeProof?: ResumeIdentityEvidence;
+                  signal?: AbortSignal;
                 }) => {
                   const key = captureKey(parentSessionID, callID);
                   const explicitModel = typeof args.model === 'string';
                   const resume = typeof args.task_id === 'string';
-                  // A resume may omit the agent. Reuse the validated host
-                  // identity before classifying its owner; named native
-                  // targets keep the no-read passthrough below.
-                  if (!agentType && typeof args.task_id === 'string') {
-                    const target = await presets.ensureAdmission(
-                      args.task_id,
-                      undefined,
-                      undefined,
-                      parentSessionID,
-                    );
-                    agentType = target?.identity.agent ?? '';
-                  }
                   // Legacy configuration aliases do not own native agents.
                   // Even passthrough calls need a handoff to the wrapper.
                   if (!pluginAgents.has(agentType)) {
                     if (nativePresetWrapperReady)
-                      rememberCapture(key, { bundle: null, explicitModel });
+                      rememberCapture(key, {
+                        bundle: null,
+                        explicitModel,
+                        resumeProof,
+                      });
                     return;
                   }
                   if (presets.available && !nativePresetWrapperReady)
                     throw new Error(
                       'Native subagent session preset wrapper unavailable',
                     );
-                  await ensureFinalizedProfiles();
-                  const binding = await presets.ensure(parentSessionID);
+                  await ensureFinalizedProfiles(signal);
+                  signal?.throwIfAborted();
+                  const parent = signal
+                    ? await presets.readResumeParent(parentSessionID, signal)
+                    : undefined;
+                  const binding = signal
+                    ? parent?.binding
+                    : await presets.ensure(parentSessionID);
                   // A child's independent Apply wins over its in-flight
                   // execution.
                   const bundle =
@@ -4035,9 +4223,9 @@ export function createV2Setup(
                     | { providerID: string; id: string; variant?: string }
                     | undefined;
                   if (bundle?.inheritance[agentType]) {
-                    const response = await ctx.session.get?.({
-                      sessionID: parentSessionID,
-                    });
+                    const response = signal
+                      ? parent?.info
+                      : await ctx.session.get?.({ sessionID: parentSessionID });
                     const info =
                       isRecord(response) && isRecord(response.data)
                         ? response.data
@@ -4097,9 +4285,11 @@ export function createV2Setup(
                       if (!model && isAvailable) preserveNativeModel = true;
                     }
                   }
+                  signal?.throwIfAborted();
                   rememberCapture(key, {
                     bundle,
                     explicitModel,
+                    resumeProof,
                     ...((comparedModel ?? model)
                       ? { model: comparedModel ?? model }
                       : {}),
@@ -4123,63 +4313,241 @@ export function createV2Setup(
             (tool, result) =>
               resolveV2TouchedFilePaths(tool, result, ctx.location?.directory),
           );
-          if (before || councilSeats || enforceNativeChildCeilings) {
-            const reg = await ctx.tool.hook('execute.before', async (event) => {
-              try {
-                if (enforceNativeChildCeilings) await enforceChildTool(event);
+          // Pinned OpenCode synthetic delivery cannot guard a wake against
+          // Stop at commit time. Keep the original tool call waiting instead.
+          const notifyActivation = seams.guardedActivationNotice;
+          const mandatoryBefore =
+            enforceNativeChildCeilings || Boolean(councilSeats);
+          const registerToolHook = async (
+            name: 'execute.before' | 'execute.after',
+            callback: Parameters<V2Context['tool']['hook']>[1],
+            required = false,
+          ): Promise<boolean> => {
+            let active = false;
+            try {
+              const reg = await ctx.tool?.hook?.(name, async (event) => {
                 if (
-                  event.tool === DELEGATION_TOOL_V2 &&
-                  isRecord(event.input) &&
-                  typeof event.input.agent === 'string' &&
-                  councilSeats?.isCouncilAgent(event.input.agent) &&
-                  !councilWrapperReady
-                ) {
-                  throw new Error('Native Council seat wrapper unavailable');
-                }
-                await bridges.beforeBridge(event as never);
-              } catch (err) {
-                captures?.delete(captureKey(event.sessionID, event.id));
-                log('[v2] tool.execute.before rejected call', String(err));
-                throw err; // v2 refuses the call (see createToolExecuteBridges)
-              }
-            });
-            if (
-              enforceNativeChildCeilings &&
-              typeof reg?.dispose !== 'function'
-            ) {
-              throw new Error('Native tool hook did not return a registration');
+                  name === 'execute.before' &&
+                  generationDisposed &&
+                  isRecord(event) &&
+                  event.tool === DELEGATION_TOOL_V2
+                )
+                  throw new Error('Native tool admission retired');
+                if (active) await callback(event);
+                else if (required && !generationDisposed)
+                  throw new Error('Required native tool guard is not active');
+              });
+              if (typeof reg?.dispose !== 'function')
+                throw new Error(
+                  'Native tool hook did not return a registration',
+                );
+              active = true;
+              disposers.push(() => {
+                active = false;
+                return reg.dispose();
+              });
+              return true;
+            } catch (err) {
+              if (required) throw err;
+              log('[v2] optional tool hook unavailable', {
+                name,
+                error: String(err),
+              });
+              return false;
             }
-            requiredToolGuardReady = true;
-            disposers.push(() => reg.dispose());
-          }
-          // Before owns the admission captures; after must still run its
-          // cleanup when the plugin factory has no post-tool consumers. Without
-          // captures (`off`) an empty after hook would be pure overhead.
-          if (after || (before && captures)) {
-            const reg = await ctx.tool.hook('execute.after', async (event) => {
+          };
+          const beforeReady =
+            Boolean(
+              before || mandatoryBefore || nativeAdmission || notifyActivation,
+            ) &&
+            (await registerToolHook(
+              'execute.before',
+              async (event) => {
+                const call = event as V2ToolBeforeEvent;
+                let hydrated = false;
+                try {
+                  if (
+                    activationHooksReady &&
+                    nativeAdmission &&
+                    call.tool === DELEGATION_TOOL_V2
+                  ) {
+                    const input = nativeAdmission.prepareActivation(
+                      call.input,
+                      call.sessionID,
+                      call.agent,
+                      call,
+                    );
+                    hydrated = input !== call.input;
+                    call.input = input;
+                  }
+                  const route = async (signal?: AbortSignal) => {
+                    if (enforceNativeChildCeilings)
+                      await enforceChildTool(call);
+                    signal?.throwIfAborted();
+                    const resumeProof =
+                      call.tool === DELEGATION_TOOL_V2 &&
+                      (nativeAdmission || sessionPresets?.available)
+                        ? await hydrateResume(call, signal)
+                        : undefined;
+                    if (
+                      call.tool === DELEGATION_TOOL_V2 &&
+                      isRecord(call.input) &&
+                      typeof call.input.agent === 'string' &&
+                      councilSeats?.isCouncilAgent(call.input.agent) &&
+                      !councilWrapperReady
+                    ) {
+                      throw new Error(
+                        'Native Council seat wrapper unavailable',
+                      );
+                    }
+                    await bridges.beforeBridge(
+                      call as never,
+                      resumeProof,
+                      signal,
+                    );
+                    signal?.throwIfAborted();
+                    const capture = captures?.get(
+                      captureKey(call.sessionID, call.id),
+                    );
+                    if (capture) capture.messageID = call.messageID;
+                    if (resumeProof) {
+                      const args = call.input;
+                      if (
+                        !isRecord(args) ||
+                        args.sessionID !== resumeProof.sessionID ||
+                        args.agent !== resumeProof.identity.agent
+                      )
+                        throw new Error('Subagent resume identity changed');
+                      if (!capture) {
+                        if (!nativeAdmission)
+                          throw new Error(
+                            'Native subagent session preset wrapper unavailable',
+                          );
+                        // The in-process Standard decoder sees this exact payload.
+                        // Without its proof, the required agent is absent.
+                        const { agent: _, ...remaining } = args;
+                        call.input = {
+                          ...remaining,
+                          [implicitResumeIdentity]: resumeProof,
+                        };
+                      }
+                    }
+                  };
+                  // The pinned before-hook event has no caller AbortSignal.
+                  if (
+                    sessionPresets?.available &&
+                    call.tool === DELEGATION_TOOL_V2 &&
+                    isRecord(call.input) &&
+                    call.input.agent === undefined &&
+                    typeof call.input.sessionID === 'string'
+                  )
+                    await sessionPresets.boundedResumeRead(route);
+                  else await route();
+                } catch (err) {
+                  if (hydrated) nativeAdmission?.refuseActivation(call);
+                  captures?.delete(captureKey(call.sessionID, call.id));
+                  log('[v2] tool.execute.before rejected call', String(err));
+                  throw err;
+                }
+              },
+              mandatoryBefore,
+            ));
+          requiredToolGuardReady = !mandatoryBefore || beforeReady;
+          // Preserve preset captures if before works even when after is absent.
+          // An activation must also observe host validation and wrapper refusals.
+          const afterReady =
+            Boolean(
+              after ||
+                (beforeReady &&
+                  (captures || nativeAdmission || notifyActivation)),
+            ) &&
+            (await registerToolHook('execute.after', async (event) => {
+              const call = event as V2ToolAfterEvent;
+              if (
+                activationHooksReady &&
+                call.tool === DELEGATION_TOOL_V2 &&
+                call.status === 'error'
+              ) {
+                nativeAdmission?.refuseActivation(call);
+              }
               try {
-                await bridges.afterBridge(event as never);
+                await bridges.afterBridge(call as never);
               } catch (err) {
                 log('[v2] tool.execute.after bridge failed', String(err));
               } finally {
-                captures?.delete(captureKey(event.sessionID, event.id));
+                captures?.delete(captureKey(call.sessionID, call.id));
               }
-            });
-            disposers.push(() => reg.dispose());
+            }));
+          if (captures && beforeReady && !afterReady) {
+            forgetFailedCapture = ({ type, data, durable }) => {
+              if (
+                type !== 'session.tool.failed' ||
+                !isRecord(data) ||
+                !isRecord(durable) ||
+                typeof data.sessionID !== 'string' ||
+                durable.aggregateID !== data.sessionID ||
+                typeof data.id !== 'string' ||
+                typeof data.assistantMessageID !== 'string'
+              )
+                return;
+              const key = captureKey(data.sessionID, data.id);
+              if (captures.get(key)?.messageID === data.assistantMessageID)
+                captures.delete(key);
+            };
           }
-          // The admission layer waits before the official executor runs. The
-          // preset wrapper goes outside it so each captured team is consumed
+          activationHooksReady = Boolean(
+            notifyActivation && beforeReady && afterReady,
+          );
+          const publicationOwnedByPresetWrapper = Boolean(
+            beforeReady && before && sessionPresets?.available,
+          );
+          // The admission layer reserves capacity before native dispatch.
+          // The preset wrapper goes outside it so each captured team is consumed
           // before queueing, and accounting sees the already-routed model.
+          const admissionExecutors = new WeakSet<object>();
           if (nativeAdmission && admissionModule) {
-            const wrapped = new WeakSet<object>();
             const registration = await ctx.tool.transform((draft) => {
               updateToolDraft(draft, DELEGATION_TOOL_V2, (tool) => {
-                if (!tool.execute || wrapped.has(tool.execute)) return {};
+                if (!tool.execute || admissionExecutors.has(tool.execute))
+                  return {};
+                let output: unknown;
+                if (
+                  activationHooksReady &&
+                  notifyActivation &&
+                  tool.output !== undefined
+                ) {
+                  try {
+                    output = admissionModule.extendNativeSubagentOutput(
+                      tool.output,
+                    );
+                  } catch (error) {
+                    log(
+                      '[v2] native subagent output projection unavailable',
+                      String(error),
+                    );
+                  }
+                }
+                const activation =
+                  notifyActivation && output !== undefined
+                    ? {
+                        notify: notifyActivation,
+                        isAvailable: () => eventObserverLive,
+                        shouldDefer: (agent: string | undefined) =>
+                          Boolean(
+                            agent && !councilSeats?.isCouncilAgent(agent),
+                          ),
+                      }
+                    : undefined;
                 const input = admissionModule.extendNativeSubagentInput(
                   tool.input,
+                  Boolean(activation),
+                  beforeReady && typeof ctx.session.get === 'function',
                 );
-                const execute = nativeAdmission.wrap(tool.execute, {
+                let execute = nativeAdmission.wrap(tool.execute, {
                   session: ctx.session,
+                  scope: eventSource,
+                  activation,
+                  requireObserverForWait: true,
                   resolveModel: (args, parentID) =>
                     resolveNativeAdmissionModel(
                       ctx,
@@ -4187,19 +4555,47 @@ export function createV2Setup(
                       parentID,
                       promptBridge?.modelForSession(parentID),
                     ),
+                  resolveResumeModel: (agent, session) =>
+                    resolveNamedResumeModel(ctx.agent, agent, session),
                 });
-                wrapped.add(execute);
-                return { input, execute };
+                // Activated native prompts need the same hold without presets.
+                // Managed presets place it outside their publication work.
+                if (activation && !publicationOwnedByPresetWrapper)
+                  execute = nativeAdmission.wrapPresetPublication(execute);
+                admissionExecutors.add(execute);
+                const description = qualifyNativeFollowup(tool.description);
+                if (!activation)
+                  return {
+                    input,
+                    execute,
+                    description: description?.replace(
+                      'the call returns immediately with a sessionID',
+                      'the call may wait for admission before returning a sessionID',
+                    ),
+                  };
+                const queuedDescription = description?.replace(
+                  'the call returns immediately with a sessionID',
+                  'an admitted call returns a sessionID',
+                );
+                return {
+                  input,
+                  execute,
+                  output,
+                  description: `${queuedDescription ?? ''}\nIf queued, acknowledge it and end your response. Do not wait, poll, or resubmit. On a ready notice, activate only if still authorized, using only its exact activate_admission_id token.`,
+                };
               });
             });
             disposers.push(() => registration.dispose());
           }
           // The preset wrapper consumes admission before Council's native join;
           // no call capture is retained while the discussion is still running.
-          if ((before && presetRoutingEnabled) || prepareCouncil) {
+          if (
+            (beforeReady && before && presetRoutingEnabled) ||
+            prepareCouncil
+          ) {
             try {
               const wrapSessionPresetSubagent =
-                before && presetRoutingEnabled
+                beforeReady && before && presetRoutingEnabled
                   ? (await import('./session-presets'))
                       .wrapSessionPresetSubagent
                   : undefined;
@@ -4223,7 +4619,7 @@ export function createV2Setup(
                       return;
                     }
                     let execute = tool.execute;
-                    if (prepareCouncil) {
+                    if (prepareCouncil && !wrapSessionPresetSubagent) {
                       execute = wrapCouncilSubagent({
                         execute,
                         prepare: prepareCouncil,
@@ -4234,6 +4630,8 @@ export function createV2Setup(
                     if (wrapSessionPresetSubagent && presets && profiles) {
                       execute = wrapSessionPresetSubagent({
                         execute,
+                        prepare: prepareCouncil,
+                        queueChecksIdentity: admissionExecutors.has(execute),
                         presets,
                         capture: captureTeam,
                         effectiveBinding: profiles.effectiveBinding,
@@ -4251,6 +4649,25 @@ export function createV2Setup(
                             record,
                           ),
                       });
+                      if (nativeAdmission && publicationOwnedByPresetWrapper)
+                        execute =
+                          nativeAdmission.wrapPresetPublication(execute);
+                      if (
+                        !nativeAdmission &&
+                        presets.available &&
+                        typeof ctx.session.get === 'function' &&
+                        tool.input !== undefined
+                      ) {
+                        const input = projectPresetResumeInput(tool.input);
+                        if (
+                          input !== tool.input &&
+                          tool.description !== undefined
+                        )
+                          tool.description = qualifyNativeFollowup(
+                            tool.description,
+                          );
+                        tool.input = input;
+                      }
                       nativePresetWrapperReady = true;
                     }
                     wrapped.add(execute);
@@ -4271,8 +4688,8 @@ export function createV2Setup(
             }
           }
           log('[v2] tool hooks registered', {
-            before: !!before || enforceNativeChildCeilings,
-            after: !!after,
+            before: beforeReady,
+            after: afterReady,
           });
         } catch (err) {
           log('[v2] tool.hook registration failed', String(err));
@@ -4286,11 +4703,17 @@ export function createV2Setup(
 
         // ── Event stream ──
         try {
+          const tracksNativeAdmission =
+            nativeAdmission !== undefined ||
+            featureGates.backgroundJobsMode === 'native';
           if (
             eventHook ||
             interviewBridge ||
             nativeAdmission ||
-            skillCommands
+            forgetFailedCapture ||
+            skillCommands ||
+            sessionPresets ||
+            tracksNativeAdmission
           ) {
             const eventTypes = buildV2EventSubscriptionTypes({
               sidebar: sidebarEnabled,
@@ -4303,29 +4726,53 @@ export function createV2Setup(
               interview: interviewEnabled,
               skills: skillCommands !== undefined,
               queue: nativeAdmission !== undefined,
+              trackedQueue: featureGates.backgroundJobsMode === 'native',
+              toolFailures:
+                activationHooksReady || forgetFailedCapture !== undefined,
             });
             const iter = ctx.event.subscribe({ types: eventTypes });
             const eventIterator = iter[Symbol.asyncIterator]();
+            // A pending first read can cover synchronous work, but is not a
+            // connected handshake and cannot enable guarded notices.
+            const closeObservation = tracksNativeAdmission
+              ? admissionRecovery.openNativeAdmissionObserver(eventSource)
+              : undefined;
             let eventStopped = false;
             void (async () => {
               try {
                 while (!eventStopped) {
                   const next = await eventIterator.next();
-                  if (next.done) break;
+                  if (eventStopped || next.done) break;
                   const rawType =
                     typeof next.value?.type === 'string' ? next.value.type : '';
-                  // Only exact tracked children can affect this queue. Observe
-                  // their native events across moves without widening the
-                  // location boundary for any other plugin subsystem.
-                  const queueHandledFailure =
-                    nativeAdmission?.observeEvent(next.value) === true ||
-                    admissionRecovery.observeTrackedAdmissionFailure(
+                  if (rawType && !generationDisposed) eventObserverLive = true;
+                  // A preset-only, mode-off stream sees identity events but
+                  // is not a witness for queue receipts or census coverage.
+                  if (
+                    !tracksNativeAdmission &&
+                    sessionPresets &&
+                    rawType === 'session.agent.selected' &&
+                    !generationDisposed
+                  )
+                    admissionRecovery.observeResumeSelection(next.value);
+                  // Only exact tracked children can affect this queue. See
+                  // moves without widening any other subsystem's scope.
+                  const queueHandledFailure = nativeAdmission
+                    ? nativeAdmission.observeEvent(next.value, eventSource)
+                    : tracksNativeAdmission &&
+                      admissionRecovery.observeTrackedAdmissionEvent(
+                        next.value,
+                        eventSource,
+                      );
+                  const recoveryDispatched =
+                    admissionRecovery.wasTrackedAdmissionFailureDispatched(
                       next.value,
                     );
                   eventDirectoryScope.note(next.value);
                   if (eventDirectoryScope.isForeign(next.value)) {
                     continue;
                   }
+                  forgetFailedCapture?.(next.value);
                   try {
                     if (isV2InboxEvent(rawType)) {
                       const cancelled = await fallback?.handleEvent(next.value);
@@ -4374,13 +4821,19 @@ export function createV2Setup(
                             });
                       }
                       try {
-                        if (eventHook && !queueHandledFailure) {
+                        if (eventHook && !recoveryDispatched) {
                           const mapped = mapV2EventToV1(next.value);
+                          // Tracked failures reserve raw fallback for the
+                          // evidence owner, not the error/idle projections.
+                          if (queueHandledFailure)
+                            projectedAdmissionFailures.add(next.value);
                           // Deletion has one consumer-facing identity: use the
                           // projection when present, otherwise the raw event.
                           for (const ev of rawType === 'session.deleted'
                             ? mapped.slice(-1)
-                            : mapped) {
+                            : queueHandledFailure
+                              ? mapped.slice(1)
+                              : mapped) {
                             await eventHook({ event: ev });
                           }
                         }
@@ -4394,16 +4847,22 @@ export function createV2Setup(
                 }
               } catch (err) {
                 log('[v2] event stream ended', String(err));
+              } finally {
+                eventObserverLive = false;
+                closeObservation?.();
+                nativeAdmission?.invalidate();
               }
             })();
             stopPermissionEventIntake = boundedPermissionStop(async () => {
               eventStopped = true;
+              closeObservation?.();
               await eventIterator.return?.();
             }, 'Permission event intake stop timed out');
             disposers.push(stopPermissionEventIntake);
             log('[v2] event stream subscribed');
           }
         } catch (err) {
+          nativeAdmission?.invalidate();
           log('[v2] event.subscribe failed', String(err));
         }
       } else {
@@ -4428,8 +4887,29 @@ export function createV2Setup(
 
       return async () => {
         log('[v2] dispose invoked');
-        skillCommands?.stop();
         generationDisposed = true;
+        retireNativeAdmission?.();
+        skillCommands?.stop();
+        beginPresetRetirement?.();
+        // Preserve the prompt and preset barriers for already claimed calls,
+        // not the duration of the child execution or a stalled host RPC.
+        const publicationDrain = nativeAdmission?.drainClaimedPublications();
+        if (publicationDrain) {
+          try {
+            await withTimeout(
+              publicationDrain,
+              PERMISSION_RULES_OPERATION_TIMEOUT_MS,
+              'Claimed subagent publication drain timed out',
+              seams.publicationDrainTimers,
+            );
+          } catch (error) {
+            log(
+              '[v2] claimed subagent publication drain failed',
+              String(error),
+            );
+          }
+        }
+        publicationOpen = false;
         const presetDrain = retireSessionPresets?.();
         eventDirectoryScope.release();
         registryBridge?.retire();
@@ -4438,7 +4918,11 @@ export function createV2Setup(
         // adapter does not forward AbortSignal; a timed-out host update may
         // still commit remotely later, but it cannot mark this generation
         // successful locally.
-        const permissionDrain = permissionRulesBridge?.dispose();
+        const permissionDrain = permissionRulesBridge
+          ?.dispose()
+          .catch((error) => {
+            log('[v2] permission bridge shutdown failed', String(error));
+          });
         for (const stop of [
           stopPermissionPromptAdmission,
           stopPermissionEventIntake,
@@ -4477,8 +4961,11 @@ export function createV2Setup(
         }
       };
     } catch (err) {
-      skillCommands?.stop();
       generationDisposed = true;
+      publicationOpen = false;
+      retireNativeAdmission?.();
+      skillCommands?.stop();
+      beginPresetRetirement?.();
       // The abort path never reaches the returned cleanup, so release the
       // scope claim here: a leaked live-directory entry would keep other
       // instances from ever reclaiming this location and would block the

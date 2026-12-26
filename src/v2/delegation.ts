@@ -1,8 +1,89 @@
 /** Normalize native v2 delegation for shared tool guards and inference policy.
  * The host remains the sole owner of child jobs and completion delivery. */
 
+import { JsonSchema, Schema, SchemaRepresentation } from 'effect';
+import { isRecord } from '../utils/guards';
+
+/** Keep the host's parser independent of the model-facing projection. */
+export function nativeSchemaProjection(input: unknown) {
+  const native = Schema.isSchema(input) ? input : undefined;
+  const source = native
+    ? Schema.toJsonSchemaDocument(native, {
+        onExcessProperty: 'error',
+        referencePolicy: () => undefined,
+      }).schema
+    : input;
+  if (!isRecord(source) || source.type !== 'object') {
+    throw new Error('OpenCode subagent schema is not an object');
+  }
+  const decode = native
+    ? (value: unknown) => native.make(value as never)
+    : Schema.decodeUnknownSync(
+        Schema.make<Schema.Codec<unknown>>(
+          SchemaRepresentation.fromJsonSchemaDocument(
+            JsonSchema.fromSchemaDraft2020_12(source),
+            { patterns: 'apply' },
+          ).ast,
+        ),
+      );
+  return { source, decode };
+}
+
+export function projectImplicitResumeSchema(source: Record<string, unknown>) {
+  if (
+    !isRecord(source.properties) ||
+    !Object.hasOwn(source.properties, 'sessionID') ||
+    !Array.isArray(source.required) ||
+    !source.required.includes('agent') ||
+    source.anyOf !== undefined
+  )
+    return source;
+  return {
+    ...source,
+    required: source.required.filter((name) => name !== 'agent'),
+    anyOf: [{ required: ['agent'] }, { required: ['sessionID'] }],
+  };
+}
+
+export function projectPresetResumeInput(input: unknown): unknown {
+  const { source, decode } = nativeSchemaProjection(input);
+  const json = projectImplicitResumeSchema(source);
+  if (json === source) return input;
+  return {
+    '~standard': {
+      version: 1,
+      vendor: 'oh-my-opencode-slim',
+      validate(value: unknown) {
+        try {
+          return { value: decode(value) };
+        } catch (error) {
+          return {
+            issues: [
+              {
+                message: error instanceof Error ? error.message : String(error),
+              },
+            ],
+          };
+        }
+      },
+      jsonSchema: { input: () => json, output: () => json },
+    },
+  };
+}
 export const DELEGATION_TOOL_V2 = 'subagent';
 const DELEGATION_TOOL_V1 = 'task';
+
+/** Host identity already read by the preset wrapper, never tool input. */
+export const resumeIdentityEvidence = Symbol('resumeIdentityEvidence');
+/** Internal handoff for an agent inferred by the before hook. */
+export const implicitResumeIdentity = Symbol('implicitResumeIdentity');
+export type ResumeIdentityEvidence = {
+  readonly sessionID: string;
+  readonly identity: {
+    readonly parentID?: string;
+    readonly agent?: string;
+  } | null;
+};
 
 /** v2 `subagent` tool name → the `task` name the v1 pipeline expects;
  * every other name is returned unchanged. */

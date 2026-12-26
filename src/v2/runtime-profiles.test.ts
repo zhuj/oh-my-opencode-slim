@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { createTimerHarness } from '../utils/test-timers';
 import { sessionPresetRpc } from './preset-rpc';
 import {
   applyRuntimeProfileOptions,
@@ -145,13 +146,16 @@ describe('durable session team presets', () => {
         agent: 'explorer',
       }),
     };
-    const create = () =>
+    const create = (
+      resumeIdentityTimers?: ReturnType<typeof createTimerHarness>,
+    ) =>
       createSessionPresets({
         storage,
         session: session as never,
         directory: '/project',
         current: () => current,
         named: async (name) => bundle(name),
+        resumeIdentityTimers,
       });
     return {
       create,
@@ -159,6 +163,7 @@ describe('durable session team presets', () => {
       values,
       parents,
       order,
+      session,
       storage,
       setCurrent: (name: string) => {
         current = bundle(name);
@@ -639,6 +644,141 @@ describe('durable session team presets', () => {
     expect(legacyEvent.options).toEqual({ temperature: 0.1, reasoning: 'A' });
     await presets.dispose();
   });
+
+  test.each(['agent', 'owner', 'Council preparation'] as const)(
+    'R2: managed implicit resume rechecks identity after %s race',
+    async (changed) => {
+      const f = fixture();
+      f.parents.set('child', 'root');
+      const get = f.session.get;
+      let switched = false;
+      f.session.get = async (input) => {
+        const value = await get(input);
+        if (!switched || input.sessionID !== 'child') return value;
+        return changed === 'agent'
+          ? { ...value, agent: 'other' }
+          : { ...value, parentID: 'other' };
+      };
+      const presets = f.create();
+      await presets.bindChild('child', 'root', f.bundle('A'));
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<string>();
+      let launches = 0;
+      let adoptions = 0;
+      const execute = wrapSessionPresetSubagent({
+        presets,
+        prepare:
+          changed === 'Council preparation'
+            ? async (input) => {
+                entered.resolve();
+                await release.promise;
+                return input;
+              }
+            : undefined,
+        capture: async () => ({
+          bundle: f.bundle('B'),
+          explicitModel: false,
+          resumeProof: {
+            sessionID: 'child',
+            identity: { parentID: 'root', agent: 'explorer' },
+          },
+          resolveResumeModel: () => {
+            if (changed === 'Council preparation')
+              return Promise.resolve('test/B');
+            entered.resolve();
+            return release.promise;
+          },
+        }),
+        replaceProfile: async () => {
+          adoptions++;
+          return () => {};
+        },
+        execute: async () => {
+          launches++;
+        },
+      });
+      const previous = f.values.get('session-preset/v1/child');
+      const attempt = execute(
+        { agent: 'explorer', sessionID: 'child' },
+        {
+          sessionID: 'root',
+          id: 'call',
+          signal: new AbortController().signal,
+          progress: async () => {},
+        },
+      );
+      await entered.promise;
+      switched = true;
+      release.resolve('test/B');
+      await expect(attempt).rejects.toThrow('Subagent resume identity changed');
+      expect(launches).toBe(0);
+      expect(adoptions).toBe(0);
+      expect(f.values.get('session-preset/v1/child')).toBe(previous);
+      await presets.dispose();
+    },
+  );
+
+  test.each(['deadline', 'abort'] as const)(
+    'F7: bounded final preset identity read (%s)',
+    async (kind) => {
+      const f = fixture();
+      f.parents.set('child', 'root');
+      const timers = createTimerHarness();
+      const presets = f.create(timers);
+      await presets.bindChild('child', 'root', f.bundle('A'));
+      const stalled = Promise.withResolvers<never>();
+      const entered = Promise.withResolvers<void>();
+      const controller = new AbortController();
+      let launches = 0;
+      const execute = wrapSessionPresetSubagent({
+        presets,
+        capture: async () => ({
+          bundle: f.bundle('B'),
+          explicitModel: false,
+          resumeProof: {
+            sessionID: 'child',
+            identity: { parentID: 'root', agent: 'explorer' },
+          },
+        }),
+        prepare: async (input) => {
+          f.session.get = async () => {
+            entered.resolve();
+            return stalled.promise;
+          };
+          return input;
+        },
+        execute: async () => {
+          launches++;
+        },
+      });
+      try {
+        const call = execute(
+          { sessionID: 'child', agent: 'explorer' },
+          {
+            sessionID: 'root',
+            id: 'resume',
+            signal: controller.signal,
+            progress: async () => {},
+          },
+        );
+        const outcome = call.then(
+          () => 'launched',
+          (error: unknown) => String(error),
+        );
+        await entered.promise;
+        if (kind === 'abort') controller.abort(new Error('Caller aborted'));
+        else await timers.advance(5_000);
+        expect(
+          await Promise.race([outcome, timers.tick().then(() => 'waiting')]),
+        ).toMatch(kind === 'deadline' ? /timed out/i : /Caller aborted/);
+        expect(launches).toBe(0);
+        expect(timers.pending()).toBe(0);
+      } finally {
+        stalled.reject(new Error('Test cleanup'));
+        await presets.dispose();
+      }
+    },
+  );
 
   test('storage failure, cancellation and retired generation cannot pass the native progress prompt barrier', async () => {
     for (const failure of ['storage', 'cancel', 'retired']) {
