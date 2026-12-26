@@ -21,6 +21,12 @@ const CONFIG = {
   modelConcurrency: { 'openai/special': 2 },
 } satisfies BackgroundTaskConcurrencyConfig;
 
+const NESTED_RESUME_CONFIG = {
+  defaultConcurrency: 1,
+  providerConcurrency: { anthropic: 1 },
+  modelConcurrency: { 'openai/special': 1, 'openai/second': 1 },
+} satisfies BackgroundTaskConcurrencyConfig;
+
 const FIXED_NOW = 1_700_000_000_000;
 const MISSING_PARENT = 'parent-missing';
 
@@ -392,6 +398,779 @@ describe('BackgroundTaskConcurrency management', () => {
     expect(cleared).toEqual([queued.id, postponed.id]);
     expect(other.snapshot().state).toBe('queued');
     expect(scheduler.snapshot()).toEqual({ active: 1, queued: 1 });
+  });
+
+  test('admission re-review clears mixed ready and synchronous admissions before pumping', async () => {
+    const scheduler = new BackgroundTaskConcurrency(CONFIG);
+    try {
+      const occupying = scheduler.acquire({ parentSessionID: 'foreign' });
+      occupying.bind('owner');
+      const running = scheduler.acquire({
+        parentSessionID: 'owner',
+        shareCapacity: true,
+      });
+      running.bind('child-running');
+      scheduler.pauseAdmissions('owner');
+      const claimed = scheduler.acquire({
+        parentSessionID: 'owner',
+        shareCapacity: true,
+      });
+      expect(
+        claimed.deferActivation(() => {
+          throw new Error('Claim revoked');
+        }),
+      ).toBe(true);
+      scheduler.resumeAdmissions('owner');
+      expect(claimed.claimActivation()).toBe(true);
+      const ready = scheduler.acquire({
+        id: 'ready',
+        parentSessionID: 'owner',
+      });
+      const revoked: string[] = [];
+      expect(ready.deferActivation((state) => revoked.push(state))).toBe(true);
+      const sync = scheduler.acquire({ parentSessionID: 'owner' });
+      const descendant = scheduler.acquire({
+        parentSessionID: 'owner',
+        dependsOn: ['ready'],
+      });
+      const foreign = scheduler.acquire({ parentSessionID: 'foreign' });
+      const syncOutcome = sync.ready.then(
+        () => 'started',
+        () => 'cancelled',
+      );
+      void descendant.ready.catch(() => undefined);
+      occupying.release();
+      await ready.ready;
+      expect(scheduler.isActivationPending(ready.id)).toBe(true);
+
+      expect(scheduler.clearQueued('owner')).toEqual([
+        ready.id,
+        sync.id,
+        descendant.id,
+      ]);
+      expect(await syncOutcome).toBe('cancelled');
+      expect(revoked).toEqual(['cancelled']);
+      expect(descendant.snapshot().state).toBe('cancelled');
+      expect(running.snapshot().state).toBe('running');
+      expect(claimed.snapshot().state).toBe('starting');
+      await foreign.ready;
+      expect(foreign.snapshot().state).toBe('starting');
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('nested capacity waits for a slot when the parent ends before promotion', async () => {
+    const scheduler = new BackgroundTaskConcurrency(CONFIG);
+    try {
+      const parent = scheduler.acquire({ parentSessionID: 'root' });
+      parent.bind('owner');
+      const prerequisite = scheduler.acquire({
+        id: 'first',
+        parentSessionID: 'owner',
+        shareCapacity: true,
+      });
+      expect(prerequisite.snapshot().state).toBe('starting');
+      prerequisite.bind('prerequisite');
+      scheduler.pauseAdmissions('owner');
+      const nested = scheduler.acquire({
+        parentSessionID: 'owner',
+        dependsOn: ['first'],
+        shareCapacity: true,
+      });
+      expect(nested.deferActivation(() => {})).toBe(true);
+      const occupying = scheduler.acquire({ parentSessionID: 'foreign' });
+
+      parent.settle('completed');
+      await occupying.ready;
+      occupying.bind('occupying');
+      prerequisite.settle('completed');
+      expect(nested.snapshot().state).toBe('queued');
+      scheduler.resumeAdmissions('owner');
+
+      expect(nested.snapshot().state).toBe('queued');
+      expect(scheduler.waitsOnBoundTask(nested.id)).toBe(true);
+      expect(scheduler.snapshot()).toEqual({ active: 1, queued: 1 });
+      occupying.release();
+      expect(nested.snapshot().state).toBe('starting');
+      expect(nested.claimActivation()).toBe(true);
+      const following = scheduler.acquire({ parentSessionID: 'foreign' });
+      expect(following.snapshot().state).toBe('queued');
+      nested.release();
+      expect(following.snapshot().state).toBe('starting');
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('nested capacity revokes a ready claim when its backing slot is gone and occupied', async () => {
+    const scheduler = new BackgroundTaskConcurrency(CONFIG);
+    try {
+      const parent = scheduler.acquire({ parentSessionID: 'root' });
+      parent.bind('owner');
+      const child = scheduler.acquire({
+        parentSessionID: 'owner',
+        shareCapacity: true,
+      });
+      expect(child.snapshot().state).toBe('starting');
+      child.bind('child');
+      scheduler.pauseAdmissions('child');
+      const nested = scheduler.acquire({
+        parentSessionID: 'child',
+        shareCapacity: true,
+        retainRecord: true,
+      });
+      const revoked: string[] = [];
+      expect(
+        nested.deferActivation((state) => {
+          revoked.push(state);
+          nested.settle(state);
+          nested.releaseIfUnbound();
+        }),
+      ).toBe(true);
+      scheduler.resumeAdmissions('child');
+      expect(nested.snapshot().state).toBe('starting');
+      expect(scheduler.isActivationPending(nested.id)).toBe(true);
+      const occupying = scheduler.acquire({ parentSessionID: 'foreign' });
+      parent.settle('completed');
+      await occupying.ready;
+      expect(child.snapshot().state).toBe('running');
+
+      expect(nested.claimActivation()).toBe(false);
+
+      expect(nested.snapshot().state).toBe('cancelled');
+      expect(scheduler.isActivationPending(nested.id)).toBe(false);
+      nested.releaseIfUnbound();
+      expect(nested.claimActivation()).toBe(false);
+      expect(revoked).toEqual(['cancelled']);
+      const following = scheduler.acquire({ parentSessionID: 'foreign' });
+      expect(following.snapshot().state).toBe('queued');
+      occupying.release();
+      expect(following.snapshot().state).toBe('starting');
+      expect(scheduler.snapshot()).toEqual({ active: 1, queued: 0 });
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('nested capacity charges a free model slot when the parent ends before claim', () => {
+    const model = 'openai/nested';
+    const scheduler = new BackgroundTaskConcurrency({
+      defaultConcurrency: 0,
+      providerConcurrency: { openai: 0 },
+      modelConcurrency: { [model]: 1 },
+    });
+    try {
+      const parent = scheduler.acquire({ parentSessionID: 'root', model });
+      parent.bind('owner');
+      scheduler.pauseAdmissions('owner');
+      const nested = scheduler.acquire({
+        parentSessionID: 'owner',
+        model,
+        shareCapacity: true,
+      });
+      const revoked: string[] = [];
+      expect(nested.deferActivation((state) => revoked.push(state))).toBe(true);
+      scheduler.resumeAdmissions('owner');
+      expect(nested.snapshot().state).toBe('starting');
+      parent.settle('completed');
+
+      expect(nested.claimActivation()).toBe(true);
+
+      const following = scheduler.acquire({ model });
+      expect(following.snapshot().state).toBe('queued');
+      expect(nested.claimActivation()).toBe(false);
+      nested.release();
+      nested.release();
+      expect(following.snapshot().state).toBe('starting');
+      expect(revoked).toEqual([]);
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('nested capacity preserves prerequisites and pause with a live sole-slot parent', () => {
+    const scheduler = new BackgroundTaskConcurrency(CONFIG);
+    try {
+      const parent = scheduler.acquire({ parentSessionID: 'root' });
+      parent.bind('owner');
+      const prerequisite = scheduler.acquire({
+        id: 'first',
+        parentSessionID: 'owner',
+        shareCapacity: true,
+      });
+      expect(prerequisite.snapshot().state).toBe('starting');
+      prerequisite.bind('prerequisite');
+      const nested = scheduler.acquire({
+        parentSessionID: 'owner',
+        dependsOn: ['first'],
+        shareCapacity: true,
+      });
+      const revoked: string[] = [];
+      expect(nested.deferActivation((state) => revoked.push(state))).toBe(true);
+      expect(nested.snapshot().state).toBe('queued');
+      scheduler.pauseAdmissions('owner');
+      prerequisite.settle('completed');
+      expect(nested.snapshot().state).toBe('queued');
+      expect(scheduler.waitsOnBoundTask(nested.id)).toBe(false);
+
+      scheduler.resumeAdmissions('owner');
+
+      expect(nested.snapshot().state).toBe('starting');
+      expect(nested.claimActivation()).toBe(true);
+      const next = scheduler.acquire({ parentSessionID: 'owner' });
+      nested.release();
+      expect(next.snapshot().state).toBe('queued');
+      parent.settle('completed');
+      expect(next.snapshot().state).toBe('starting');
+      expect(revoked).toEqual([]);
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('nested capacity preserves explicit bypasses without a live parent', () => {
+    const scheduler = new BackgroundTaskConcurrency(CONFIG);
+    try {
+      const occupying = scheduler.acquire({ parentSessionID: 'foreign' });
+      scheduler.pauseAdmissions('owner');
+      const foreground = scheduler.acquire({
+        parentSessionID: 'owner',
+        background: false,
+        shareCapacity: true,
+      });
+      const explicit = scheduler.acquire({
+        parentSessionID: 'owner',
+        bypassCapacity: true,
+        shareCapacity: true,
+      });
+      expect(foreground.snapshot().state).toBe('starting');
+      expect(explicit.snapshot().state).toBe('starting');
+      const next = scheduler.acquire({ parentSessionID: 'foreign' });
+      foreground.release();
+      explicit.release();
+      expect(next.snapshot().state).toBe('queued');
+      occupying.release();
+      expect(next.snapshot().state).toBe('starting');
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test.each([
+    ['model', 'openai/special', 'openai/special'],
+    ['provider', 'anthropic/first', 'anthropic/second'],
+    ['default', 'openai/first', 'google/second'],
+  ])(
+    'nested resume shares a cap-one %s lane after its prerequisite',
+    (_tier, model, target) => {
+      const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+      try {
+        const parent = scheduler.acquire({ model });
+        parent.bind('caller');
+        const original = scheduler.acquire({
+          id: 'first',
+          model: target,
+          parentSessionID: 'caller',
+          shareCapacity: true,
+        });
+        original.bind('idle-child');
+        scheduler.pauseAdmissions('caller');
+        const resume = scheduler.acquire({
+          model: target,
+          parentSessionID: 'caller',
+          previousSessionID: 'idle-child',
+          dependsOn: ['first'],
+          shareCapacity: true,
+        });
+        scheduler.resumeAdmissions('caller');
+        expect(resume.snapshot().state).toBe('queued');
+        scheduler.pauseAdmissions('caller');
+        original.settle('completed');
+        expect(resume.snapshot().state).toBe('queued');
+
+        scheduler.resumeAdmissions('caller');
+
+        expect(resume.snapshot().state).toBe('starting');
+        expect(resume.claimDispatch()).toBe(true);
+        expect(scheduler.snapshot()).toEqual({ active: 1, queued: 0 });
+      } finally {
+        scheduler.dispose();
+      }
+    },
+  );
+
+  test('nested resume uses the backing lane rather than its borrower lane', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'openai/special';
+      const target = 'anthropic/second';
+      const ancestor = scheduler.acquire({ model });
+      ancestor.bind('ancestor');
+      const occupying = scheduler.acquire({ model: target });
+      occupying.bind('occupying');
+      const parent = scheduler.acquire({
+        model: 'anthropic/first',
+        parentSessionID: 'ancestor',
+        shareCapacity: true,
+      });
+      expect(parent.snapshot().state).toBe('starting');
+      parent.bind('caller');
+      const offLane = scheduler.acquire({
+        model: target,
+        parentSessionID: 'caller',
+        previousSessionID: 'idle-child',
+        shareCapacity: true,
+      });
+      const sameLane = scheduler.acquire({
+        model,
+        parentSessionID: 'caller',
+        previousSessionID: 'other-idle-child',
+        shareCapacity: true,
+      });
+
+      expect(offLane.snapshot().state).toBe('queued');
+      expect(scheduler.waitsOnBoundTask(offLane.id)).toBe(true);
+      expect(sameLane.claimDispatch()).toBe(true);
+      occupying.release();
+      expect(offLane.claimDispatch()).toBe(true);
+      expect(scheduler.snapshot()).toEqual({ active: 2, queued: 0 });
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('nested resume rechecks a migrated backing slot when promoted', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'openai/special';
+      const parent = scheduler.acquire({ model });
+      parent.bind('caller');
+      scheduler.pauseAdmissions('caller');
+      const resume = scheduler.acquire({
+        model,
+        parentSessionID: 'caller',
+        previousSessionID: 'idle-child',
+        shareCapacity: true,
+      });
+      const occupying = scheduler.acquire({ model });
+      expect(occupying.snapshot().state).toBe('queued');
+      scheduler.migrateTask('caller', 'openai/second');
+      expect(occupying.snapshot().state).toBe('starting');
+      expect(resume.snapshot().state).toBe('queued');
+
+      scheduler.resumeAdmissions('caller');
+
+      expect(resume.snapshot().state).toBe('queued');
+      occupying.release();
+      expect(resume.claimDispatch()).toBe(true);
+      expect(scheduler.snapshot()).toEqual({ active: 2, queued: 0 });
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test.each(['activation', 'dispatch'] as const)(
+    'nested resume rejects a migrated backing slot at %s',
+    (phase) => {
+      const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+      try {
+        const model = 'openai/special';
+        const parent = scheduler.acquire({ model });
+        parent.bind('caller');
+        scheduler.pauseAdmissions('caller');
+        const resume = scheduler.acquire({
+          model,
+          parentSessionID: 'caller',
+          previousSessionID: 'idle-child',
+          shareCapacity: true,
+        });
+        const revoked: string[] = [];
+        expect(resume.deferActivation((state) => revoked.push(state))).toBe(
+          true,
+        );
+        scheduler.resumeAdmissions('caller');
+        expect(resume.snapshot().state).toBe('starting');
+        if (phase === 'dispatch') expect(resume.claimActivation()).toBe(true);
+        const occupying = scheduler.acquire({ model });
+        scheduler.migrateTask('caller', 'openai/second');
+        expect(occupying.snapshot().state).toBe('starting');
+
+        const claimed =
+          phase === 'activation'
+            ? resume.claimActivation()
+            : resume.claimDispatch();
+
+        expect(claimed).toBe(false);
+        expect(resume.snapshot().state).toBe('cancelled');
+        expect(revoked).toEqual(phase === 'activation' ? ['cancelled'] : []);
+        expect(scheduler.snapshot()).toEqual({ active: 2, queued: 0 });
+      } finally {
+        scheduler.dispose();
+      }
+    },
+  );
+
+  test('nested resume charges its new lane if a limit is added before dispatch', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'anthropic/second';
+      const parent = scheduler.acquire({ model: 'anthropic/first' });
+      parent.bind('caller');
+      const resume = scheduler.acquire({
+        model,
+        parentSessionID: 'caller',
+        previousSessionID: 'idle-child',
+        shareCapacity: true,
+      });
+      expect(resume.snapshot().state).toBe('starting');
+      scheduler.updateLimit({ tier: 'model', key: model, limit: 1 });
+
+      expect(resume.claimDispatch()).toBe(true);
+
+      const next = scheduler.acquire({ model });
+      expect(next.snapshot().state).toBe('queued');
+      resume.release();
+      expect(next.snapshot().state).toBe('starting');
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('nested resume can borrow a live held slot with an unbound charge owner', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'openai/special';
+      const parent = scheduler.acquire({ model });
+      parent.bind('caller');
+      const unbound = scheduler.tryHoldReservation(parent.id, 'caller', model);
+      const running = scheduler.tryHoldReservation(parent.id, 'caller', model);
+      expect(unbound?.snapshot().assignedSessionID).toBeUndefined();
+      expect(running?.claimDispatch()).toBe(true);
+      running?.bind('caller', { share: true });
+      parent.settle('completed');
+
+      const resume = scheduler.acquire({
+        model,
+        parentSessionID: 'caller',
+        previousSessionID: 'idle-child',
+        shareCapacity: true,
+      });
+
+      expect(resume.claimDispatch()).toBe(true);
+      expect(scheduler.snapshot()).toEqual({ active: 1, queued: 0 });
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('steering pin preserves the explicit lane through migration and progress', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'openai/special';
+      const other = 'openai/second';
+      const source = scheduler.acquire({ model, parentSessionID: 'owner' });
+      source.bind('child');
+      const variant = `${model}#fast`;
+      const hold = scheduler.tryHoldReservation(source.id, 'child', variant, {
+        pinTargetModel: true,
+      });
+      if (!hold) throw new Error('Expected a steering hold');
+      expect(hold.claimDispatch()).toBe(true);
+      expect(scheduler.snapshot().active).toBe(1);
+      const waiting = scheduler.acquire({ model });
+
+      scheduler.migrateTask('child', other);
+
+      expect(waiting.snapshot().state).toBe('queued');
+      expect(scheduler.snapshot().active).toBe(2);
+      expect(scheduler.waitsOnBoundTask(waiting.id)).toBe(false);
+      hold.bind('child', { share: true });
+      expect(
+        scheduler.waitsOnBoundTask(waiting.id, (id) => id === hold.id),
+      ).toBe(true);
+      source.settle('completed');
+      expect(waiting.snapshot().state).toBe('queued');
+      hold.confirmModelHandoff(other);
+      expect(waiting.snapshot().state).toBe('starting');
+      const next = scheduler.acquire({ model: other });
+      expect(next.snapshot().state).toBe('queued');
+      scheduler.migrateTask('child', 'openai/ordinary');
+      expect(next.snapshot().state).toBe('starting');
+      expect(hold.snapshot().model).toBe('openai/ordinary');
+      hold.settle('completed');
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('steering pin merges charged lanes and preserves sibling refusal order', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'openai/special';
+      const other = 'openai/second';
+      const source = scheduler.acquire({ model });
+      source.bind('child');
+      const first = scheduler.tryHoldReservation(source.id, 'child', model, {
+        pinTargetModel: true,
+      });
+      const second = scheduler.tryHoldReservation(source.id, 'child', model, {
+        pinTargetModel: true,
+      });
+      if (!first || !second)
+        throw new Error('Expected overlapping steering holds');
+      const waiting = scheduler.acquire({ model });
+      scheduler.migrateTask('child', other);
+      expect(waiting.snapshot().state).toBe('queued');
+      expect(scheduler.snapshot().active).toBe(2);
+
+      scheduler.migrateTask('child', model);
+
+      expect(scheduler.snapshot().active).toBe(1);
+      expect(waiting.snapshot().state).toBe('queued');
+      source.settle('completed');
+      first.settle('error');
+      first.releaseIfUnbound();
+      expect(waiting.snapshot().state).toBe('queued');
+      second.releaseIfUnbound();
+      expect(waiting.snapshot().state).toBe('starting');
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('steering pin resolves its own model when configuration splits a provider lane', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'anthropic/first';
+      const target = 'anthropic/second';
+      const source = scheduler.acquire({ model });
+      source.bind('child');
+      const hold = scheduler.tryHoldReservation(source.id, 'child', target, {
+        pinTargetModel: true,
+      });
+      if (!hold) throw new Error('Expected a steering hold');
+      expect(scheduler.snapshot().active).toBe(1);
+      scheduler.updateLimit({ tier: 'model', key: target, limit: 1 });
+      const waiting = scheduler.acquire({ model: target });
+
+      expect(waiting.snapshot().state).toBe('queued');
+      expect(scheduler.snapshot().active).toBe(2);
+      hold.releaseIfUnbound();
+      expect(waiting.snapshot().state).toBe('starting');
+      expect(source.snapshot().state).toBe('running');
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('steering pin stays in its lane while a verified retained hold moves', () => {
+    const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+    try {
+      const model = 'openai/special';
+      const other = 'openai/second';
+      const source = scheduler.acquire({ model });
+      source.bind('child');
+      const pinned = scheduler.tryHoldReservation(source.id, 'child', model, {
+        pinTargetModel: true,
+      });
+      const retained = scheduler.tryHoldReservation(source.id, 'child', model);
+      if (!pinned || !retained) throw new Error('Expected both steering holds');
+      scheduler.migrateTask('child', other);
+      source.settle('completed');
+      const first = scheduler.acquire({ model });
+      const second = scheduler.acquire({ model: other });
+      expect(pinned.snapshot().model).toBe(model);
+      expect(retained.snapshot().model).toBe(other);
+      expect(first.snapshot().state).toBe('queued');
+      expect(second.snapshot().state).toBe('queued');
+
+      scheduler.dispose();
+
+      expect(pinned.claimDispatch()).toBe(false);
+      expect(retained.claimDispatch()).toBe(false);
+      expect(scheduler.snapshot()).toEqual({ active: 0, queued: 0 });
+      pinned.releaseIfUnbound();
+      retained.releaseIfUnbound();
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test.each([false, true])(
+    'steering pause denies new holds but preserves dispatched work (terminal source %s)',
+    (terminal) => {
+      const scheduler = new BackgroundTaskConcurrency(NESTED_RESUME_CONFIG);
+      try {
+        const source = scheduler.acquire({ parentSessionID: 'owner' });
+        source.bind('child');
+        const existing = scheduler.tryHoldReservation(source.id, 'child');
+        if (!existing) throw new Error('Expected an existing steering hold');
+        expect(existing.claimDispatch()).toBe(true);
+        existing.bind('child', { share: true });
+        if (terminal) source.settle('completed');
+        const bound = terminal ? existing : source;
+        scheduler.pauseAdmissions('owner');
+        const before = scheduler.list();
+
+        expect(scheduler.tryHoldReservation(bound.id, 'child')).toBeUndefined();
+
+        expect(scheduler.list()).toEqual(before);
+        expect(existing.snapshot().state).toBe('running');
+        const waiting = scheduler.acquire({
+          parentSessionID: 'owner',
+          previousSessionID: 'child',
+        });
+        scheduler.resumeAdmissions('owner');
+        expect(waiting.snapshot().state).toBe('queued');
+        const resumed = scheduler.tryHoldReservation(bound.id, 'child');
+        if (!resumed)
+          throw new Error('Expected a hold after resuming admission');
+        resumed.releaseIfUnbound();
+        scheduler.pauseAdmissions('owner');
+        existing.settle('completed');
+        if (!terminal) source.settle('completed');
+        expect(scheduler.tryHoldReservation(bound.id, 'child')).toBeUndefined();
+        expect(waiting.snapshot().state).toBe('queued');
+        scheduler.resumeAdmissions('owner');
+        expect(waiting.snapshot().state).toBe('starting');
+      } finally {
+        scheduler.dispose();
+      }
+    },
+  );
+
+  test('observer blockers count unavailable admissions separately on a shared session', () => {
+    const scheduler = new BackgroundTaskConcurrency({
+      ...CONFIG,
+      defaultConcurrency: 2,
+    });
+    try {
+      const first = scheduler.acquire({});
+      first.bind('shared');
+      const second = scheduler.acquire({});
+      second.bind('shared', { share: true });
+      const prerequisite = scheduler.acquire({
+        id: 'first',
+        parentSessionID: 'owner',
+      });
+      const waiting = scheduler.acquire({
+        parentSessionID: 'owner',
+        dependsOn: ['first'],
+      });
+      const unavailable = new Set([first.id]);
+      const checked: [string, string][] = [];
+      const isUnavailable = (boundID: string, taskID: string) => {
+        checked.push([boundID, taskID]);
+        return taskID === 'shared' && unavailable.has(boundID);
+      };
+
+      expect(scheduler.waitsOnBoundTask(waiting.id)).toBe(true);
+      expect(scheduler.waitsOnBoundTask(waiting.id, isUnavailable)).toBe(false);
+      expect(checked).toHaveLength(2);
+      expect(checked).toContainEqual([first.id, 'shared']);
+      expect(checked).toContainEqual([second.id, 'shared']);
+
+      unavailable.add(second.id);
+      expect(scheduler.waitsOnBoundTask(waiting.id, isUnavailable)).toBe(true);
+      second.release();
+      expect(prerequisite.snapshot().state).toBe('starting');
+      expect(waiting.snapshot().state).toBe('queued');
+      expect(scheduler.waitsOnBoundTask(waiting.id, isUnavailable)).toBe(false);
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('observer blockers follow unavailable direct and transitive bound prerequisites', () => {
+    const scheduler = new BackgroundTaskConcurrency({
+      ...CONFIG,
+      defaultConcurrency: 2,
+    });
+    try {
+      const owner = { parentSessionID: 'owner' };
+      const healthy = scheduler.acquire({ ...owner, id: 'healthy' });
+      healthy.bind('observed-child');
+      const lost = scheduler.acquire({ ...owner, id: 'lost' });
+      lost.bind('unavailable-child');
+      const healthyOnly = scheduler.acquire({
+        ...owner,
+        dependsOn: ['healthy'],
+      });
+      const direct = scheduler.acquire({
+        ...owner,
+        id: 'direct',
+        dependsOn: ['lost', 'healthy'],
+      });
+      const transitive = scheduler.acquire({ ...owner, dependsOn: ['direct'] });
+      transitive.postpone();
+      const isUnavailable = (boundID: string, taskID: string) =>
+        boundID === lost.id && taskID === 'unavailable-child';
+
+      expect(scheduler.waitsOnBoundTask(healthyOnly.id, isUnavailable)).toBe(
+        false,
+      );
+      expect(scheduler.waitsOnBoundTask(direct.id, isUnavailable)).toBe(true);
+      expect(scheduler.waitsOnBoundTask(transitive.id, isUnavailable)).toBe(
+        true,
+      );
+      expect(scheduler.waitsOnBoundTask(lost.id, isUnavailable)).toBe(false);
+      lost.settle('completed');
+      expect(scheduler.waitsOnBoundTask(transitive.id, isUnavailable)).toBe(
+        false,
+      );
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('observer blockers honor capacity tiers, keys, bypasses and live shares', () => {
+    const model = 'openai/special';
+    const scheduler = new BackgroundTaskConcurrency({
+      ...CONFIG,
+      modelConcurrency: { ...CONFIG.modelConcurrency, 'openai/other': 1 },
+    });
+    try {
+      scheduler.acquire({ model }).bind('unavailable-model');
+      const healthy = scheduler.acquire({ model });
+      healthy.bind('observed-model');
+      scheduler.acquire({ model: 'openai/other' }).bind('other-model');
+      scheduler.acquire({ model: 'anthropic/claude' }).bind('other-provider');
+      scheduler.acquire({ model, bypassCapacity: true }).bind('bypass');
+      const waiting = scheduler.acquire({ model });
+      scheduler.pauseAdmissions('observed-model');
+      const nested = scheduler.acquire({
+        model,
+        parentSessionID: 'observed-model',
+        shareCapacity: true,
+      });
+      const isUnavailable = (boundID: string) => boundID !== healthy.id;
+
+      expect(waiting.snapshot().state).toBe('queued');
+      expect(scheduler.waitsOnBoundTask(waiting.id, isUnavailable)).toBe(false);
+      expect(scheduler.waitsOnBoundTask(waiting.id)).toBe(true);
+      expect(nested.snapshot().state).toBe('queued');
+      expect(scheduler.waitsOnBoundTask(nested.id, () => true)).toBe(false);
+    } finally {
+      scheduler.dispose();
+    }
+  });
+
+  test('observer blockers propagate predicate errors', () => {
+    const scheduler = new BackgroundTaskConcurrency(CONFIG);
+    try {
+      scheduler.acquire({}).bind('child');
+      const waiting = scheduler.acquire({});
+      const failure = new Error('Availability check failed');
+
+      expect(() =>
+        scheduler.waitsOnBoundTask(waiting.id, () => {
+          throw failure;
+        }),
+      ).toThrow(failure);
+    } finally {
+      scheduler.dispose();
+    }
   });
 
   test('patches one limit without preempting active admissions', async () => {

@@ -110,6 +110,10 @@ export async function executeTaskQueueList(
         ? { observation_error: record.observationError }
         : {}),
       lifecycle_state: record.state,
+      ...(record.state === 'starting' &&
+      options.scheduler.isActivationPending(record.id)
+        ? { activation_pending: true }
+        : {}),
       model: record.model ?? null,
       provider: record.provider ?? null,
       parent_session_id: record.parentSessionID ?? null,

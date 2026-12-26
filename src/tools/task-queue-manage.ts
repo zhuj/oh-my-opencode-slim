@@ -128,7 +128,7 @@ export function createTaskQueueManageTool(
 ): Record<'task_queue_manage', ToolDefinition> {
   const task_queue_manage = tool({
     description:
-      'Manage parent-owned queued admissions, parent-scoped admission pause, or explicitly confirmed directory-wide concurrency limits without aborting running tasks.',
+      'Manage, cancel, or clear parent-owned queued admissions, pause admission, or change confirmed directory-wide limits. Does not interrupt claimed or running tasks.',
     args: {
       action: z.enum(MANAGE_ACTIONS),
       admission_id: z.string().optional(),

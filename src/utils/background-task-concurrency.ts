@@ -42,7 +42,9 @@ export interface BackgroundTaskConcurrencyRequest {
   readonly dependsOn?: readonly string[];
   readonly background?: boolean;
   readonly bypassCapacity?: boolean;
-  /** A live parent shares its reservation with its own nested delegation. */
+  /**
+   * Share a live parent reservation with nested work. Resumes must match its lane.
+   */
   readonly shareCapacity?: boolean;
   model?: string;
   parentSessionID?: string;
@@ -52,7 +54,15 @@ export interface BackgroundTaskConcurrencyRequest {
 export interface BackgroundTaskConcurrencyTicket {
   readonly id: string;
   readonly ready: Promise<void>;
+  deferActivation(
+    onRevoke: (state: BackgroundTaskTerminalState) => void,
+  ): boolean;
+  claimActivation(): boolean;
+  /** Revalidate a ready ticket immediately before starting native work. */
+  claimDispatch(): boolean;
   bind(taskID: string, options?: { share?: boolean }): void;
+  /** Clear a model pin after exact native handoff with proven effective model. */
+  confirmModelHandoff(model: string): void;
   settle(state: BackgroundTaskTerminalState): void;
   noteObservationError(message: string): void;
   postpone(): void;
@@ -83,6 +93,7 @@ export interface BackgroundTaskConcurrencyController {
   get(admissionID: string): BackgroundTaskRecord | undefined;
   list(parentSessionID?: string): BackgroundTaskRecord[];
   listQueue(parentSessionID?: string): BackgroundTaskQueueSnapshot[];
+  isActivationPending(admissionID: string): boolean;
   postpone(admissionID: string): void;
   resume(admissionID: string): void;
   cancel(admissionID: string): void;
@@ -275,6 +286,7 @@ interface PumpContext {
   readonly pausedParentSessionIDs: Set<string>;
   readonly tasks: BackgroundTaskStateStore;
   readonly capacity: BackgroundTaskCapacity;
+  readonly canShareCapacity: (entry: QueueEntry) => boolean;
   readonly isRecordPaused: (record: BackgroundTaskRecord) => boolean;
   readonly publish: () => void;
   readonly requireSnapshot: (admissionID: string) => BackgroundTaskRecord;
@@ -291,7 +303,8 @@ function runPump(ctx: PumpContext): void {
         record.dependsOn.map((dep: string) => ctx.requireSnapshot(dep)),
       isRecordPaused: (record: BackgroundTaskRecord) =>
         ctx.isRecordPaused(record),
-      capacityCanStart: (entry: QueueEntry) => ctx.capacity.canStart(entry),
+      capacityCanStart: (entry: QueueEntry) =>
+        ctx.canShareCapacity(entry) || ctx.capacity.canStart(entry),
     });
   let plan = classify();
   // Cursor is only stable within this epoch; entries lost before it are
@@ -321,14 +334,14 @@ function runPump(ctx: PumpContext): void {
     let entry: QueueEntry | undefined;
     while (cursor < ctx.waiting.length) {
       const candidate = ctx.waiting[cursor];
-      if (
-        candidate &&
-        plan.admissible.has(candidate) &&
-        !candidate.released &&
-        (candidate.bypassCapacity || ctx.capacity.canStart(candidate))
-      ) {
-        entry = candidate;
-        break;
+      if (candidate && plan.admissible.has(candidate) && !candidate.released) {
+        const bypassCapacity =
+          candidate.bypassCapacity || ctx.canShareCapacity(candidate);
+        if (bypassCapacity || ctx.capacity.canStart(candidate)) {
+          candidate.bypassCapacity = bypassCapacity;
+          entry = candidate;
+          break;
+        }
       }
       cursor += 1;
     }
@@ -422,19 +435,46 @@ export function failBlockedEntry(
   failed.resolve = undefined;
   failed.reject = undefined;
   ctx.entriesByID.delete(failed.id);
+  revokeActivation(failed, 'error');
   ctx.publish();
 }
 
 // ===== CORE =====
 
+interface HeldReservation {
+  readonly taskID: string;
+}
+
 export interface QueueEntry extends CapacityEntry {
   readonly id: string;
-  readonly bypassCapacity?: boolean;
+  readonly shareCapacityWith?: string;
+  readonly shareCapacityWithinLane?: boolean;
+  readonly recovered?: boolean;
+  heldReservation?: HeldReservation;
+  modelPinned?: boolean;
+  // For active entries, records whether admission charged the tier.
+  bypassCapacity?: boolean;
   readonly bypassPause?: boolean;
   released: boolean;
   taskID: string | undefined;
   resolve: (() => void) | undefined;
   reject: ((error: Error) => void) | undefined;
+  revokeActivation?: (state: BackgroundTaskTerminalState) => void;
+}
+
+const laneOf = ({ tier, key }: CapacityEntry) => `${tier}:${key ?? ''}`;
+
+function sameLane(a: CapacityEntry, b: CapacityEntry): boolean {
+  return a.tier === b.tier && a.key === b.key;
+}
+
+function revokeActivation(
+  entry: QueueEntry,
+  state: BackgroundTaskTerminalState,
+) {
+  const revoke = entry.revokeActivation;
+  entry.revokeActivation = undefined;
+  revoke?.(state);
 }
 
 class BackgroundTaskConcurrencyCore {
@@ -442,6 +482,7 @@ class BackgroundTaskConcurrencyCore {
   private readonly waiters = new BackgroundTaskWaiters(() => this.cleanup());
   protected readonly active = new Set<QueueEntry>();
   protected readonly entriesByID = new Map<string, QueueEntry>();
+  // Also indexes unbound holds by their reserved session, not as native bindings.
   protected readonly activeByTaskID = new Map<string, Set<QueueEntry>>();
   protected readonly pausedParentSessionIDs = new Set<string>();
   protected readonly tasks: BackgroundTaskStateStore;
@@ -449,6 +490,7 @@ class BackgroundTaskConcurrencyCore {
   private readonly onQueueChange: (() => void) | undefined;
   protected config: BackgroundTaskConcurrencyConfig;
   protected disposed = false;
+  private pumpSuspensions = 0;
   /**
    * Bumped by every queue notification except the pump's own publication.
    *
@@ -485,11 +527,9 @@ class BackgroundTaskConcurrencyCore {
   updateConfig(config: BackgroundTaskConcurrencyConfig): void {
     this.config = snapshotConfig(config);
     this.capacity.updateConfig(this.config);
-    for (const entry of this.active) {
-      if (!entry.bypassCapacity) this.capacity.untrack(entry);
-      this.updateEntryCapacity(entry);
-      if (!entry.bypassCapacity) this.capacity.track(entry);
-    }
+    this.rebalanceCapacity(this.active, (entry) =>
+      this.updateEntryCapacity(entry),
+    );
     for (const entry of this.waiting) this.updateEntryCapacity(entry);
     this.pump();
     this.notifyQueueChange();
@@ -523,8 +563,17 @@ class BackgroundTaskConcurrencyCore {
     taskID: string,
     state: BackgroundTaskTerminalState = 'cancelled',
   ): void {
+    this.releaseTaskBindings(taskID, state);
+  }
+
+  private releaseTaskBindings(
+    taskID: string,
+    state: BackgroundTaskTerminalState,
+    keepHolds = false,
+  ): void {
     for (const entry of [...(this.activeByTaskID.get(taskID) ?? [])]) {
-      this.release(entry, state);
+      if (entry.taskID === taskID && (!keepHolds || !entry.heldReservation))
+        this.release(entry, state);
     }
   }
 
@@ -554,20 +603,62 @@ class BackgroundTaskConcurrencyCore {
     };
   }
 
+  holdsReservation(taskID: string): boolean {
+    return this.hasBackingReservation(taskID);
+  }
+
+  private hasBackingReservation(taskID: string, lane?: CapacityEntry): boolean {
+    if (!this.activeByTaskID.has(taskID)) return false;
+    const seen = new Set<string>();
+    const pending = [taskID];
+    while (pending.length > 0) {
+      const id = pending.pop();
+      if (id === undefined || seen.has(id)) continue;
+      seen.add(id);
+      for (const entry of this.activeByTaskID.get(id) ?? []) {
+        if (entry.taskID === undefined) continue;
+        // Each held group retains one charge per live lane.
+        if (!entry.bypassCapacity || entry.heldReservation) {
+          if (!lane || sameLane(entry, lane)) return true;
+        } else if (entry.shareCapacityWith !== undefined) {
+          pending.push(entry.shareCapacityWith);
+        }
+      }
+    }
+    return false;
+  }
+
+  protected canShareCapacity(entry: QueueEntry): boolean {
+    return (
+      entry.shareCapacityWith !== undefined &&
+      this.hasBackingReservation(
+        entry.shareCapacityWith,
+        entry.shareCapacityWithinLane ? entry : undefined,
+      )
+    );
+  }
+
   protected bind(entry: QueueEntry, taskID: string, share = false): void {
     if (!this.active.has(entry) || entry.released || !taskID) return;
     if (entry.taskID === taskID) return;
-    if (!share) this.releaseTask(taskID);
-    this.unbind(entry);
+    if (entry.heldReservation) {
+      if (entry.heldReservation.taskID !== taskID)
+        throw new Error('Held reservation belongs to a different task');
+    } else {
+      if (!share) this.releaseTaskBindings(taskID, 'cancelled', true);
+      this.unbind(entry);
+    }
     entry.taskID = taskID;
     this.tasks.bind(entry.id, taskID);
     const siblings = this.activeByTaskID.get(taskID) ?? new Set<QueueEntry>();
     siblings.add(entry);
     this.activeByTaskID.set(taskID, siblings);
+    // A reentrant bind can make an earlier nested waiter eligible.
+    this.scanEpoch += 1;
   }
 
   private unbind(entry: QueueEntry): void {
-    const taskID = entry.taskID;
+    const taskID = entry.taskID ?? entry.heldReservation?.taskID;
     if (!taskID) return;
     const siblings = this.activeByTaskID.get(taskID);
     siblings?.delete(entry);
@@ -575,7 +666,19 @@ class BackgroundTaskConcurrencyCore {
     entry.taskID = undefined;
   }
 
+  /** Retire a synchronous batch before publishing any new readiness. */
+  withoutPromotion<T>(batch: () => T): T {
+    this.pumpSuspensions += 1;
+    try {
+      return batch();
+    } finally {
+      this.pumpSuspensions -= 1;
+      this.pump();
+    }
+  }
+
   protected pump(): void {
+    if (this.pumpSuspensions > 0) return;
     const ctx: PumpContext = {
       isDisposed: () => this.disposed,
       getScanEpoch: () => this.scanEpoch,
@@ -585,6 +688,7 @@ class BackgroundTaskConcurrencyCore {
       pausedParentSessionIDs: this.pausedParentSessionIDs,
       tasks: this.tasks,
       capacity: this.capacity,
+      canShareCapacity: (entry: QueueEntry) => this.canShareCapacity(entry),
       publish: () => this.publish(),
       isRecordPaused: (record: BackgroundTaskRecord) =>
         this.isRecordPaused(record),
@@ -616,17 +720,56 @@ class BackgroundTaskConcurrencyCore {
     entry.reject = undefined;
     this.entriesByID.delete(entry.id);
     const waitingIndex = this.waiting.indexOf(entry);
-    if (waitingIndex >= 0) {
-      this.waiting.splice(waitingIndex, 1);
-      this.notifyQueueChange();
-      this.pump();
-      return;
-    }
-    if (this.active.delete(entry) && !entry.bypassCapacity)
-      this.capacity.untrack(entry);
+    if (waitingIndex >= 0) this.waiting.splice(waitingIndex, 1);
     this.unbind(entry);
+    if (waitingIndex < 0 && this.active.delete(entry) && !entry.bypassCapacity)
+      this.releaseCapacity(entry);
+    entry.heldReservation = undefined;
+    // Retire the token before queue observers or the next readiness run.
+    revokeActivation(entry, state);
     this.notifyQueueChange();
     this.pump();
+  }
+
+  private releaseCapacity(entry: QueueEntry): void {
+    const reservation = entry.heldReservation;
+    if (reservation) {
+      for (const sibling of this.activeByTaskID.get(reservation.taskID) ?? []) {
+        if (
+          sibling.heldReservation === reservation &&
+          !sibling.released &&
+          sameLane(sibling, entry)
+        ) {
+          // Move ownership without untracking the slot or publishing readiness.
+          sibling.bypassCapacity = false;
+          return;
+        }
+      }
+    }
+    this.capacity.untrack(entry);
+  }
+
+  // Publish only after every lane in the affected groups is accounted for.
+  protected rebalanceCapacity(
+    entries: ReadonlySet<QueueEntry>,
+    update: (entry: QueueEntry) => void,
+  ): void {
+    for (const entry of entries) {
+      if (!entry.bypassCapacity) this.capacity.untrack(entry);
+    }
+    const charged = new Map<HeldReservation, Set<string>>();
+    for (const entry of entries) {
+      update(entry);
+      const group = entry.heldReservation;
+      if (group) {
+        const lanes = charged.get(group) ?? new Set<string>();
+        const lane = laneOf(entry);
+        entry.bypassCapacity = lanes.has(lane);
+        lanes.add(lane);
+        charged.set(group, lanes);
+      }
+      if (!entry.bypassCapacity) this.capacity.track(entry);
+    }
   }
 
   protected notifyQueueChange(): void {
@@ -778,6 +921,21 @@ class BackgroundTaskConcurrencyManagement extends BackgroundTaskConcurrencyCore 
     this.release(entry, 'cancelled');
   }
 
+  isActivationPending(admissionID: string): boolean {
+    return (
+      this.entriesByID.get(admissionID)?.revokeActivation !== undefined &&
+      this.tasks.get(admissionID)?.state === 'starting'
+    );
+  }
+
+  private canCancel(record: BackgroundTaskRecord): boolean {
+    return (
+      record.state === 'queued' ||
+      record.state === 'postponed' ||
+      this.isActivationPending(record.id)
+    );
+  }
+
   manageAdmission(
     admissionID: string,
     parentSessionID: string,
@@ -794,7 +952,7 @@ class BackgroundTaskConcurrencyManagement extends BackgroundTaskConcurrencyCore 
           this.resume(admissionID);
           break;
         case 'cancel':
-          if (record.state !== 'queued' && record.state !== 'postponed') {
+          if (!this.canCancel(record)) {
             throw new BackgroundTaskTransitionError(
               admissionID,
               record.state,
@@ -818,18 +976,20 @@ class BackgroundTaskConcurrencyManagement extends BackgroundTaskConcurrencyCore 
   clearQueued(parentSessionID: string): string[] {
     const ids = this.tasks
       .list(parentSessionID)
-      .filter(
-        (record) => record.state === 'queued' || record.state === 'postponed',
-      )
+      .filter((record) => this.canCancel(record))
       .map((record) => record.id);
+    if (ids.length === 0) return [];
     const release = this.tasks.retain(ids);
     try {
-      for (const id of ids) {
-        const state = this.requireSnapshot(id).state;
-        if (state === 'queued' || state === 'postponed')
-          this.manageAdmission(id, parentSessionID, 'cancel');
-      }
-      return ids;
+      return this.withoutPromotion(() => {
+        const affected: string[] = [];
+        for (const id of ids) {
+          if (!this.canCancel(this.requireSnapshot(id))) continue;
+          this.cancel(id);
+          affected.push(id);
+        }
+        return affected;
+      });
     } finally {
       release();
       this.cleanup();
@@ -974,8 +1134,65 @@ export class BackgroundTaskConcurrency
   extends BackgroundTaskConcurrencyManagement
   implements BackgroundTaskConcurrencyController
 {
-  holdsReservation(taskID: string): boolean {
-    return this.activeByTaskID.has(taskID);
+  /**
+   * Pin a bound admission's slot. Omit targetModel only for unchanged selection.
+   */
+  tryHoldReservation(
+    boundAdmissionID: string,
+    taskID: string,
+    targetModel?: string,
+    options?: { readonly pinTargetModel?: boolean },
+  ): BackgroundTaskConcurrencyTicket | undefined {
+    const source = this.entriesByID.get(boundAdmissionID);
+    const siblings = this.activeByTaskID.get(taskID);
+    const record = this.tasks.get(boundAdmissionID);
+    if (
+      this.disposed ||
+      !source ||
+      source.released ||
+      source.recovered ||
+      source.taskID !== taskID ||
+      !siblings?.has(source) ||
+      record?.state !== 'running' ||
+      this.isRecordPaused(record) ||
+      (source.bypassCapacity && !source.heldReservation)
+    )
+      return;
+
+    const model = normalizeModel(targetModel?.split('#', 1)[0]);
+    if (targetModel !== undefined || options?.pinTargetModel) {
+      if (!model || !sameLane(this.capacity.resolve(model), source)) return;
+    }
+    const holdModel = options?.pinTargetModel ? model : record.model;
+
+    const task = this.tasks.create({
+      parentSessionID: record.parentSessionID,
+      model: holdModel,
+      provider: providerFromModel(holdModel),
+      previousSessionID: taskID,
+    });
+    this.tasks.transition(task.id, 'starting');
+    const releaseRecord = this.tasks.retain([task.id]);
+    const heldReservation = source.heldReservation ?? { taskID };
+    source.heldReservation = heldReservation;
+    const entry: QueueEntry = {
+      id: task.id,
+      tier: source.tier,
+      key: source.key,
+      limit: source.limit,
+      heldReservation,
+      modelPinned: options?.pinTargetModel,
+      bypassCapacity: true,
+      released: false,
+      taskID: undefined,
+      resolve: undefined,
+      reject: undefined,
+    };
+    this.entriesByID.set(entry.id, entry);
+    this.active.add(entry);
+    siblings.add(entry);
+    this.notifyQueueChange();
+    return this.ticketFor(entry, Promise.resolve(), releaseRecord);
   }
 
   restoreTask(
@@ -998,6 +1215,7 @@ export class BackgroundTaskConcurrency
     this.tasks.bind(task.id, taskID);
     const entry: QueueEntry = {
       id: task.id,
+      recovered: true,
       ...this.capacity.resolve(normalized),
       released: false,
       taskID,
@@ -1019,18 +1237,99 @@ export class BackgroundTaskConcurrency
     const entries = this.activeByTaskID.get(taskID);
     if (!entries) return;
     const nextModel = normalizeModel(model);
-    let changed = false;
+    const changed = new Set<QueueEntry>();
     for (const entry of entries) {
-      if (this.tasks.get(entry.id)?.model === nextModel) continue;
-      changed = true;
-      if (!entry.bypassCapacity) this.capacity.untrack(entry);
-      this.tasks.updateModel(entry.id, nextModel, providerFromModel(nextModel));
-      this.assignCapacity(entry, this.capacity.resolve(nextModel));
-      if (!entry.bypassCapacity) this.capacity.track(entry);
+      if (!entry.modelPinned && this.tasks.get(entry.id)?.model !== nextModel)
+        changed.add(entry);
     }
-    if (!changed) return;
+    if (changed.size === 0) return;
+
+    const lane = this.capacity.resolve(nextModel);
+    const provider = providerFromModel(nextModel);
+    this.rebalanceCapacity(entries, (entry) => {
+      if (!changed.has(entry)) return;
+      this.tasks.updateModel(entry.id, nextModel, provider);
+      this.assignCapacity(entry, lane);
+    });
     this.notifyQueueChange();
     this.pump();
+  }
+
+  /** Would readiness require a bound child's slot or terminal result? */
+  waitsOnBoundTask(
+    admissionID: string,
+    isUnavailable: (boundAdmissionID: string, taskID: string) => boolean = () =>
+      true,
+  ): boolean {
+    const waiting = this.tasks.get(admissionID)?.state;
+    if (waiting !== 'queued' && waiting !== 'postponed') return false;
+    const seen = new Set<string>();
+    const pending = [admissionID];
+    const remainingByLane = new Map<string, number>();
+    while (pending.length > 0) {
+      const id = pending.pop();
+      if (id === undefined || seen.has(id)) continue;
+      seen.add(id);
+      const entry = this.entriesByID.get(id);
+      if (!entry) continue;
+      if (entry.taskID !== undefined) {
+        if (isUnavailable(entry.id, entry.taskID)) return true;
+        continue;
+      }
+      const record = this.tasks.get(id);
+      if (record?.state !== 'queued' && record?.state !== 'postponed') continue;
+      if (
+        !entry.bypassCapacity &&
+        !this.canShareCapacity(entry) &&
+        !this.capacity.canStart(entry)
+      ) {
+        remainingByLane.set(laneOf(entry), entry.limit);
+      }
+      for (const dependency of record.dependsOn) pending.push(dependency);
+    }
+
+    if (remainingByLane.size === 0) return false;
+    // A lane needs an unavailable occupant only if unavailable entries fill it.
+    const countedHolds = new Map<HeldReservation, Set<string>>();
+    for (const active of this.active) {
+      const held = active.heldReservation;
+      if (active.taskID === undefined || (!held && active.bypassCapacity))
+        continue;
+      const lane = laneOf(active);
+      const remaining = remainingByLane.get(lane);
+      const counted = held ? countedHolds.get(held) : undefined;
+      if (
+        remaining === undefined ||
+        counted?.has(lane) ||
+        !isUnavailable(active.id, active.taskID)
+      )
+        continue;
+      if (remaining <= 1) return true;
+      if (held) {
+        const lanes = counted ?? new Set<string>();
+        lanes.add(lane);
+        countedHolds.set(held, lanes);
+      }
+      remainingByLane.set(lane, remaining - 1);
+    }
+    return false;
+  }
+
+  private ensureCapacityReservation(entry: QueueEntry): boolean {
+    if (
+      !entry.bypassCapacity ||
+      entry.shareCapacityWith === undefined ||
+      this.canShareCapacity(entry)
+    )
+      return true;
+
+    if (!this.capacity.canStart(entry)) {
+      this.release(entry);
+      return false;
+    }
+    entry.bypassCapacity = false;
+    this.capacity.track(entry);
+    return true;
   }
 
   acquire(
@@ -1054,14 +1353,17 @@ export class BackgroundTaskConcurrency
       },
       request.background,
     );
+    const bypassCapacity =
+      request.background === false || request.bypassCapacity === true;
     const entry: QueueEntry = {
       id: task.id,
-      bypassCapacity:
-        request.background === false ||
-        request.bypassCapacity ||
-        request.shareCapacity,
-      bypassPause:
-        request.background === false || request.bypassCapacity === true,
+      bypassCapacity,
+      bypassPause: bypassCapacity,
+      shareCapacityWith:
+        !bypassCapacity && request.shareCapacity
+          ? request.parentSessionID
+          : undefined,
+      shareCapacityWithinLane: Boolean(request.previousSessionID),
       ...this.capacity.resolve(model),
       released: false,
       taskID: undefined,
@@ -1079,10 +1381,51 @@ export class BackgroundTaskConcurrency
       this.notifyQueueChange();
       this.pump();
     }
+    return this.ticketFor(entry, deferred.promise, releaseRecord);
+  }
+
+  private ticketFor(
+    entry: QueueEntry,
+    ready: Promise<void>,
+    releaseRecord: (() => void) | undefined,
+  ): BackgroundTaskConcurrencyTicket {
     return {
       id: entry.id,
-      ready: deferred.promise,
+      ready,
+      deferActivation: (onRevoke) => {
+        const state = this.tasks.get(entry.id)?.state;
+        if (
+          entry.released ||
+          entry.revokeActivation ||
+          (state !== 'queued' && state !== 'postponed')
+        )
+          return false;
+        entry.revokeActivation = onRevoke;
+        return true;
+      },
+      claimActivation: () => {
+        if (
+          !this.isActivationPending(entry.id) ||
+          !this.ensureCapacityReservation(entry)
+        )
+          return false;
+        entry.revokeActivation = undefined;
+        return true;
+      },
+      claimDispatch: () =>
+        this.active.has(entry) &&
+        entry.resolve === undefined &&
+        entry.revokeActivation === undefined &&
+        this.tasks.get(entry.id)?.state === 'starting' &&
+        this.ensureCapacityReservation(entry),
       bind: (taskID, options) => this.bind(entry, taskID, options?.share),
+      confirmModelHandoff: (model) => {
+        const confirmed = normalizeModel(model.split('#', 1)[0]);
+        if (entry.taskID === undefined || !entry.modelPinned || !confirmed)
+          return;
+        entry.modelPinned = false;
+        this.migrateTask(entry.taskID, confirmed);
+      },
       settle: (state) => this.release(entry, state),
       noteObservationError: (message) => {
         if (entry.released) return;

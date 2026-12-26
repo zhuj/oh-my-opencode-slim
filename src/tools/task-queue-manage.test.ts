@@ -4,7 +4,10 @@ import {
   BackgroundTaskConcurrencyQueueCancelledError,
   BackgroundTaskTransitionError,
 } from '../utils/background-task-concurrency';
-import { executeTaskQueueManage } from './task-queue-manage';
+import {
+  createTaskQueueManageTool,
+  executeTaskQueueManage,
+} from './task-queue-manage';
 
 const CONFIG = {
   defaultConcurrency: 1,
@@ -18,6 +21,16 @@ const MANAGED_CONTEXT = {
 } as const;
 
 describe('task_queue_manage', () => {
+  test('describes cancelling and clearing the parent queue, not activating work', () => {
+    const { task_queue_manage } = createTaskQueueManageTool({
+      scheduler: new BackgroundTaskConcurrency(CONFIG),
+      shouldManageSession: () => true,
+    });
+    expect(task_queue_manage.description).not.toMatch(/activations?/i);
+    expect(task_queue_manage.description).toMatch(/cancel.*clear/i);
+    expect(task_queue_manage.description).toContain('parent-owned');
+  });
+
   test('rejects unauthorized sessions before mutation', async () => {
     // Given: a queued admission and an unadmitted caller.
     const scheduler = new BackgroundTaskConcurrency(CONFIG);

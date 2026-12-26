@@ -8,7 +8,10 @@ import {
 
 export function createTaskWaitTool(
   options: TaskQueueAuthorizationOptions & {
-    readonly scheduler: BackgroundTaskConcurrencyController;
+    readonly scheduler: Pick<
+      BackgroundTaskConcurrencyController,
+      'waitForTasks'
+    >;
   },
 ): Record<'task_wait', ToolDefinition> {
   return {
