@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -8,8 +8,7 @@ import { parsePatch } from './codec';
 import { createApplyPatchHook } from './index';
 import {
   applyPatch,
-  createFixture,
-  createTempDir,
+  createPatchFixtures,
   expectFiles,
   patch,
   writeFixture,
@@ -36,6 +35,9 @@ async function runHook(root: string, patchText: string, worktree?: string) {
 }
 
 describe('apply-patch/hook', () => {
+  const { createFixture, createTempDir, cleanup } = createPatchFixtures();
+  afterEach(cleanup);
+
   test.each([
     ['blank after EOF', 'x\ny\n', '@@\n-y\n+Y\n*** End of File\n', 'x\nY\n'],
     [

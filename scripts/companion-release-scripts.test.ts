@@ -1,15 +1,8 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { withTmpDir } from '../src/test-utils';
 import {
   companionArchiveNames,
   publishedCompanionManifest,
@@ -28,8 +21,7 @@ import { syncCompanionManifest } from './sync-companion-manifest.mjs';
 const manifestPath = 'src/companion/companion-manifest.json';
 const updaterPath = 'src/companion/updater.ts';
 
-async function fixture(version = '0.1.4') {
-  const root = mkdtempSync(join(tmpdir(), 'omo-companion-release-'));
+async function fixture(root: string, version = '0.1.4') {
   mkdirSync(join(root, 'src/companion'), { recursive: true });
   const release = publishedRelease(version);
   const manifest = await publishedCompanionManifest(release, {
@@ -40,12 +32,11 @@ async function fixture(version = '0.1.4') {
     'export const COMPANION_MANIFEST: CompanionManifest = {\n};\n',
   );
   writeCompanionManifests(manifest, root);
-  return root;
 }
 
 test('preparation only synchronizes plugin manifests from real bytes, without native files or git', async () => {
-  const root = await fixture();
-  try {
+  await withTmpDir('companion-release-', async (root) => {
+    await fixture(root);
     const assetsDir = join(root, 'assets');
     mkdirSync(assetsDir);
     for (const name of companionArchiveNames('0.1.5')) {
@@ -64,14 +55,12 @@ test('preparation only synchronizes plugin manifests from real bytes, without na
     );
     expect(existsSync(join(root, 'companion'))).toBe(false);
     expect(existsSync(join(root, '.git'))).toBe(false);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test('preparation requires all assets and fallback location before any writes', async () => {
-  const root = await fixture();
-  try {
+  await withTmpDir('companion-release-', async (root) => {
+    await fixture(root);
     const before = readFileSync(join(root, manifestPath), 'utf8');
     expect(() => prepareCompanionRelease('0.1.5', undefined, root)).toThrow(
       '--assets-dir',
@@ -83,14 +72,12 @@ test('preparation requires all assets and fallback location before any writes', 
       'fallback manifest',
     );
     expect(readFileSync(join(root, manifestPath), 'utf8')).toBe(before);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test('sync updates once then leaves aligned manifest bytes untouched', async () => {
-  const root = await fixture();
-  try {
+  await withTmpDir('companion-release-', async (root) => {
+    await fixture(root);
     const release = publishedRelease();
     const options = { root, request: releaseRequest(release) };
     expect(await syncCompanionManifest(options)).toEqual({
@@ -105,14 +92,12 @@ test('sync updates once then leaves aligned manifest bytes untouched', async () 
     });
     expect(readFileSync(join(root, manifestPath), 'utf8')).toBe(before);
     expect(readFileSync(join(root, updaterPath), 'utf8')).toBe(updater);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test('sync refuses API errors, incomplete releases, downgrades and same-tag mutations without writes', async () => {
-  const root = await fixture('0.1.5');
-  try {
+  await withTmpDir('companion-release-', async (root) => {
+    await fixture(root, '0.1.5');
     const before = readFileSync(join(root, manifestPath), 'utf8');
     const partial = publishedRelease('0.1.6');
     partial.assets.pop();
@@ -130,9 +115,7 @@ test('sync refuses API errors, incomplete releases, downgrades and same-tag muta
     await expect(
       syncCompanionManifest({ root, request: releaseRequest() }),
     ).rejects.toThrow('immutable tag');
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
 });
 
 test('offline verification is independent of native source, local tags and network', () => {

@@ -1,21 +1,14 @@
-import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { describe, expect, test } from 'bun:test';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { withTmpDir } from '../src/test-utils';
 import { verifyPackagedImportClosure } from './package-imports';
-
-const fixtures: string[] = [];
-afterAll(() => {
-  for (const root of fixtures) rmSync(root, { recursive: true, force: true });
-});
 
 /**
  * Build a throwaway package layout (no installed dependencies) and return the
  * repo root plus a helper to write dist files.
  */
-function createFixture() {
-  const root = mkdtempSync(path.join(tmpdir(), 'omos-package-imports-'));
-  fixtures.push(root);
+function createFixture(root: string) {
   const dist = path.join(root, 'dist');
   mkdirSync(path.join(dist, 'chunks'), { recursive: true });
   mkdirSync(path.join(dist, 'server', 'chunks'), { recursive: true });
@@ -116,65 +109,75 @@ function writeCompleteGraph(write: (file: string, source: string) => void) {
 }
 
 describe('verifyPackagedImportClosure', () => {
-  test('accepts a complete multi-level static and dynamic chunk graph', () => {
-    const { root, write } = createFixture();
-    writeCompleteGraph(write);
+  test('accepts a complete multi-level static and dynamic chunk graph', async () => {
+    await withTmpDir('package-imports-', async (root) => {
+      const { write } = createFixture(root);
+      writeCompleteGraph(write);
 
-    expect(() =>
-      verifyPackagedImportClosure(root, new Set(completeFilePaths)),
-    ).not.toThrow();
+      expect(() =>
+        verifyPackagedImportClosure(root, new Set(completeFilePaths)),
+      ).not.toThrow();
+    });
   });
 
-  test('fails when a static chunk edge is missing from the tarball', () => {
-    const { root, write } = createFixture();
-    writeCompleteGraph(write);
+  test('fails when a static chunk edge is missing from the tarball', async () => {
+    await withTmpDir('package-imports-', async (root) => {
+      const { write } = createFixture(root);
+      writeCompleteGraph(write);
 
-    const packed = new Set(completeFilePaths);
-    packed.delete('dist/chunks/index-abc123.js');
+      const packed = new Set(completeFilePaths);
+      packed.delete('dist/chunks/index-abc123.js');
 
-    expect(() => verifyPackagedImportClosure(root, packed)).toThrow(
-      /dist\/cli\/index\.js imports "\.\.\/chunks\/index-abc123\.js" resolves to dist\/chunks\/index-abc123\.js, which is not included in the npm tarball/,
-    );
+      expect(() => verifyPackagedImportClosure(root, packed)).toThrow(
+        /dist\/cli\/index\.js imports "\.\.\/chunks\/index-abc123\.js" resolves to dist\/chunks\/index-abc123\.js, which is not included in the npm tarball/,
+      );
+    });
   });
 
-  test('fails when a dynamic chunk edge is missing from the tarball', () => {
-    const { root, write } = createFixture();
-    writeCompleteGraph(write);
+  test('fails when a dynamic chunk edge is missing from the tarball', async () => {
+    await withTmpDir('package-imports-', async (root) => {
+      const { write } = createFixture(root);
+      writeCompleteGraph(write);
 
-    const packed = new Set(completeFilePaths);
-    packed.delete('dist/server/chunks/registry-hash2.js');
+      const packed = new Set(completeFilePaths);
+      packed.delete('dist/server/chunks/registry-hash2.js');
 
-    expect(() => verifyPackagedImportClosure(root, packed)).toThrow(
-      /dist\/server\/index\.js dynamically imports "\.\/chunks\/registry-hash2\.js" resolves to dist\/server\/chunks\/registry-hash2\.js, which is not included in the npm tarball/,
-    );
+      expect(() => verifyPackagedImportClosure(root, packed)).toThrow(
+        /dist\/server\/index\.js dynamically imports "\.\/chunks\/registry-hash2\.js" resolves to dist\/server\/chunks\/registry-hash2\.js, which is not included in the npm tarball/,
+      );
+    });
   });
 
-  test('fails when a nested ../ chunk edge is missing from the tarball', () => {
-    const { root, write } = createFixture();
-    writeCompleteGraph(write);
+  test('fails when a nested ../ chunk edge is missing from the tarball', async () => {
+    await withTmpDir('package-imports-', async (root) => {
+      const { write } = createFixture(root);
+      writeCompleteGraph(write);
 
-    const packed = new Set(completeFilePaths);
-    packed.delete('dist/chunks/base-hash4.js');
+      const packed = new Set(completeFilePaths);
+      packed.delete('dist/chunks/base-hash4.js');
 
-    // Make the nested edge the first missing import in sorted file order.
-    write('dist/chunks/index-abc123.js', "export const shared = 'base';");
-    expect(() => verifyPackagedImportClosure(root, packed)).toThrow(
-      /dist\/chunks\/render-789xyz\.js imports "\.\.\/chunks\/base-hash4\.js" resolves to dist\/chunks\/base-hash4\.js, which is not included in the npm tarball/,
-    );
+      // Make the nested edge the first missing import in sorted file order.
+      write('dist/chunks/index-abc123.js', "export const shared = 'base';");
+      expect(() => verifyPackagedImportClosure(root, packed)).toThrow(
+        /dist\/chunks\/render-789xyz\.js imports "\.\.\/chunks\/base-hash4\.js" resolves to dist\/chunks\/base-hash4\.js, which is not included in the npm tarball/,
+      );
+    });
   });
 
-  test('fails when a relative import escapes the packaged dist/ directory', () => {
-    const { root, write } = createFixture();
-    writeCompleteGraph(write);
-    write(
-      'dist/chunks/index-abc123.js',
-      "import { leaked } from '../../src/leaked.js';\nexport const shared = leaked;",
-    );
+  test('fails when a relative import escapes the packaged dist/ directory', async () => {
+    await withTmpDir('package-imports-', async (root) => {
+      const { write } = createFixture(root);
+      writeCompleteGraph(write);
+      write(
+        'dist/chunks/index-abc123.js',
+        "import { leaked } from '../../src/leaked.js';\nexport const shared = leaked;",
+      );
 
-    expect(() =>
-      verifyPackagedImportClosure(root, new Set(completeFilePaths)),
-    ).toThrow(
-      /dist\/chunks\/index-abc123\.js imports "\.\.\/\.\.\/src\/leaked\.js" resolves to "src\/leaked\.js", which is outside the packaged dist\/ directory/,
-    );
+      expect(() =>
+        verifyPackagedImportClosure(root, new Set(completeFilePaths)),
+      ).toThrow(
+        /dist\/chunks\/index-abc123\.js imports "\.\.\/\.\.\/src\/leaked\.js" resolves to "src\/leaked\.js", which is outside the packaged dist\/ directory/,
+      );
+    });
   });
 });

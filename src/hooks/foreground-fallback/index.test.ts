@@ -8,9 +8,7 @@ import {
   spyOn,
   test,
 } from 'bun:test';
-import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
-import * as path from 'node:path';
+import { withTmpDir } from '../../test-utils';
 import { isInternalInitiatorPart } from '../../utils';
 import {
   INTERNAL_INITIATOR_METADATA_KEY,
@@ -1106,88 +1104,86 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
 
   test('a recovered interview refusal reports only the continued turn', async () => {
     jest.useRealTimers();
-    const directory = await fs.mkdtemp(
-      path.join(os.tmpdir(), 'interview-refusal-'),
-    );
-    const { manager, mocks } = fixture();
-    const synthetic = mock(async (_input: Record<string, unknown>) => ({}));
-    const bridge = createV2InterviewBridge(
-      { location: { directory }, session: { synthetic } } as never,
-      { outputFolder: 'interview', autoOpenBrowser: false } as never,
-      {
-        refusalOutcome: (id, messageID) =>
-          manager.pendingRefusalOutcome(id, messageID),
-      },
-    );
-    const sessionID = 'interview-refusal';
-    try {
-      await bridge.handleEvent({
-        type: 'session.execution.started',
-        data: { sessionID },
-      });
-      await bridge.handleContext({
-        sessionID,
-        agent: 'orchestrator',
-        model: {},
-        system: [],
-        tools: {},
-        messages: [
-          {
-            id: 'user-1',
-            role: 'user',
-            content: [{ type: 'text', text: markerText('Test idea') }],
-          },
-        ],
-      });
-      await manager.handleEvent(started(sessionID));
-      // A provider can refuse before the stream produces a finish reason.
-      const { assistantMessageID, error } = failed(sessionID).data;
-      const step = {
-        type: 'session.step.failed',
-        data: { sessionID, assistantMessageID, error },
-      };
-      await bridge.handleEvent(step);
-      await manager.handleEvent(step);
-      expect(
-        manager.pendingRefusalOutcome(sessionID, assistantMessageID),
-      ).toBeUndefined();
-      const terminal = executionFailed(sessionID, error);
-      await manager.handleEvent(terminal);
-      await bridge.handleEvent(terminal);
-      expect(
-        await manager.pendingRefusalOutcome(sessionID, 'assistant-1'),
-      ).toBe('test/b');
-      expect(mocks.promptAsync).toHaveBeenCalledTimes(1);
-      await bridge.handleEvent({
-        type: 'session.execution.started',
-        data: { sessionID },
-      });
-      expect(
-        (
-          await bridge.service.submitState(sessionID, {
-            summary: 'Spec',
-            questions: [],
-          })
-        ).ok,
-      ).toBe(true);
-      await bridge.handleEvent({
-        type: 'session.execution.succeeded',
-        data: { sessionID },
-      });
-      const notices = synthetic.mock.calls.map(([input]) =>
-        String(input.text ?? ''),
+    await withTmpDir('interview-refusal-', async (directory) => {
+      const { manager, mocks } = fixture();
+      const synthetic = mock(async (_input: Record<string, unknown>) => ({}));
+      const bridge = createV2InterviewBridge(
+        { location: { directory }, session: { synthetic } } as never,
+        { outputFolder: 'interview', autoOpenBrowser: false } as never,
+        {
+          refusalOutcome: (id, messageID) =>
+            manager.pendingRefusalOutcome(id, messageID),
+        },
       );
-      expect(
-        notices.filter((text) => text.includes('Interview update failed')),
-      ).toEqual([]);
-      expect(
-        notices.filter((text) => text.includes('Spec updated')),
-      ).toHaveLength(1);
-    } finally {
-      await bridge.dispose();
-      manager.dispose();
-      await fs.rm(directory, { recursive: true, force: true });
-    }
+      const sessionID = 'interview-refusal';
+      try {
+        await bridge.handleEvent({
+          type: 'session.execution.started',
+          data: { sessionID },
+        });
+        await bridge.handleContext({
+          sessionID,
+          agent: 'orchestrator',
+          model: {},
+          system: [],
+          tools: {},
+          messages: [
+            {
+              id: 'user-1',
+              role: 'user',
+              content: [{ type: 'text', text: markerText('Test idea') }],
+            },
+          ],
+        });
+        await manager.handleEvent(started(sessionID));
+        // A provider can refuse before the stream produces a finish reason.
+        const { assistantMessageID, error } = failed(sessionID).data;
+        const step = {
+          type: 'session.step.failed',
+          data: { sessionID, assistantMessageID, error },
+        };
+        await bridge.handleEvent(step);
+        await manager.handleEvent(step);
+        expect(
+          manager.pendingRefusalOutcome(sessionID, assistantMessageID),
+        ).toBeUndefined();
+        const terminal = executionFailed(sessionID, error);
+        await manager.handleEvent(terminal);
+        await bridge.handleEvent(terminal);
+        expect(
+          await manager.pendingRefusalOutcome(sessionID, 'assistant-1'),
+        ).toBe('test/b');
+        expect(mocks.promptAsync).toHaveBeenCalledTimes(1);
+        await bridge.handleEvent({
+          type: 'session.execution.started',
+          data: { sessionID },
+        });
+        expect(
+          (
+            await bridge.service.submitState(sessionID, {
+              summary: 'Spec',
+              questions: [],
+            })
+          ).ok,
+        ).toBe(true);
+        await bridge.handleEvent({
+          type: 'session.execution.succeeded',
+          data: { sessionID },
+        });
+        const notices = synthetic.mock.calls.map(([input]) =>
+          String(input.text ?? ''),
+        );
+        expect(
+          notices.filter((text) => text.includes('Interview update failed')),
+        ).toEqual([]);
+        expect(
+          notices.filter((text) => text.includes('Spec updated')),
+        ).toHaveLength(1);
+      } finally {
+        await bridge.dispose();
+        manager.dispose();
+      }
+    });
   });
 
   test('v2 request rejections survive a successful tool step on the fallback', async () => {

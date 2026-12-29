@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { withTmpDir } from '../src/test-utils';
 
 type Step = {
   uses?: string;
@@ -24,9 +24,8 @@ type Workflow = {
 
 const WORKFLOW = join(import.meta.dir, '..', '.github/workflows/ci.yml');
 
-test('converts line hits and function ranges from LCOV', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'slim-lcov-'));
-  try {
+test('converts line hits and function ranges from LCOV', async () => {
+  await withTmpDir('slim-lcov-', async (dir) => {
     const source = join(dir, 'fixture.ts');
     const lcov = join(dir, 'lcov.info');
     const output = join(dir, 'coverage-final.json');
@@ -63,9 +62,7 @@ test('converts line hits and function ranges from LCOV', () => {
         1: { name: 'missed', loc: { start: { line: 4 }, end: { line: 6 } } },
       },
     });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 });
 
 test('fallow audit consumes the pinned coverage artifact', () => {

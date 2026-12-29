@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import {
   checkForUpdate,
   compareVersions,
@@ -35,7 +35,7 @@ async function waitFor(
 
 /** A temp root, removed by the caller. */
 function makeTempRoot(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'omo-update-notice-'));
+  return createTmpDir('omo-update-notice-');
 }
 
 /**
@@ -53,10 +53,17 @@ function writeInstall(root: string, version: string): URL {
   return pathToFileURL(path.join(root, 'dist', 'tui2.js'));
 }
 
+// Keep missing-manifest probes beyond the bounded package-root walk, so
+// project-local scratch does not let them read the checkout itself.
+function isolatedInstallRoot(root: string): string {
+  return path.join(root, ...Array(10).fill('d'));
+}
+
 /** A module URL whose package root has no manifest at all. */
 function writeInstallWithoutManifest(root: string): URL {
-  fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
-  return pathToFileURL(path.join(root, 'dist', 'tui2.js'));
+  const dist = path.join(isolatedInstallRoot(root), 'dist');
+  fs.mkdirSync(dist, { recursive: true });
+  return pathToFileURL(path.join(dist, 'tui2.js'));
 }
 
 /** The version this checkout declares; the default module URL must find it. */
@@ -303,7 +310,7 @@ describe('resolveInstalledVersion', () => {
         }),
       ).toBe('3.0.4');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -333,7 +340,7 @@ describe('resolveInstalledVersion', () => {
         }),
       ).toBe('3.0.4');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -365,7 +372,7 @@ describe('resolveInstalledVersion', () => {
         }),
       ).toBeUndefined();
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -389,7 +396,7 @@ describe('resolveInstalledVersion', () => {
         }),
       ).toBe('3.0.4');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -423,7 +430,7 @@ describe('resolveInstalledVersion', () => {
         ),
       ).toBe('3.0.4');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -447,16 +454,17 @@ describe('resolveInstalledVersion', () => {
         }),
       ).toBe('3.0.5');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
   test('ignores a manifest that belongs to another package', async () => {
     const root = makeTempRoot();
     try {
-      fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
+      const manifestRoot = isolatedInstallRoot(root);
+      fs.mkdirSync(path.join(manifestRoot, 'dist'), { recursive: true });
       fs.writeFileSync(
-        path.join(root, 'package.json'),
+        path.join(manifestRoot, 'package.json'),
         JSON.stringify({ name: 'some-other-package', version: '9.9.9' }),
       );
 
@@ -464,12 +472,14 @@ describe('resolveInstalledVersion', () => {
         await resolveInstalledVersion(
           {},
           {
-            moduleUrl: pathToFileURL(path.join(root, 'dist', 'tui2.js')),
+            moduleUrl: pathToFileURL(
+              path.join(manifestRoot, 'dist', 'tui2.js'),
+            ),
           },
         ),
       ).toBeUndefined();
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -490,7 +500,7 @@ describe('resolveInstalledVersion', () => {
         }),
       ).toBe('3.0.4');
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 });
@@ -541,7 +551,7 @@ describe('checkForUpdate', () => {
         notify: '3.0.5',
       });
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -558,7 +568,7 @@ describe('checkForUpdate', () => {
         ),
       ).toEqual({ installed: undefined, latest: undefined, notify: undefined });
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 });

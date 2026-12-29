@@ -1,17 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import { findOwnedPackageJson } from './package-root';
 
 let tempDir: string;
 
 beforeEach(() => {
-  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-package-root-'));
+  tempDir = createTmpDir('omos-package-root-');
 });
 
 afterEach(() => {
-  fs.rmSync(tempDir, { recursive: true, force: true });
+  removeTmpDir(tempDir);
 });
 
 function writeManifest(content: string): string {
@@ -52,13 +52,19 @@ describe('findOwnedPackageJson', () => {
   });
 
   test('steps over a manifest belonging to another package', () => {
-    writeManifest(JSON.stringify({ name: 'someone-else', version: '9.9.9' }));
+    const manifestPath = writeManifest(
+      JSON.stringify({ name: 'oh-my-opencode-slim', version: '1.2.3' }),
+    );
+    fs.writeFileSync(
+      path.join(tempDir, 'dist', 'package.json'),
+      JSON.stringify({ name: 'someone-else', version: '9.9.9' }),
+    );
 
     expect(
       findOwnedPackageJson(
         path.join(tempDir, 'dist', 'index.js'),
         'oh-my-opencode-slim',
       ),
-    ).toBeNull();
+    ).toEqual({ path: manifestPath, version: '1.2.3' });
   });
 });

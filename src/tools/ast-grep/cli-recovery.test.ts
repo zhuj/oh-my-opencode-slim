@@ -1,13 +1,12 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import packageJson from '../../../package.json' with { type: 'json' };
+import { withTmpDir } from '../../test-utils';
 
 // Module mocks elsewhere are process-wide; keep binary recovery isolated.
 async function runRecovery(mode: string) {
-  const dir = mkdtempSync(join(tmpdir(), 'omos-sg-recovery-'));
-  try {
+  return withTmpDir(async (dir) => {
     const source = `
       import { mock } from 'bun:test';
       import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -33,7 +32,16 @@ async function runRecovery(mode: string) {
           }
         },
       }));
-      globalThis.fetch = async () => {
+      let missingPackage = false;
+      if (mode === 'download-failure') {
+        mock.module('@ast-grep/cli/package.json', () => {
+          missingPackage = true;
+          throw new Error('optional CLI not installed');
+        });
+      }
+      let downloadUrl;
+      globalThis.fetch = async (url) => {
+        downloadUrl = url;
         downloads++;
         if (mode === 'download-failure' || mode === 'stale-path') throw new Error('download unavailable');
         return new Response(new Uint8Array([0]));
@@ -94,6 +102,7 @@ async function runRecovery(mode: string) {
           },
         });
       console.log('REPORT:' + JSON.stringify({ attempts, acquisitions, downloads, evicted,
+        missingPackage, downloadUrl,
         originalExists: existsSync(initialPath), result }));
     `;
     const proc = Bun.spawn([process.execPath, '-e', source], {
@@ -125,9 +134,7 @@ async function runRecovery(mode: string) {
     if (exitCode !== 0) throw new Error(`Recovery child: ${stderr}`);
     expect(stderr).not.toContain('Unhandled');
     return JSON.parse(stdout.split('REPORT:')[1]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 test('bounds retries when acquisition returns the same unexecutable binary', async () => {
@@ -198,6 +205,9 @@ test.skipIf(process.platform === 'win32')(
     expect(report.attempts).toBe(1);
     expect(report.acquisitions).toBe(1);
     expect(report.downloads).toBe(1);
+    expect(report.missingPackage).toBe(true);
+    const version = packageJson.optionalDependencies['@ast-grep/cli'].slice(1);
+    expect(report.downloadUrl).toContain(`/releases/download/${version}/`);
     expect(report.result.error).toContain('Automatic recovery failed');
   },
 );

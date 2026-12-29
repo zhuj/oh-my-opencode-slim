@@ -1,14 +1,13 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createTmpDir, removeTmpDir } from '../../test-utils';
 
 test.skipIf(process.platform === 'win32').each(['missing', 'shadow'])(
   'discovers and runs the server cache with a different session cwd (%s)',
   async (mode) => {
-    const root = mkdtempSync(join(tmpdir(), 'omos-sg-relative-cache-'));
+    const root = createTmpDir('omos-sg-relative-cache-');
     try {
       const require = createRequire(import.meta.url);
       const pkg = require.resolve('@ast-grep/cli/package.json');
@@ -74,7 +73,7 @@ test.skipIf(process.platform === 'win32').each(['missing', 'shadow'])(
       expect(report.content).toBe('bar(42);\n');
       expect(report.discovered).toBe(report.cache);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   },
 );

@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { withTmpDir } from '../src/test-utils';
 import {
   checkReleaseBump,
   detectBumpKind,
@@ -127,24 +127,24 @@ describe('check-release-bump', () => {
     expect(selectLatestStableTag([])).toBeNull();
   });
 
-  test('CLI scans past beta tags and restores package.json when --restore-version-files rejects a patch bump', () => {
-    const repoDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'check-release-bump-test-'),
-    );
-    const scriptPath = path.resolve(import.meta.dir, 'check-release-bump.mjs');
-    const git = (...args: string[]) =>
-      execFileSync('git', args, {
-        cwd: repoDir,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: 'Test',
-          GIT_AUTHOR_EMAIL: 'test@example.com',
-          GIT_COMMITTER_NAME: 'Test',
-          GIT_COMMITTER_EMAIL: 'test@example.com',
-        },
-      });
-    try {
+  test('CLI scans past beta tags and restores package.json when --restore-version-files rejects a patch bump', async () => {
+    await withTmpDir('check-release-bump-', async (repoDir) => {
+      const scriptPath = path.resolve(
+        import.meta.dir,
+        'check-release-bump.mjs',
+      );
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repoDir,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'Test',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'Test',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+          },
+        });
       git('init');
       fs.writeFileSync(
         path.join(repoDir, 'package.json'),
@@ -199,8 +199,6 @@ describe('check-release-bump', () => {
       expect(minorRes.stderr).toContain(
         'Breaking commit(s) detected since v3.0.10',
       );
-    } finally {
-      fs.rmSync(repoDir, { recursive: true, force: true });
-    }
+    });
   });
 });
