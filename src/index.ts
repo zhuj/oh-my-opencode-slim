@@ -840,8 +840,28 @@ export const OhMyOpenCodeLite: Plugin = async (ctx) => {
           : { ast_grep_replace: astGrep.ast_grep_replace }),
       };
     }
+    const utilityTools: Record<string, ToolDefinition> = {};
+    if (!disabledToolNames.has('get_session_id')) {
+      Object.assign(
+        utilityTools,
+        (await import('./tools/get-session-id')).createGetSessionIdTool(),
+      );
+    }
+    if (!disabledToolNames.has('current_datetime')) {
+      Object.assign(
+        utilityTools,
+        (await import('./tools/current-datetime')).createCurrentDateTimeTool(),
+      );
+    }
+    if (!disabledToolNames.has('resolve_model')) {
+      Object.assign(
+        utilityTools,
+        (await import('./tools/resolve-model')).createResolveModelTool(ctx),
+      );
+    }
     tools = {
       ...nativeTaskTools,
+      ...utilityTools,
       ...interviewTools,
       ...acpRunTools,
       ...(webfetch ? { webfetch } : {}),

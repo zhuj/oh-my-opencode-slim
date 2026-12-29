@@ -33,7 +33,13 @@ export function minimumExpectedToolCount(
   webfetchEnabled = true,
   backgroundJobsMode: BackgroundJobsMode = 'native',
 ): number {
-  const baseline = new Set(['ast_grep_search', 'ast_grep_replace']);
+  const baseline = new Set([
+    'ast_grep_search',
+    'ast_grep_replace',
+    'current_datetime',
+    'get_session_id',
+    'resolve_model',
+  ]);
   if (webfetchEnabled) baseline.add('webfetch');
   if (backgroundJobsMode !== 'off') {
     for (const name of BACKGROUND_TASK_TOOL_NAMES) baseline.add(name);

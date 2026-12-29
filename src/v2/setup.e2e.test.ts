@@ -20,20 +20,11 @@
  *   trip its bust warning, which is written to the plugin log
  *   (`OPENCODE_LOG_DIR` fixture + `flushLoggerForTesting`).
  */
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  jest,
-  spyOn,
-  test,
-} from 'bun:test';
+import { test as bunTest, describe, expect, jest, spyOn } from 'bun:test';
 import * as fs from 'node:fs';
 import { existsSync, readdirSync as readDirSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import type { BundledSkillInfo } from '../cli/custom-skills';
 import { withTuiAttachment } from '../companion/attachment-test-helper';
@@ -41,6 +32,7 @@ import { stateFilePath } from '../companion/manager';
 import { RuntimeConfig } from '../config/runtime';
 import { acquireMarketplaceLease } from '../marketplace/lease';
 import { MarketplaceStore } from '../marketplace/store';
+import { withTmpDir } from '../test-utils';
 import { INTERNAL_INITIATOR_METADATA_KEY } from '../utils/internal-initiator';
 import { flushLoggerForTesting } from '../utils/logger';
 import { tick } from '../utils/test-timers';
@@ -479,33 +471,96 @@ describe('createV2Setup e2e', () => {
     await flushLoggerForTesting();
   };
 
-  beforeEach(async () => {
-    originalEnv = { ...process.env };
-    fixtureRoot = await mkdtemp(path.join(tmpdir(), 'omo-v2-setup-e2e-'));
-    projectDir = path.join(fixtureRoot, 'project');
-    configDir = path.join(fixtureRoot, 'config');
-    logDir = path.join(fixtureRoot, 'logs');
-    await mkdir(path.join(projectDir, '.opencode'), { recursive: true });
-    await Bun.write(
-      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-      // Minimal fixture: empty plugin config with the companion disabled so
-      // factory init stays hermetic (no user config, no side processes).
-      JSON.stringify({ companion: { enabled: false } }),
-    );
-    process.env.OPENCODE_CONFIG_DIR = configDir;
-    process.env.XDG_CONFIG_HOME = path.join(fixtureRoot, 'xdg-config');
-    process.env.XDG_DATA_HOME = path.join(fixtureRoot, 'xdg-data');
-    process.env.XDG_CACHE_HOME = path.join(fixtureRoot, 'xdg-cache');
-    process.env.OPENCODE_LOG_DIR = logDir;
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-  });
+  const inFixture =
+    <Args extends unknown[]>(run: (...args: Args) => unknown) =>
+    (...args: Args) =>
+      withTmpDir('v2-setup-native-mock-', async (root) => {
+        originalEnv = { ...process.env };
+        fixtureRoot = root;
+        projectDir = path.join(root, 'project');
+        configDir = path.join(root, 'config');
+        logDir = path.join(root, 'logs');
+        try {
+          await mkdir(path.join(projectDir, '.opencode'), { recursive: true });
+          await Bun.write(
+            path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+            JSON.stringify({ companion: { enabled: false } }),
+          );
+          process.env.OPENCODE_CONFIG_DIR = configDir;
+          process.env.XDG_CONFIG_HOME = path.join(root, 'xdg-config');
+          process.env.XDG_DATA_HOME = path.join(root, 'xdg-data');
+          process.env.XDG_CACHE_HOME = path.join(root, 'xdg-cache');
+          process.env.OPENCODE_LOG_DIR = logDir;
+          delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+          await run(...args);
+        } finally {
+          for (const key of Object.keys(process.env)) {
+            if (!(key in originalEnv)) delete process.env[key];
+          }
+          Object.assign(process.env, originalEnv);
+        }
+      });
 
-  afterEach(async () => {
-    for (const key of Object.keys(process.env)) {
-      if (!(key in originalEnv)) delete process.env[key];
+  const test = Object.assign(
+    (name: string, run: () => unknown, timeout?: number) =>
+      bunTest(name, inFixture(run), timeout),
+    {
+      each:
+        <T>(rows: readonly T[]) =>
+        (name: string, run: (value: T) => unknown, timeout?: number) =>
+          bunTest.each([...rows])(name, inFixture(run), timeout),
+    },
+  );
+
+  test('native utility tools use invocation identity and honor disable gates', async () => {
+    const configPath = path.join(
+      projectDir,
+      '.opencode',
+      'oh-my-opencode-slim.json',
+    );
+    for (const disabled of [false, true]) {
+      await Bun.write(
+        configPath,
+        JSON.stringify({
+          companion: { enabled: false },
+          backgroundJobs: { mode: 'off' },
+          disabled_tools: disabled
+            ? ['get_session_id', 'current_datetime', 'resolve_model']
+            : [],
+        }),
+      );
+      const { ctx, calls } = makeMockV2Context(projectDir);
+      const cleanup = await createV2Setup()(ctx);
+      try {
+        const getID = calls.toolAdds.find(
+          ({ name }) => name === 'get_session_id',
+        );
+        const datetime = calls.toolAdds.find(
+          ({ name }) => name === 'current_datetime',
+        );
+        const resolveModel = calls.toolAdds.find(
+          ({ name }) => name === 'resolve_model',
+        );
+        if (disabled) {
+          expect([getID, datetime, resolveModel]).toEqual([
+            undefined,
+            undefined,
+            undefined,
+          ]);
+        } else {
+          if (!getID || !datetime || !resolveModel)
+            throw new Error('Expected all three utility registrations');
+          expect(
+            await getID.execute({}, { sessionID: 'ses_invocation' }),
+          ).toEqual({ content: 'ses_invocation' });
+          expect(
+            await datetime.execute({ format: 'YYYY-MM-DD', utc: true }, {}),
+          ).toEqual({ content: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
+        }
+      } finally {
+        await cleanup();
+      }
     }
-    Object.assign(process.env, originalEnv);
-    await rm(fixtureRoot, { recursive: true, force: true });
   });
 
   test('task_status recovers follow-up IDs from one native page without reading child state', async () => {

@@ -24,6 +24,14 @@ specification or patch in assistant text. Use it once per interview turn: the
 kickoff carries the full spec, and later turns carry a one-line status, an
 optional unified diff against the current spec body, and questions.
 
+## Session and model utilities
+
+- `get_session_id` returns the ID of the session calling the tool.
+- `current_datetime` returns the time at invocation. Use `utc: true` for UTC; the output format accepts `YYYY`, `MM`, `DD`, `HH`, `mm`, and `ss`.
+- `resolve_model` lists matching executable model references. Select an exact returned reference to preserve literal suffixes and aliases.
+
+Disable any of these tools by its name in `disabled_tools`.
+
 ## Web Fetch
 
 Enhanced version of OpenCode's built-in `webfetch`. Overrides the default when
