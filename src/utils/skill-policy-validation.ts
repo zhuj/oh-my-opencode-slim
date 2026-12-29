@@ -79,9 +79,13 @@ export function assertSkillNames(
 ): void {
   for (const name of Array.isArray(value) ? value : [value]) {
     if (typeof name !== 'string') continue;
-    if (directives)
-      assertSkillPattern(/^[!?]/.test(name) ? name.slice(1) : name, context);
-    else assertSkillIdentifier(name, context);
+    if (directives) {
+      const token = name.trim();
+      assertSkillPattern(
+        /^[!?]/.test(token) ? token.slice(1).trim() : token,
+        context,
+      );
+    } else assertSkillIdentifier(name, context);
   }
 }
 

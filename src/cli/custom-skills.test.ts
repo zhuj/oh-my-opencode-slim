@@ -1,21 +1,28 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { createTmpDir, removeTmpDir, withTmpDir } from '../test-utils';
+import { InvalidSkillPolicyError } from '../utils/skill-policy-validation';
 import {
   buildBundledSkillInfos,
+  CUSTOM_SKILLS,
   removeLegacySkillSyncState,
 } from './custom-skills';
 
 const EMPTY_MANAGED_HASH =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
-const _initialHome = os.homedir();
+
+const roots: string[] = [];
 
 function tmpDir(): string {
-  return fs.realpathSync(
-    fs.mkdtempSync(path.join(os.tmpdir(), 'omos-skills-')),
-  );
+  const root = createTmpDir();
+  roots.push(root);
+  return fs.realpathSync(root);
 }
+
+afterEach(() => {
+  for (const root of roots.splice(0)) removeTmpDir(root);
+});
 
 function writeSkill(root: string, name: string, skillMd: string): void {
   const dir = path.join(root, 'src', 'skills', name);
@@ -50,6 +57,31 @@ describe('buildBundledSkillInfos', () => {
         path.join('src', 'skills', 'deepwork', 'SKILL.md'),
       ),
     ).toBe(true);
+  });
+
+  test.each(['123', '?123', '*123', 'wild?card', 'wild*card'])(
+    'rejects an invalid explicit bundle identity %s before returning a partial catalog',
+    (name) => {
+      const root = tmpDir();
+      writeSkill(root, 'deepwork', '---\nname: deepwork\n---\nbody');
+      writeSkill(root, 'reflect', `---\nname: ${name}\n---\nbody`);
+      expect(() => buildBundledSkillInfos(root)).toThrow(
+        InvalidSkillPolicyError,
+      );
+    },
+  );
+
+  test('validates registered skill identities even when the source is missing', () => {
+    const skill = CUSTOM_SKILLS[0];
+    const original = skill.name;
+    try {
+      Reflect.set(skill, 'name', '123');
+      expect(() => buildBundledSkillInfos(tmpDir())).toThrow(
+        InvalidSkillPolicyError,
+      );
+    } finally {
+      Reflect.set(skill, 'name', original);
+    }
   });
 
   test('falls back to registry metadata when frontmatter is missing', () => {
@@ -180,6 +212,7 @@ describe('removeLegacySkillSyncState', () => {
 
     expect(result).toEqual({
       kept: [],
+      backedUp: [],
       manifestUnreadable: false,
     });
     expect(fs.existsSync(path.join(configDir, 'skills', 'deepwork'))).toBe(
@@ -255,6 +288,35 @@ describe('removeLegacySkillSyncState', () => {
     );
   });
 
+  test('moves a disabled customized skill out of discovery without losing its bytes', async () => {
+    await withTmpDir('disabled-custom-skill-', async (configDir) => {
+      const legacy = path.join(configDir, '.oh-my-opencode-slim');
+      const skill = path.join(configDir, 'skills', 'reflect');
+      await fs.promises.mkdir(legacy, { recursive: true });
+      await fs.promises.mkdir(skill, { recursive: true });
+      await fs.promises.writeFile(
+        path.join(legacy, 'skills-manifest.json'),
+        JSON.stringify({ skills: { reflect: { status: 'customized' } } }),
+      );
+      await fs.promises.writeFile(path.join(skill, 'SKILL.md'), 'user edits');
+      const result = removeLegacySkillSyncState(configDir, ['reflect']);
+      expect(result.backedUp).toEqual(['reflect']);
+      expect(result.kept).toEqual([]);
+      expect(fs.existsSync(skill)).toBe(false);
+      expect(
+        await fs.promises.readFile(
+          path.join(
+            configDir,
+            '.oh-my-opencode-slim-skill-backups',
+            'reflect',
+            'SKILL.md',
+          ),
+          'utf8',
+        ),
+      ).toBe('user edits');
+    });
+  });
+
   test('keeps managed skills edited after their last sync', () => {
     const configDir = tmpDir();
     const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
@@ -310,6 +372,7 @@ describe('removeLegacySkillSyncState', () => {
 
     expect(result).toEqual({
       kept: [],
+      backedUp: [],
       manifestUnreadable: false,
     });
     expect(fs.existsSync(path.join(configDir, 'skills', 'keep'))).toBe(true);

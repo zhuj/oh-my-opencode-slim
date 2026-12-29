@@ -2,14 +2,24 @@ import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
 } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { matchesListFilter, splitListFilter } from '../config/list-filter';
 import { getConfigDir } from '../config/paths';
+import { FRONTMATTER_PATTERN } from '../utils/frontmatter';
+import {
+  assertSkillIdentifier,
+  assertSkillNames,
+  InvalidSkillPolicyError,
+} from '../utils/skill-policy-validation';
 import { CUSTOM_SKILLS } from './custom-skills-registry';
+
+export { CUSTOM_SKILLS };
 
 export interface BundledSkillInfo {
   id: string;
@@ -49,7 +59,7 @@ function resolveSkillAutoinvoke(
 /** Parse the `---` frontmatter block of a SKILL.md into flat string values. */
 function parseFrontmatter(text: string): Record<string, string> {
   const out: Record<string, string> = {};
-  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  const m = FRONTMATTER_PATTERN.exec(text);
   if (!m) return out;
   for (const line of m[1].split(/\r?\n/)) {
     const kv = /^([\w-]+):\s*(.+)$/.exec(line);
@@ -64,7 +74,7 @@ function parseFrontmatter(text: string): Record<string, string> {
 
 /** Strip the frontmatter block so `content` is prompt body only. */
 export function stripFrontmatter(text: string): string {
-  return text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+  return text.replace(FRONTMATTER_PATTERN, '');
 }
 
 /**
@@ -77,17 +87,24 @@ export function stripFrontmatter(text: string): string {
 export function buildBundledSkillInfos(
   packageRoot: string,
   autoinvoke?: SkillAutoinvokeConfig,
+  disabled: readonly string[] = [],
 ): BundledSkillInfo[] {
+  assertSkillNames(disabled, 'disabled bundled skill names');
+  for (const skill of CUSTOM_SKILLS)
+    assertSkillIdentifier(skill.name, 'bundled skill registry');
+  const skip = new Set(disabled);
   const filter = Array.isArray(autoinvoke)
     ? splitListFilter(autoinvoke)
     : undefined;
   const infos: BundledSkillInfo[] = [];
   for (const skill of CUSTOM_SKILLS) {
+    if (skip.has(skill.name)) continue;
     try {
       const mdPath = join(packageRoot, skill.sourcePath, 'SKILL.md');
       if (!existsSync(mdPath)) continue;
       const raw = readFileSync(mdPath, 'utf-8').replace(/^\uFEFF/, '');
       const fm = parseFrontmatter(raw);
+      if (fm.name !== undefined) assertSkillIdentifier(fm.name, mdPath);
       const resolvedAutoinvoke = resolveSkillAutoinvoke(
         skill.name,
         autoinvoke,
@@ -103,7 +120,8 @@ export function buildBundledSkillInfos(
         path: mdPath,
         content: stripFrontmatter(raw).trim(),
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof InvalidSkillPolicyError) throw error;
       // Unreadable skill source: skip rather than break registration.
     }
   }
@@ -111,8 +129,10 @@ export function buildBundledSkillInfos(
 }
 
 export interface LegacySkillCleanupResult {
-  /** Customized/conflict copies kept in place. */
+  /** Customized/conflict copies kept — they shadow the in-process registration. */
   kept: string[];
+  /** Disabled customized/conflict copies moved outside the host skill scan. */
+  backedUp: string[];
   /** Legacy state dir existed but the manifest was unreadable. */
   manifestUnreadable: boolean;
 }
@@ -172,14 +192,18 @@ function legacySkillHash(dir: string): string {
  * its staging dirs, and the managed skill copies it tracked). The host loads
  * skills straight from the skills directory, so stale managed copies would
  * keep loading and shadow the in-process registrations. User-authored skills
- * are not tracked in the manifest and are never touched. Customized or
- * conflict copies are kept so user edits win.
+ * are not tracked in the manifest and are never touched. Customized copies of
+ * ENABLED skills are kept (user edits win); customized copies of DISABLED
+ * skills are renamed aside so they stop shadowing while the data survives.
  */
 export function removeLegacySkillSyncState(
   configDir = getConfigDir(),
+  disabled: readonly string[] = [],
 ): LegacySkillCleanupResult {
+  assertSkillNames(disabled, 'disabled bundled skill names');
   const result: LegacySkillCleanupResult = {
     kept: [],
+    backedUp: [],
     manifestUnreadable: false,
   };
   const legacyDir = legacySkillSyncDirectory(configDir);
@@ -197,6 +221,7 @@ export function removeLegacySkillSyncState(
     return result;
   }
   const skillsDir = join(configDir, 'skills');
+  const disabledSet = new Set(disabled);
   for (const [name, entry] of Object.entries(entries)) {
     // Reject directory aliases as well as path traversal from JSON names.
     if (!name || name === '.' || name === '..' || basename(name) !== name) {
@@ -213,6 +238,19 @@ export function removeLegacySkillSyncState(
         legacySkillHash(dir) !== entry.lastManagedHash;
     } catch {
       // Never remove a skill whose contents cannot be verified.
+    }
+    if (customized && disabledSet.has(name)) {
+      try {
+        const backupDir = join(configDir, '.oh-my-opencode-slim-skill-backups');
+        const backup = join(backupDir, name);
+        mkdirSync(backupDir, { recursive: true });
+        if (existsSync(backup)) throw new Error('Skill backup already exists');
+        renameSync(dir, backup);
+        result.backedUp.push(name);
+      } catch {
+        result.kept.push(name);
+      }
+      continue;
     }
     if (customized) {
       result.kept.push(name);
