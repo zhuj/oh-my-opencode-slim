@@ -67,6 +67,8 @@ export interface ResolveMarketplaceActivationOptions {
   readonly pluginVersion: string;
   readonly availableSkillNames?: readonly string[];
   readonly availableMcpNames: readonly string[];
+  readonly disabledSkillNames?: readonly string[];
+  readonly disabledMcpNames?: readonly string[];
   /**
    * Complete pre-mutation runtime identity set: builtins, aliases, custom/ACP,
    * and host agent names. Entries are normalized with normalizeAgentName.
@@ -196,8 +198,19 @@ export function resolveMarketplaceActivation(
       );
     }
   }
-  const skills = new Set(options.availableSkillNames ?? []);
-  const mcps = new Set(options.availableMcpNames);
+  const disabledSkills = new Set(options.disabledSkillNames);
+  const disabledMcps = new Set(options.disabledMcpNames);
+  const skills = new Set(
+    (options.availableSkillNames ?? []).filter(
+      (name) => !disabledSkills.has(name),
+    ),
+  );
+  const mcps = new Set(
+    options.availableMcpNames.filter((name) => !disabledMcps.has(name)),
+  );
+  const mcpNamespaces = new Map(
+    [...mcps].map((name) => [name, name.replace(/[^a-zA-Z0-9_-]/g, '_')]),
+  );
   const claimed = new Set<string>();
   const reservedNames = new Set(
     [...options.reservedAgentNames].map(normalizeAgentName),
@@ -265,7 +278,9 @@ export function resolveMarketplaceActivation(
     const requiredMcps = [...new Set([...inheritedMcps, ...manifest.mcps])];
     const inheritedMcpSet = new Set(inheritedMcps);
     const missingSkills = manifest.skills.filter(
-      (name) => options.availableSkillNames !== undefined && !skills.has(name),
+      (name) =>
+        disabledSkills.has(name) ||
+        (options.availableSkillNames !== undefined && !skills.has(name)),
     );
     const missingMcps = requiredMcps.filter((name) => !mcps.has(name));
     if (missingSkills.length || missingMcps.length) {
@@ -286,7 +301,11 @@ export function resolveMarketplaceActivation(
       continue;
     }
     const effectiveMcps = requiredMcps;
-    const ambiguous = ambiguousMcpNamespaces(effectiveMcps, mcps);
+    const ambiguous = ambiguousMcpNamespaces(
+      effectiveMcps,
+      mcps,
+      mcpNamespaces,
+    );
     if (ambiguous.length) {
       diagnostics.push(
         diagnostic(
