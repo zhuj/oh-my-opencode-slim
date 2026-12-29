@@ -156,6 +156,15 @@ function toV1Message(m: Record<string, unknown>) {
       ...(m.finish !== undefined ? { finish: m.finish } : {}),
       ...(m.rawFinish !== undefined ? { rawFinish: m.rawFinish } : {}),
       ...(m.error !== undefined ? { error: m.error } : {}),
+      ...(isRecord(m.tokens) ? { tokens: m.tokens } : {}),
+      ...(isRecord(m.model)
+        ? {
+            model: {
+              providerID: m.model.providerID,
+              modelID: m.model.id ?? m.model.modelID,
+            },
+          }
+        : {}),
     },
     parts:
       text === undefined
@@ -181,8 +190,8 @@ export function resetClientShimGenerationWarnings(): void {
   warnedListUnavailable = false;
 }
 
-/** v1 body model (`{providerID, modelID}`) → v2 model ref
- * (`{id, providerID}`). */
+/** v1 body model (`{providerID, modelID, variant?}`) → v2 model ref
+ * (`{id, providerID, variant?}`). */
 function modelRefFromBody(body: {
   model?: {
     id?: string;
@@ -262,7 +271,21 @@ function toV1SessionInfo(
   if (typeof info.agent === 'string') out.agent = info.agent;
   // v2 Session.Info.outcome appears only on terminal transition.
   if (typeof info.outcome === 'string') out.outcome = info.outcome;
-  if (isRecord(info.model)) out.model = info.model;
+  if (isRecord(info.model)) {
+    out.model = {
+      ...(typeof info.model.providerID === 'string'
+        ? { providerID: info.model.providerID }
+        : {}),
+      ...(typeof (info.model.id ?? info.model.modelID) === 'string'
+        ? { modelID: info.model.id ?? info.model.modelID }
+        : {}),
+      ...(typeof info.model.variant === 'string'
+        ? { variant: info.model.variant }
+        : {}),
+    };
+  }
+  if (isRecord(info.tokens)) out.tokens = info.tokens;
+  if (isRecord(info.summary)) out.summary = info.summary;
   if (isRecord(info.metadata)) out.metadata = info.metadata;
   // v2 carries the directory on `location` (Location.Ref); v1 had it flat.
   if (isRecord(info.location)) {
@@ -372,7 +395,7 @@ export function buildPluginInput(
   resolveDefaultAgent?: ExperimentalV2['resolveDefaultAgent'],
   modelSnapshot?: V2ModelListSnapshot,
 ): Record<string, unknown> & { experimental_v2: ExperimentalV2 } {
-  const s = ctx.session;
+  const s = ctx.session ?? ({} as V2Context['session']);
   const permission = ctx.permission;
   const modelDomain = ctx.model;
   const listModels = modelDomain?.list
@@ -386,15 +409,37 @@ export function buildPluginInput(
   const client = {
     ...(listModels ? { model: { list: listModels } } : {}),
     session: {
-      get: async (
-        args: Record<string, unknown> & { signal?: AbortSignal },
-      ) => ({
-        data: await s.get(
-          { sessionID: sessionIDOf(args) },
-          args.signal ? { signal: args.signal } : undefined,
-        ),
-      }),
-      // Expose `abort` only when the host can really
+      // `get` is exposed only when the host provides session.get — callers
+      // like the result-mode probe use method presence as the capability
+      // signal, so a degraded stub here would fake verification ability.
+      ...(s.get
+        ? {
+            get: async (
+              args: Record<string, unknown> & { signal?: AbortSignal },
+            ) => {
+              const response = await s.get?.(
+                { sessionID: sessionIDOf(args) },
+                args.signal ? { signal: args.signal } : undefined,
+              );
+              if (!isRecord(response)) return { data: response };
+              const info = isRecord(response.data) ? response.data : response;
+              const directory = isRecord(info.location)
+                ? info.location.directory
+                : undefined;
+              const model = isRecord(info.model) ? info.model : undefined;
+              return {
+                data: {
+                  ...info,
+                  ...(typeof directory === 'string' ? { directory } : {}),
+                  ...(model && typeof model.id === 'string'
+                    ? { model: { ...model, modelID: model.id } }
+                    : {}),
+                },
+              };
+            },
+          }
+        : {}),
+      // Same rule as `get`: expose `abort` only when the host can really
       // interrupt. A stub that resolves after logging would let callers
       // (such as native task_cancel) report an accepted stop that never happened.
       ...(s.interrupt
@@ -514,15 +559,20 @@ export function buildPluginInput(
           // CURRENT model without a variant opinion must not reset the
           // host-side reasoning-effort variant (wake-variant-reset).
           let skipSwitch = false;
-          try {
-            const info = await s.get({ sessionID: sessionIDOf(args) });
-            const current = isRecord(info) ? info.model : undefined;
-            skipSwitch =
-              isRecord(current) &&
-              current.providerID === ref.providerID &&
-              current.id === ref.id;
-          } catch {
-            // An unreadable pin must not suppress the requested switch.
+          if (s.get) {
+            try {
+              const info = await s.get({ sessionID: sessionIDOf(args) });
+              const current = isRecord(info) ? info.model : undefined;
+              const pinMatchesCurrent =
+                isRecord(current) &&
+                current.providerID === ref.providerID &&
+                (current.id ?? current.modelID) === ref.id;
+              if (pinMatchesCurrent) {
+                skipSwitch = true;
+              }
+            } catch {
+              // Fail-soft: cannot prove the pin matches — switch as before.
+            }
           }
           if (!skipSwitch) {
             // The prompt delivery is the load-bearing action: a failed
@@ -621,6 +671,29 @@ export function buildPluginInput(
         });
       },
     },
+    ...(listModels
+      ? {
+          provider: {
+            list: async () => {
+              const result = await listModels();
+              if (!result) return undefined;
+              const providers = new Map<
+                string,
+                { id: string; models: Record<string, unknown> }
+              >();
+              for (const row of result.data) {
+                let provider = providers.get(row.provider);
+                if (!provider) {
+                  provider = { id: row.provider, models: Object.create(null) };
+                  providers.set(row.provider, provider);
+                }
+                provider.models[row.id] = { id: row.id, limit: row.limit };
+              }
+              return { data: { all: [...providers.values()] } };
+            },
+          },
+        }
+      : {}),
   };
 
   const directory = resolveV2Directory(ctx);
@@ -637,6 +710,10 @@ export function buildPluginInput(
       hasCd: ctx.tool?.list
         ? async () => (await ctx.tool.list?.())?.some(({ id }) => id === 'cd')
         : undefined,
+    },
+    project: {
+      id: ctx.location?.project?.id ?? 'global',
+      directory: ctx.location?.project?.directory ?? directory,
     },
     directory,
     worktree: directory,

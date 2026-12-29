@@ -1028,6 +1028,28 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
     manager.dispose();
   });
 
+  test('v2 no-route follows the selected alias, not a shared API name', async () => {
+    const { manager, session, info, switchModel, durable } = fixture({
+      chains: { orchestrator: ['test/a', 'test/b'] },
+    });
+    const selected = { ...durable, id: 'b', modelID: 'a' };
+    info.model = selected;
+    installV2History(session, [
+      { id: 'user', type: 'user', time: { created: Date.now() - 1 } },
+    ]);
+    const event = noRoute('alias');
+    event.data.error.message = 'No model is available for session alias';
+    for (const mapped of mapV2EventToV1(event))
+      await manager.handleEvent(mapped);
+    // Scan from the head: b failed, so a is still available.
+    expect(switchModel).toHaveBeenCalledTimes(1);
+    expect(switchModel).toHaveBeenCalledWith('alias', {
+      providerID: 'test',
+      id: 'a',
+    });
+    manager.dispose();
+  });
+
   test('v2 no-route falls back when the session has no selected model', async () => {
     const { manager, session, mocks, switchModel, info } = fixture();
     info.model = undefined;
@@ -1064,8 +1086,15 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
       type: 'session.created',
       properties: { info: { id: 'native-child', parentID: 'parent' } },
     });
-    for (const event of mapV2EventToV1(noRoute('native-child')))
+    const failure = { ...noRoute('native-child'), id: 'evt_native_no_route' };
+    for (const event of mapV2EventToV1(failure))
       await manager.handleEvent(event);
+    await expect(manager.pendingExecutionOutcome(failure)).resolves.toBe(
+      'test/b',
+    );
+    const repeated = { ...failure, id: 'evt_native_no_route_repeat' };
+    await manager.handleEvent(repeated);
+    expect(manager.pendingExecutionOutcome(repeated)).toBeUndefined();
     expect(switchModel).toHaveBeenCalledWith('native-child', {
       providerID: 'test',
       id: 'b',
@@ -1111,8 +1140,7 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
         { location: { directory }, session: { synthetic } } as never,
         { outputFolder: 'interview', autoOpenBrowser: false } as never,
         {
-          refusalOutcome: (id, messageID) =>
-            manager.pendingRefusalOutcome(id, messageID),
+          refusalOutcome: (raw) => manager.pendingExecutionOutcome(raw),
         },
       );
       const sessionID = 'interview-refusal';

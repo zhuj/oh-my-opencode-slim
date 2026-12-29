@@ -20,32 +20,42 @@
  *   trip its bust warning, which is written to the plugin log
  *   (`OPENCODE_LOG_DIR` fixture + `flushLoggerForTesting`).
  */
-import { test as bunTest, describe, expect, jest, spyOn } from 'bun:test';
+import { describe, expect, jest, spyOn } from 'bun:test';
 import * as fs from 'node:fs';
 import { existsSync, readdirSync as readDirSync, readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import type { BundledSkillInfo } from '../cli/custom-skills';
+import { Schema, type StandardSchemaV1 } from 'effect';
+import { type BundledSkillInfo, CUSTOM_SKILLS } from '../cli/custom-skills';
 import { withTuiAttachment } from '../companion/attachment-test-helper';
 import { stateFilePath } from '../companion/manager';
 import { RuntimeConfig } from '../config/runtime';
+import * as runtimePackage from '../hooks/auto-update-checker/runtime-package';
+import { OhMyOpenCodeLite } from '../index';
 import { acquireMarketplaceLease } from '../marketplace/lease';
 import { MarketplaceStore } from '../marketplace/store';
-import { withTmpDir } from '../test-utils';
+import { scratchFixtureTest } from '../scratch-fixture-test';
 import { INTERNAL_INITIATOR_METADATA_KEY } from '../utils/internal-initiator';
 import { flushLoggerForTesting } from '../utils/logger';
-import { tick } from '../utils/test-timers';
+import { createTimerHarness, tick } from '../utils/test-timers';
 import * as configWatch from './config-watch';
 import { FRESH_DELEGATION_POLICY } from './fresh-delegation';
+import { CONTINUE_WAKE } from './internal-admissions';
+import { acquireNativeAdmissionRuntime } from './native-admission';
+import { nativeActivationNotifier } from './native-admission-notice';
 import { compilePermissionPolicy } from './permissions';
 import type { SessionPresetRecord } from './session-presets';
 import { createV2Setup } from './setup';
 import type {
+  V2Cleanup,
   V2Context,
+  V2PermissionEvaluationEvent,
   V2PermissionRule,
+  V2ProjectSkillInfo,
   V2SessionPresetRpcHandlers,
   V2SessionPromptEvent,
+  V2ToolDefinition,
 } from './types';
 
 type CapturedTool = {
@@ -107,6 +117,7 @@ function createEventQueue() {
   let resolveNext:
     | ((r: IteratorResult<Record<string, unknown>>) => void)
     | undefined;
+  let rejectNext: ((reason: Error) => void) | undefined;
   let returnCalled = false;
   let pulled = 0;
   let resolveDrained: (() => void) | undefined;
@@ -125,14 +136,16 @@ function createEventQueue() {
       }
       resolveDrained?.();
       resolveDrained = undefined;
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         resolveNext = resolve;
+        rejectNext = reject;
       });
     },
     return: () => {
       returnCalled = true;
       resolveNext?.({ value: undefined, done: true });
       resolveNext = undefined;
+      rejectNext = undefined;
       pending.length = 0;
       return Promise.resolve({ value: undefined, done: true });
     },
@@ -149,12 +162,20 @@ function createEventQueue() {
       if (returnCalled) return; // pump closed — dropped
       const resolve = resolveNext;
       resolveNext = undefined;
+      rejectNext = undefined;
       if (resolve) {
         pulled += 1;
         resolve({ value: event, done: false });
       } else {
         pending.push(event);
       }
+    },
+    end: () => iterator.return?.(),
+    fail(error: Error) {
+      if (!rejectNext) throw new Error('No pending event read');
+      rejectNext(error);
+      resolveNext = undefined;
+      rejectNext = undefined;
     },
     pulled: () => pulled,
     drained: () =>
@@ -450,6 +471,149 @@ function v2UsageEvent(
   };
 }
 
+type NativePermissionSession = {
+  id: string;
+  parentID?: string;
+  agent?: string;
+  permissions?: V2PermissionRule[];
+  metadata?: Record<string, unknown>;
+};
+
+/** Model the pinned host order: agent rules first, genuine inherited session
+ * rules last; a native deny is final before the evaluate hook is reached. */
+function nativePermissionFixture(
+  ctx: V2Context,
+  calls: MockCalls,
+  skippedProjection?: string,
+) {
+  const sessions = new Map<string, NativePermissionSession>();
+  const writes: unknown[] = [];
+  const global: V2PermissionRule = {
+    action: '*',
+    resource: '*',
+    effect: 'allow',
+  };
+  const native = [
+    'explore',
+    'foreign',
+    ...(skippedProjection ? [skippedProjection] : []),
+  ].map((id) => ({ id, permissions: [global] }));
+  const transform = ctx.agent.transform.bind(ctx.agent);
+  ctx.agent.transform = (apply) =>
+    transform((draft) =>
+      apply({
+        ...draft,
+        list: () => native,
+        update: (name, edit) => {
+          if (name !== skippedProjection) draft.update(name, edit);
+        },
+      }),
+    );
+  const nativeAgents = () => [
+    ...native,
+    ...[...calls.agentDrafts].map(([id, draft]) => ({
+      id,
+      permissions: [
+        ...((draft.permissions ?? []) as V2PermissionRule[]),
+        global,
+        ...(id === 'observer'
+          ? ([
+              { action: 'read', resource: 'blocked/*', effect: 'deny' },
+              { action: 'read', resource: 'confirm/*', effect: 'ask' },
+            ] as const)
+          : []),
+      ],
+    })),
+  ];
+  ctx.agent.list = async () => nativeAgents();
+  ctx.session.get = async ({ sessionID }) =>
+    structuredClone(sessions.get(sessionID));
+  ctx.session.update = async ({ sessionID, ...fields }) => {
+    const session = sessions.get(sessionID);
+    if (!session) throw new Error('Unknown session');
+    writes.push(structuredClone({ sessionID, ...fields }));
+    Object.assign(session, structuredClone(fields));
+  };
+  let evaluate:
+    | ((event: V2PermissionEvaluationEvent) => void | Promise<void>)
+    | undefined;
+  const effect = async (input: Omit<V2PermissionEvaluationEvent, 'effect'>) => {
+    const session = sessions.get(input.sessionID);
+    if (!session) throw new Error('Unknown session');
+    const agent = nativeAgents().find(
+      ({ id }) => id === (input.agent ?? session.agent),
+    );
+    const policy = compilePermissionPolicy({
+      baselineRules: agent?.permissions ?? [],
+      hostRules: session.permissions ?? [],
+    });
+    const effects = input.resources.map((resource) =>
+      policy.decide(input.action, resource),
+    );
+    const nativeEffect = effects.includes('deny')
+      ? 'deny'
+      : effects.includes('ask')
+        ? 'ask'
+        : 'allow';
+    const event: V2PermissionEvaluationEvent = {
+      ...input,
+      effect: nativeEffect,
+    };
+    if (event.effect !== 'deny') await evaluate?.(event);
+    return event.effect;
+  };
+  const permission = {
+    async hook(
+      name: 'evaluate',
+      callback: (event: V2PermissionEvaluationEvent) => void | Promise<void>,
+    ) {
+      expect(name).toBe('evaluate');
+      evaluate = callback;
+      return {
+        dispose: () => {
+          evaluate = undefined;
+        },
+      };
+    },
+    async assert(input: Omit<V2PermissionEvaluationEvent, 'effect'>) {
+      const verdict = await effect(input);
+      if (verdict !== 'allow') throw new Error(`Native permission: ${verdict}`);
+    },
+    async reply() {},
+  };
+  ctx.permission = permission;
+  function child(id: string, parentID: string, agent: string) {
+    const parent = sessions.get(parentID);
+    if (!parent) throw new Error('Unknown parent');
+    const session: NativePermissionSession = {
+      id,
+      parentID,
+      agent,
+      permissions: structuredClone(parent.permissions),
+      metadata: structuredClone(parent.metadata),
+    };
+    sessions.set(id, session);
+    return session;
+  }
+  async function prompt(sessionID: string) {
+    if (!calls.promptHookCb) throw new Error('Missing native prompt hook');
+    await calls.promptHookCb({
+      sessionID,
+      messageID: 'msg_policy',
+      prompt: { text: 'Review' },
+    });
+  }
+  return {
+    sessions,
+    writes,
+    child,
+    effect,
+    assert: permission.assert,
+    prompt,
+    hasHook: () => evaluate !== undefined,
+  };
+}
+
 describe('createV2Setup e2e', () => {
   let originalEnv: typeof process.env;
   let fixtureRoot: string;
@@ -471,44 +635,37 @@ describe('createV2Setup e2e', () => {
     await flushLoggerForTesting();
   };
 
-  const inFixture =
-    <Args extends unknown[]>(run: (...args: Args) => unknown) =>
-    (...args: Args) =>
-      withTmpDir('v2-setup-native-mock-', async (root) => {
-        originalEnv = { ...process.env };
-        fixtureRoot = root;
-        projectDir = path.join(root, 'project');
-        configDir = path.join(root, 'config');
-        logDir = path.join(root, 'logs');
-        try {
-          await mkdir(path.join(projectDir, '.opencode'), { recursive: true });
-          await Bun.write(
-            path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-            JSON.stringify({ companion: { enabled: false } }),
-          );
-          process.env.OPENCODE_CONFIG_DIR = configDir;
-          process.env.XDG_CONFIG_HOME = path.join(root, 'xdg-config');
-          process.env.XDG_DATA_HOME = path.join(root, 'xdg-data');
-          process.env.XDG_CACHE_HOME = path.join(root, 'xdg-cache');
-          process.env.OPENCODE_LOG_DIR = logDir;
-          delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-          await run(...args);
-        } finally {
-          for (const key of Object.keys(process.env)) {
-            if (!(key in originalEnv)) delete process.env[key];
-          }
-          Object.assign(process.env, originalEnv);
-        }
-      });
-
-  const test = Object.assign(
-    (name: string, run: () => unknown, timeout?: number) =>
-      bunTest(name, inFixture(run), timeout),
-    {
-      each:
-        <T>(rows: readonly T[]) =>
-        (name: string, run: (value: T) => unknown, timeout?: number) =>
-          bunTest.each([...rows])(name, inFixture(run), timeout),
+  const test = scratchFixtureTest(
+    'v2-setup-native-mock-',
+    async (root) => {
+      originalEnv = { ...process.env };
+      fixtureRoot = root;
+      projectDir = path.join(root, 'project');
+      configDir = path.join(root, 'config');
+      logDir = path.join(root, 'logs');
+      await mkdir(path.join(projectDir, '.opencode'), { recursive: true });
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({ companion: { enabled: false } }),
+      );
+      // Queue-specific fixtures opt in; this suite defaults to native.
+      await mkdir(configDir, { recursive: true });
+      await Bun.write(
+        path.join(configDir, 'oh-my-opencode-slim.json'),
+        JSON.stringify({ backgroundJobs: { mode: 'native' } }),
+      );
+      process.env.OPENCODE_CONFIG_DIR = configDir;
+      process.env.XDG_CONFIG_HOME = path.join(root, 'xdg-config');
+      process.env.XDG_DATA_HOME = path.join(root, 'xdg-data');
+      process.env.XDG_CACHE_HOME = path.join(root, 'xdg-cache');
+      process.env.OPENCODE_LOG_DIR = logDir;
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+    },
+    () => {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in originalEnv)) delete process.env[key];
+      }
+      Object.assign(process.env, originalEnv);
     },
   );
 
@@ -905,6 +1062,4142 @@ describe('createV2Setup e2e', () => {
     );
   }, 20_000);
 
+  test('native admission gates dependencies and preserves native prompts and results', async () => {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        companion: { enabled: false },
+        interview: { enabled: false },
+        sidebar: false,
+        sessionPresetRouting: false,
+        freshForIndependentWork: true,
+        backgroundJobs: {
+          mode: 'native',
+          queue: { enabled: true },
+          concurrency: { defaultConcurrency: 1 },
+        },
+      }),
+    );
+    const { ctx, calls, events, nativeSubagent } =
+      makeMockV2Context(projectDir);
+    const parentID = 'ses_queue_parent';
+    const admitted: Array<{ sessionID: string; prompt: string }> = [];
+    const promptHooks: Array<(event: never) => Promise<void>> = [];
+    const originalHook = ctx.session.hook.bind(ctx.session);
+    ctx.session.hook = (async (
+      name: string,
+      callback: (event: never) => Promise<void>,
+    ) => {
+      if (name === 'prompt') promptHooks.push(callback);
+      return originalHook(name as never, callback);
+    }) as typeof ctx.session.hook;
+    ctx.agent.list = async () => ({
+      data: [
+        {
+          id: 'explorer',
+          model: { providerID: 'ollama', id: 'qwen:latest' },
+          permissions: [{ action: 'read', resource: '*', effect: 'allow' }],
+        },
+      ],
+    });
+    ctx.session.get = async ({ sessionID }) => {
+      if (sessionID === 'ses_named_missing')
+        throw Object.assign(new Error('Session not found'), {
+          name: 'SessionNotFoundError',
+          _tag: 'SessionNotFoundError',
+          sessionID,
+        });
+      if (sessionID === 'ses_named_unavailable')
+        throw new Error('Accounting read failed');
+      return {
+        id: sessionID === 'ses_mismatched_child' ? 'ses_unrelated' : sessionID,
+        directory: projectDir,
+        agent: sessionID === parentID ? 'orchestrator' : 'explorer',
+        ...(sessionID === parentID
+          ? {}
+          : {
+              parentID:
+                sessionID === 'ses_foreign_child' ? 'ses_other' : parentID,
+            }),
+        model:
+          sessionID === 'ses_foreign_child' ||
+          sessionID === 'ses_mismatched_child'
+            ? { providerID: 'private', id: 'hidden' }
+            : { providerID: 'ollama', id: 'qwen:latest' },
+      };
+    };
+    ctx.session.list = async () => ({ data: [], cursor: {} });
+    const updatedPermissions: string[] = [];
+    ctx.session.update = async ({ sessionID, permissions }) => {
+      if (permissions) updatedPermissions.push(sessionID);
+    };
+    const native = nativeSubagent as typeof nativeSubagent & { input: unknown };
+    native.input = Schema.Struct({
+      agent: Schema.String,
+      description: Schema.String,
+      prompt: Schema.String,
+      model: Schema.optionalKey(Schema.String),
+      sessionID: Schema.optionalKey(
+        Schema.String.check(Schema.isStartingWith('ses')),
+      ),
+    });
+    const emit = (
+      sessionID: string,
+      seq: number,
+      type: string,
+      data: Record<string, unknown> = {},
+    ) => {
+      events.push({
+        type,
+        created: seq,
+        location: ctx.location,
+        durable: { aggregateID: sessionID, seq },
+        data: { sessionID, ...data },
+      });
+    };
+    let missingRefusals = 0;
+    native.execute = async (input, context) => {
+      const args = input as Record<string, unknown>;
+      expect(args.id).toBeUndefined();
+      expect(args.depends_on).toBeUndefined();
+      expect(args.agent).toBe('explorer');
+      if (args.sessionID === 'ses_named_missing') {
+        missingRefusals++;
+        throw new Error('Subagent session not found: ses_named_missing');
+      }
+      if (args.sessionID === 'ses_foreign_child')
+        throw new Error('Not a child of the current session');
+      if (args.sessionID === 'ses_mismatched_child')
+        throw new Error('Native executor refused missing child');
+      const resume = typeof args.sessionID === 'string';
+      const sessionID = resume
+        ? String(args.sessionID)
+        : `ses_queue_child_${admitted.length + 1}`;
+      await (
+        context as { progress: (update: unknown) => Promise<void> }
+      ).progress({ sessionID });
+      const messageID = `msg_queue_${admitted.length + 1}`;
+      const prompt = { text: args.prompt as string };
+      for (const callback of promptHooks) {
+        await callback({ sessionID, messageID, prompt } as never);
+      }
+      expect(updatedPermissions).toEqual([]);
+      admitted.push({ sessionID, prompt: prompt.text });
+      const seq = resume ? 4 : 0;
+      emit(sessionID, seq + 1, 'session.inbox.enqueued', {
+        inboxID: messageID,
+      });
+      emit(sessionID, seq + 2, 'session.execution.started');
+      emit(sessionID, seq + 3, 'session.inbox.delivered', {
+        inboxID: messageID,
+      });
+      return {
+        output: {
+          sessionID,
+          status: 'running',
+          output: 'Native background work',
+        },
+        content: 'Native background work',
+        metadata: { sessionID, status: 'running' },
+      };
+    };
+    const cleanup = await createV2Setup()(ctx);
+    const { acquireNativeAdmissionRuntime } = await import(
+      './native-admission'
+    );
+    const lease = acquireNativeAdmissionRuntime(projectDir, {
+      defaultConcurrency: 1,
+    });
+    const originalAcquire = lease.scheduler.acquire.bind(lease.scheduler);
+    const queued = Promise.withResolvers<void>();
+    const acquisition = spyOn(lease.scheduler, 'acquire').mockImplementation(
+      (request) => {
+        const ticket = originalAcquire(request);
+        if (request.id === 'verify') queued.resolve();
+        return ticket;
+      },
+    );
+    const context = {
+      sessionID: parentID,
+      id: 'call_queue',
+      signal: new AbortController().signal,
+      progress: async () => {},
+    };
+    const execute = async (args: Record<string, unknown>) => {
+      const schema = native.input as {
+        '~standard': {
+          validate: (
+            input: unknown,
+          ) => Promise<{ value: unknown; issues?: unknown }>;
+        };
+      };
+      const before = {
+        ...context,
+        agent: 'orchestrator',
+        messageID: 'msg_call',
+        tool: 'subagent',
+        input: args,
+      };
+      await calls.toolBeforeCb?.(before);
+      const checked = await schema['~standard'].validate(before.input);
+      if (checked.issues) throw new Error(JSON.stringify(checked.issues));
+      return native.execute(checked.value, context) as Promise<
+        Record<string, unknown>
+      >;
+    };
+    try {
+      expect(promptHooks).toHaveLength(1);
+      expect(native.description).toBe(
+        `Native subagent\n\n${FRESH_DELEGATION_POLICY}`,
+      );
+      const continuation = {
+        agent: 'explorer',
+        description: 'Resume',
+        prompt: 'Continue',
+      };
+      await expect(
+        execute({ ...continuation, sessionID: 'ses_named_missing' }),
+      ).rejects.toThrow('Subagent session not found: ses_named_missing');
+      await expect(
+        execute({ ...continuation, sessionID: 'ses_named_unavailable' }),
+      ).rejects.toThrow('Accounting read failed');
+      expect(missingRefusals).toBe(1);
+      expect(admitted).toHaveLength(0);
+      expect(updatedPermissions).toHaveLength(0);
+      expect(
+        await ctx.storage?.get('session-preset/v1/ses_named_missing'),
+      ).toBeUndefined();
+      const queueList = calls.toolAdds.find(
+        (tool) => tool.name === 'task_queue_list',
+      );
+      if (!queueList) throw new Error('task_queue_list was not registered');
+      for (const [target, refusal] of [
+        ['ses_foreign_child', 'Not a child'],
+        ['ses_mismatched_child', 'refused missing child'],
+      ] as const) {
+        lease.scheduler.pauseAdmissions(parentID);
+        const pending = execute({
+          ...continuation,
+          sessionID: target,
+          id: target,
+        });
+        void pending.catch(() => undefined);
+        await tick();
+        const page = (await queueList.execute({}, context)) as {
+          content: string;
+        };
+        expect(JSON.parse(page.content).admissions).toContainEqual(
+          expect.objectContaining({
+            id: target,
+            model: null,
+            lifecycle_state: 'queued',
+          }),
+        );
+        expect(page.content).not.toContain('private/hidden');
+        lease.scheduler.resumeAdmissions(parentID);
+        await expect(pending).rejects.toThrow(refusal);
+      }
+      expect(admitted).toHaveLength(0);
+      expect(updatedPermissions).toHaveLength(0);
+      const first = await execute({
+        agent: 'explorer',
+        description: 'Build',
+        prompt: 'Build the feature.',
+        id: 'build',
+      });
+      expect(first.output).toEqual({
+        sessionID: 'ses_queue_child_1',
+        status: 'running',
+        output: 'Native background work',
+      });
+      expect(first.metadata).toEqual(
+        expect.objectContaining({
+          id: 'build',
+          sessionID: 'ses_queue_child_1',
+        }),
+      );
+      const second = execute({
+        agent: 'explorer',
+        description: 'Verify',
+        prompt: 'Check the feature.',
+        id: 'verify',
+        depends_on: ['build'],
+      });
+      void second.catch(() => undefined);
+      await queued.promise;
+      expect(admitted).toEqual([
+        { sessionID: 'ses_queue_child_1', prompt: 'Build the feature.' },
+      ]);
+      const page = (await queueList.execute({}, context)) as {
+        content: string;
+      };
+      expect(JSON.parse(page.content).admissions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'verify', lifecycle_state: 'queued' }),
+        ]),
+      );
+      emit('ses_queue_child_1', 4, 'session.execution.succeeded');
+      await second;
+      expect(admitted[1]).toEqual({
+        sessionID: 'ses_queue_child_2',
+        prompt: 'Check the feature.',
+      });
+      const wait = calls.toolAdds.find((tool) => tool.name === 'task_wait');
+      if (!wait) throw new Error('task_wait was not registered');
+      const waited = wait.execute({ ids: ['verify'] }, context);
+      emit('ses_queue_child_2', 4, 'session.execution.succeeded');
+      expect(
+        JSON.parse(((await waited) as { content: string }).content),
+      ).toEqual(expect.objectContaining({ state: 'completed' }));
+      const args = {
+        sessionID: 'ses_queue_child_2',
+        description: 'Continue',
+        prompt: 'Follow up.',
+      };
+      await expect(
+        execute({ ...args, description: undefined }),
+      ).rejects.toThrow();
+      await expect(execute({ ...args, prompt: undefined })).rejects.toThrow();
+      await expect(
+        execute({ ...args, sessionID: 'ses_foreign_child' }),
+      ).rejects.toThrow('Subagent resume identity changed');
+      expect(admitted).toHaveLength(2);
+      await expect(execute(args)).resolves.toMatchObject({
+        output: { sessionID: args.sessionID, status: 'running' },
+      });
+      expect(admitted.at(-1)).toEqual({
+        sessionID: args.sessionID,
+        prompt: args.prompt,
+      });
+    } finally {
+      acquisition.mockRestore();
+      await lease.release();
+      await cleanup();
+    }
+  }, 20_000);
+
+  async function exerciseQueuedSetup(
+    scenario:
+      | 'claim'
+      | 'before denial'
+      | 'after denial'
+      | 'disposal'
+      | 'stream end'
+      | 'stream rejection'
+      | 'agentless resume'
+      | 'inconsistent resume'
+      | 'unverified resume'
+      | 'Council resume'
+      | 'changed resume'
+      | 'pinned resume'
+      | 'observer lost with bound child'
+      | 'observer missing with bound child'
+      | 'observer quiet first terminal'
+      | 'observer initial rejection'
+      | 'observer initial close'
+      | 'N3: recovered admission failure clears sidebar status'
+      | 'P2: a directory census cannot prove sibling workspace coverage'
+      | 'Q1: census uses an exact live start'
+      | 'Q1: a stale census start cannot cover the child'
+      | 'Q1: a closed census observer cannot cover the child'
+      | 'Q1: a move invalidates the early start'
+      | 'Q1: a terminal during census does not resurrect the child'
+      | 'Q2: named switch uses its own pinned lane'
+      | 'Q2: named switch without a pin uses the retained lane'
+      | 'Q2: queued named switch rejects lane drift'
+      | 'Q2: queued named switch rejects owner drift'
+      | 'Q3: implicit before bounds parent KV'
+      | 'Q3: implicit before bounds the inherited parent lookup'
+      | 'Q3: implicit before never unlocks a pending writer'
+      | 'Q3: retirement cancels an implicit parent read'
+      | 'R1: queue-off sibling start covers census'
+      | 'R1: queue-off terminal during moved census'
+      | 'R4: later no-route with a different inbox does not recover A'
+      | 'R4: later no-route with the same inbox does not recover A'
+      | 'R5: queued resume rejects microtask model drift'
+      | 'T1: settled resume rejects microtask model drift'
+      | 'T1: settled implicit resume rejects sibling agent drift'
+      | 'T1: settled implicit resume ignores unrelated selection'
+      | 'T2: distinct admitted retry retains its own dependency'
+      | 'N3: tracked retry runs once and retains admission'
+      | 'O1: retry terminal before synthetic returns'
+      | 'O1: retry terminal after synthetic returns'
+      | 'O1: a later failure with identical text is not recovered'
+      | 'O1: repeated no-route with a distinct execution is not recovered'
+      | 'O1: an exact earlier step refusal retains admission'
+      | 'O1: a repeated refusal cannot claim another execution'
+      | 'U4: a later subscriber cannot replace the step recovery owner'
+      | 'U4: the same refusal text from a different step is not credited'
+      | 'tracked preset steering'
+      | 'pinned steering resume'
+      | 'N4: explicit override uses its lane'
+      | 'N4: preset override uses its lane'
+      | 'N4: retained model changed lanes'
+      | 'N4: retained selection changes while queued'
+      | 'N4: unknown retained model is refused'
+      | 'N4: same provider holds'
+      | 'N4: same model variant holds'
+      | 'N4: agentless retains its model lane'
+      | 'S2: explicit pin survives permission and handoff'
+      | 'S2: preset pin clears on a newer selection after handoff'
+      | 'S2: explicit pin releases on native refusal'
+      | 'S2: retained selection migrates during permission'
+      | 'S2: delayed pre-handoff selection cannot clear the pin'
+      | 'S3: paused plain follow-up waits on ordinary capacity'
+      | 'P1: same-lane idle nested resume borrows the live backing'
+      | 'P1: off-lane idle nested resume waits for its own capacity'
+      | 'retire synchronous wait'
+      | 'retire claimed launch'
+      | 'retire claimed launch timeout'
+      | 'preset claim publication'
+      | 'preset claim publication timeout'
+      | 'preset claim publication profile timeout'
+      | 'G2: queue-off move chain'
+      | 'G2: queue-off destination delivery'
+      | 'H2: typed destination drains first'
+      | 'H2: typed departure drains first'
+      | 'H3: previously moved resume without destination'
+      | 'H3: previously moved resume with destination'
+      | 'K3: retained binding with destination'
+      | 'K3: retained binding without destination'
+      | 'K3: retained binding with a newer move'
+      | 'L2: retained resume moves into its prompt scope'
+      | 'M1: arrival pulled after capture'
+      | 'M2: departure pulled before capture'
+      | 'M2: departure pulled after capture'
+      | 'O2: a stale enqueue cannot prove a later preparation error'
+      | 'agentless authoritative parent changes'
+      | 'agentless authoritative agent changes'
+      | 'authoritative agent changed'
+      | 'authoritative parent changed'
+      | 'pinned host Stop boundary'
+      | 'nonobject output',
+  ) {
+    const nativePublication = scenario.startsWith('retire claimed launch');
+    const moveChain = scenario.startsWith('G2:');
+    const destinationDelivery =
+      scenario === 'G2: queue-off destination delivery';
+    const staleReturn = scenario.startsWith('O2:');
+    const captureFirst = staleReturn || scenario.endsWith('after capture');
+    const staleEnqueue = staleReturn || scenario.startsWith('M2:');
+    const movesIntoPrompt =
+      scenario.startsWith('L2:') || scenario.startsWith('M1:');
+    const pauseEnqueue = movesIntoPrompt || staleEnqueue;
+    const retainedResume = pauseEnqueue || scenario.startsWith('K3:');
+    const movedResume = retainedResume || scenario.startsWith('H3:');
+    const admittedRetry = scenario.startsWith('T2:');
+    const concurrency = retainedResume || admittedRetry ? 2 : 1;
+    const inverseRetry = admittedRetry || scenario.startsWith('R4:');
+    const retryRace = inverseRetry || scenario.startsWith('O1:');
+    const stepOverlap = scenario.startsWith('U4:');
+    const unrelatedStep = stepOverlap && scenario.includes('different step');
+    const repeatedRefusal =
+      scenario === 'O1: a repeated refusal cannot claim another execution';
+    const stepRetry =
+      stepOverlap ||
+      repeatedRefusal ||
+      scenario === 'O1: an exact earlier step refusal retains admission';
+    const repeatedNoRoute =
+      scenario ===
+      'O1: repeated no-route with a distinct execution is not recovered';
+    const laterRetryFailure =
+      repeatedNoRoute ||
+      repeatedRefusal ||
+      scenario === 'O1: a later failure with identical text is not recovered';
+    const earlyRetryTerminal =
+      laterRetryFailure ||
+      scenario === 'O1: retry terminal before synthetic returns';
+    const retryFailureSeq = admittedRetry
+      ? 84
+      : inverseRetry
+        ? scenario.includes('same inbox')
+          ? 74
+          : 64
+        : stepRetry
+          ? stepOverlap
+            ? unrelatedStep
+              ? 114
+              : 104
+            : repeatedRefusal
+              ? 124
+              : 44
+          : laterRetryFailure
+            ? repeatedNoRoute
+              ? 54
+              : 34
+            : earlyRetryTerminal
+              ? 14
+              : retryRace
+                ? 24
+                : 4;
+    const retryEntered = Promise.withResolvers<void>();
+    const releaseRetry = Promise.withResolvers<void>();
+    const censusPeer = scenario.startsWith('R1:');
+    const censusRace = censusPeer || scenario.startsWith('Q1:');
+    const settledResume = scenario.startsWith('T1:');
+    const settledImplicit = settledResume && scenario.includes('implicit');
+    const dispatchDrift = settledResume || scenario.startsWith('R5:');
+    const namedSwitch = dispatchDrift || scenario.startsWith('Q2:');
+    const parentDeadline = scenario.startsWith('Q3:');
+    const resumeTimers = createTimerHarness();
+    const trackedRetry =
+      retryRace ||
+      stepOverlap ||
+      scenario === 'N3: tracked retry runs once and retains admission';
+    const steeringPin = scenario.startsWith('S2:');
+    const pausedSteering = scenario.startsWith('S3:');
+    const pinPreset =
+      scenario === 'S2: preset pin clears on a newer selection after handoff';
+    const pinRefused =
+      scenario === 'S2: explicit pin releases on native refusal';
+    const pinRetained =
+      scenario === 'S2: retained selection migrates during permission';
+    const laggingSelection =
+      scenario === 'S2: delayed pre-handoff selection cannot clear the pin';
+    const steeringEntered = Promise.withResolvers<void>();
+    const releaseApproval = Promise.withResolvers<void>();
+    const steeringProgress = Promise.withResolvers<void>();
+    const releaseProgress = Promise.withResolvers<void>();
+    const modeledSteering =
+      scenario.startsWith('N4:') || steeringPin || pausedSteering;
+    const presetSteering =
+      pinPreset || scenario === 'N4: preset override uses its lane';
+    const sameProvider = scenario === 'N4: same provider holds';
+    const modelA = 'manual/pinned';
+    const modelB = 'test/delegated';
+    const siblingCensus = scenario.startsWith('P2:');
+    const nestedResume = scenario.startsWith('P1:');
+    const offLaneResume = scenario.startsWith('P1: off-lane');
+    const nestedParent = 'ses_activate_child_1';
+    const nestedChild = 'ses_activate_child_2';
+    let nestedIdle = false;
+    const laneConfiguration = {
+      defaultConcurrency: siblingCensus ? 0 : concurrency,
+      ...(siblingCensus ? { modelConcurrency: { [modelB]: 1 } } : {}),
+      ...(modeledSteering || nestedResume || namedSwitch
+        ? {
+            modelConcurrency: sameProvider
+              ? { [modelB]: 1 }
+              : { [modelA]: 1, [modelB]: 1 },
+            ...(sameProvider ? { providerConcurrency: { manual: 1 } } : {}),
+          }
+        : {}),
+    };
+    const moveBoundary = scenario.startsWith('H2:');
+    const peerScenario = moveChain || moveBoundary || movedResume;
+    let movedLocation: { directory: string; workspaceID: string } | undefined;
+    let movedPrompt: MockCalls['promptHookCb'];
+    const movedPromptEntered = Promise.withResolvers<void>();
+    const releaseMovedPrompt = Promise.withResolvers<void>();
+    const movedPromptCaptured = Promise.withResolvers<void>();
+    const releaseMovedEnqueue = Promise.withResolvers<void>();
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        autoUpdate: false,
+        liveConfigRefresh: false,
+        companion: { enabled: false },
+        interview: { enabled: false },
+        marketplace: { enabled: false },
+        sidebar: retryRace || scenario.startsWith('N3:'),
+        sessionPresetRouting:
+          scenario !== 'retire synchronous wait' &&
+          !nativePublication &&
+          !siblingCensus &&
+          !namedSwitch &&
+          !nestedResume &&
+          !trackedRetry &&
+          (!modeledSteering || presetSteering),
+        preset: 'activation',
+        ...(scenario === 'Council resume'
+          ? {
+              agents: { council: { displayName: 'judge' } },
+              council: {
+                presets: { default: { alpha: { model: 'test/seat' } } },
+              },
+            }
+          : {}),
+        ...(parentDeadline
+          ? { agents: { explorer: { inheritModelFrom: 'session' } } }
+          : {}),
+        ...(trackedRetry
+          ? {
+              agents: {
+                explorer: { model: ['test/delegated', 'test/backup'] },
+              },
+              fallback: { enabled: true, maxRetries: 1 },
+            }
+          : {}),
+        presets: {
+          activation: {
+            explorer: {
+              model: pinPreset ? modelA : 'test/delegated',
+              variant: pinPreset ? 'low' : 'high',
+              ...(scenario === 'preset claim publication profile timeout'
+                ? { temperature: 0.25 }
+                : {}),
+            },
+            ...(scenario === 'agentless authoritative agent changes'
+              ? { fixer: { model: 'test/other' } }
+              : {}),
+          },
+        },
+        backgroundJobs: {
+          mode: 'native',
+          queue: { enabled: true },
+          concurrency: laneConfiguration,
+        },
+      }),
+    );
+    const { ctx, calls, events, nativeSubagent } =
+      makeMockV2Context(projectDir);
+    if (siblingCensus && ctx.location) ctx.location.workspaceID = 'wrk_caller';
+    const parentID = 'ses_activate_parent';
+    const caller = 'orchestrator';
+    const childAgent = 'explorer';
+    type CallIdentity = {
+      sessionID: string;
+      agent: string;
+      id: string;
+      messageID: string;
+    };
+    const called: Array<CallIdentity & { args: unknown }> = [];
+    let wakesAfterStop = 0;
+    const notices: { text: string; sessionID: string; resume?: boolean }[] = [];
+    let resumeIdentity: 'owned' | 'unverified' = 'owned';
+    let storedChildAgent = childAgent;
+    let childBusy: number | undefined;
+    let childIdle: number | undefined;
+    const pinned =
+      scenario === 'pinned resume' || scenario === 'pinned steering resume';
+    const noObserver = scenario === 'observer missing with bound child';
+    const pinnedModel = { providerID: 'manual', id: 'pinned', variant: 'low' };
+    const storedModels = new Map<string, typeof pinnedModel>();
+    const sessionReadFailure = new Error(
+      'Injected child-only session lookup failure',
+    );
+    let unknownRetainedModel = false;
+    let failingChildRead: Error | undefined;
+    let failingChildKV = false;
+    let mismatchedChildRead = false;
+    let contradictTrackedIdentity = false;
+    let contradictoryReads = 0;
+    if (ctx.storage) {
+      const get = ctx.storage.get.bind(ctx.storage);
+      ctx.storage.get = async (key) => {
+        if (failingChildKV && key === 'session-preset/v1/ses_activate_child_1')
+          throw new Error('Injected child preset KV failure');
+        return get(key);
+      };
+    }
+    const drainEntered = Promise.withResolvers<void>();
+    const finishDrain = Promise.withResolvers<void>();
+    const claimEntered = Promise.withResolvers<AbortSignal>();
+    const finishClaim = Promise.withResolvers<void>();
+    const publicationTimers = createTimerHarness();
+    const pausedRead = Promise.withResolvers<void>();
+    const finishRead = Promise.withResolvers<Record<string, unknown>>();
+    const presetPublication = scenario.startsWith('preset claim publication');
+    const profileTimeout =
+      scenario === 'preset claim publication profile timeout';
+    const profileEntered = Promise.withResolvers<void>();
+    const finishProfile = Promise.withResolvers<void>();
+    const switchModel = jest.fn(
+      async ({ sessionID }: { sessionID: string }) => {
+        if (sessionID === 'ses_activate_child_2') {
+          profileEntered.resolve();
+          await finishProfile.promise;
+        }
+      },
+    );
+    if (profileTimeout) ctx.session.switchModel = switchModel;
+    const subscribe = jest.fn(ctx.event.subscribe);
+    ctx.event.subscribe = subscribe;
+    if (scenario === 'retire synchronous wait') {
+      ctx.event.subscribe = (options) => ({
+        [Symbol.asyncIterator]() {
+          const upstream = subscribe(options)[Symbol.asyncIterator]();
+          return {
+            next: () => upstream.next(),
+            return: async () => {
+              drainEntered.resolve();
+              await finishDrain.promise;
+              return (
+                (await upstream.return?.()) ?? { done: true, value: undefined }
+              );
+            },
+          };
+        },
+      });
+    }
+    if (noObserver) Object.defineProperty(ctx, 'event', { value: undefined });
+    ctx.session.get = async ({ sessionID }) => {
+      if (presetPublication && sessionID === 'ses_unclaimed_probe') {
+        pausedRead.resolve();
+        return finishRead.promise;
+      }
+      if (sessionID !== parentID && failingChildRead) throw failingChildRead;
+      if (sessionID !== parentID && contradictTrackedIdentity) {
+        contradictoryReads += 1;
+        if (scenario.startsWith('agentless authoritative ')) {
+          const firstRead = contradictoryReads === 1;
+          return {
+            id: sessionID,
+            directory: projectDir,
+            parentID:
+              firstRead && scenario === 'agentless authoritative parent changes'
+                ? 'ses_other'
+                : parentID,
+            agent:
+              firstRead && scenario === 'agentless authoritative agent changes'
+                ? 'fixer'
+                : childAgent,
+            model: { providerID: 'test', id: 'delegated', variant: 'high' },
+          };
+        }
+        if (contradictoryReads > 1) throw sessionReadFailure;
+        return {
+          id: sessionID,
+          directory: projectDir,
+          agent:
+            scenario === 'authoritative agent changed' ? 'fixer' : childAgent,
+          parentID:
+            scenario === 'authoritative parent changed'
+              ? 'ses_other'
+              : parentID,
+        };
+      }
+      if (nestedResume && sessionID === nestedChild)
+        return {
+          id: nestedChild,
+          parentID: nestedParent,
+          agent: childAgent,
+          model: { providerID: 'test', id: 'delegated', variant: 'high' },
+          location: { directory: projectDir },
+          time: {
+            created: 1,
+            updated: nestedIdle ? 4 : 2,
+            busy: 2,
+            ...(nestedIdle ? { idle: 4 } : {}),
+          },
+          ...(nestedIdle ? { outcome: 'succeeded' } : {}),
+        };
+      return {
+        id:
+          mismatchedChildRead && sessionID !== parentID
+            ? 'ses_unrelated'
+            : sessionID,
+        directory: projectDir,
+        location: {
+          directory:
+            sessionID === 'ses_activate_child_1'
+              ? (movedLocation?.directory ?? projectDir)
+              : projectDir,
+        },
+        ...(sessionID === 'ses_activate_child_1'
+          ? {
+              time: {
+                created: 1,
+                updated: Math.max(childBusy ?? 1, childIdle ?? 1),
+                busy: childBusy,
+                idle: childIdle,
+              },
+              ...(childIdle === undefined ? {} : { outcome: 'succeeded' }),
+            }
+          : {}),
+        agent: sessionID === parentID ? caller : storedChildAgent,
+        ...(sessionID === parentID || resumeIdentity === 'unverified'
+          ? {}
+          : { parentID }),
+        model:
+          unknownRetainedModel && sessionID === 'ses_activate_child_1'
+            ? undefined
+            : (storedModels.get(sessionID) ?? {
+                providerID: 'test',
+                id: 'delegated',
+                variant: 'high',
+              }),
+      };
+    };
+    const censusFailure =
+      scenario === 'N3: recovered admission failure clears sidebar status';
+    const firstReadOnly =
+      (censusFailure || scenario.startsWith('observer ')) &&
+      scenario !== 'observer lost with bound child' &&
+      !noObserver;
+    const recoveredID = 'ses_recovered_quiet';
+    const censusListed = Promise.withResolvers<void>();
+    ctx.session.list = async () => {
+      censusListed.resolve();
+      return {
+        data:
+          siblingCensus || firstReadOnly
+            ? [
+                {
+                  id: recoveredID,
+                  parentID,
+                  projectID: 'global',
+                  agent: childAgent,
+                  model: { providerID: 'test', id: 'delegated' },
+                  cost: 0,
+                  tokens: {
+                    input: 0,
+                    output: 0,
+                    reasoning: 0,
+                    cache: { read: 0, write: 0 },
+                  },
+                  time: siblingCensus
+                    ? { created: 1, updated: 20, busy: 20, idle: 10 }
+                    : { created: 1, updated: 3, busy: 3 },
+                  ...(siblingCensus ? { outcome: 'succeeded' } : {}),
+                  location: { directory: projectDir },
+                },
+              ]
+            : [],
+        cursor: {},
+      };
+    };
+    let rawFailures = 0;
+    if (trackedRetry) {
+      ctx.session.context = async () => [
+        { id: 'msg_child_1', type: 'user', time: { created: 1 } },
+      ];
+      ctx.session.switchModel = async ({ sessionID, model }) => {
+        storedModels.set(sessionID, {
+          ...model,
+          variant: model.variant ?? 'default',
+        });
+      };
+    }
+    ctx.session.synthetic = async (input) => {
+      // Model the host accepting Stop before its uninterruptible wake.
+      if (scenario === 'pinned host Stop boundary') {
+        emit(parentID, 2, 'session.execution.interrupted');
+        if (input.resume !== false) wakesAfterStop += 1;
+      }
+      notices.push(input);
+      if (retryRace && input.sessionID === 'ses_activate_child_1') {
+        retryEntered.resolve();
+        await releaseRetry.promise;
+      }
+      return {
+        sessionID: input.sessionID,
+        id: 'msg_activation_notice',
+        type: 'synthetic',
+        delivery: input.delivery,
+        payload: input,
+      };
+    };
+    const emit = (
+      sessionID: string,
+      seq: number,
+      type: string,
+      inboxID?: string,
+    ) => {
+      if (sessionID === 'ses_activate_child_1') {
+        if (type === 'session.execution.started') childBusy = seq;
+        if (type === 'session.execution.succeeded') childIdle = seq;
+      }
+      events.push({
+        type,
+        created: seq,
+        location: ctx.location,
+        durable: { aggregateID: sessionID, seq },
+        data: { sessionID, ...(inboxID ? { inboxID } : {}) },
+      });
+    };
+    const selection = (
+      sessionID: string,
+      seq: number,
+      model: typeof pinnedModel,
+    ) => ({
+      type: 'session.model.selected',
+      created: seq,
+      location: ctx.location,
+      durable: { aggregateID: sessionID, seq },
+      data: { sessionID, model },
+    });
+    const selectModel = (
+      sessionID: string,
+      seq: number,
+      model: typeof pinnedModel,
+    ) => {
+      storedModels.set(sessionID, model);
+      events.push(selection(sessionID, seq, model));
+    };
+    type TestContext = CallIdentity & {
+      signal: AbortSignal;
+      progress(update: object): Promise<void>;
+    };
+    let firstNativeSignal: AbortSignal | undefined;
+    const nativeInput = Schema.Struct({
+      agent: Schema.String,
+      description: Schema.String,
+      prompt: Schema.String,
+      model: Schema.optionalKey(Schema.String),
+      sessionID: Schema.optionalKey(Schema.String),
+    });
+    const native: V2ToolDefinition = Object.assign(nativeSubagent, {
+      name: 'subagent',
+      input: nativeInput,
+      output:
+        scenario === 'nonobject output'
+          ? Schema.String
+          : Schema.Struct({
+              sessionID: Schema.String,
+              status: Schema.Literal('running'),
+              output: Schema.String,
+            }),
+      execute: async (args: unknown, rawContext: unknown) => {
+        const {
+          sessionID: owner,
+          agent,
+          id,
+          messageID,
+          progress,
+          signal,
+        } = rawContext as TestContext;
+        if (id === 'call_first') firstNativeSignal = signal;
+        const pauseClaim = async () => {
+          claimEntered.resolve(signal);
+          await finishClaim.promise;
+          signal.throwIfAborted();
+        };
+        if (presetPublication && id === 'call_claim') await pauseClaim();
+        called.push({ args, sessionID: owner, agent, id, messageID });
+        const existing = (args as { sessionID?: string }).sessionID;
+        const sessionID = existing ?? `ses_activate_child_${called.length}`;
+        const model = (args as { model?: string }).model;
+        const [ref, variant] = model?.split('#') ?? [];
+        const [providerID, modelID] = ref?.split('/') ?? [];
+        const checksPin = steeringPin && id === 'call_s2_steer';
+        const inboxID = `msg_child_${called.length}`;
+        if (checksPin) {
+          steeringEntered.resolve();
+          await releaseApproval.promise;
+          if (pinRefused) throw new Error('Native permission denied');
+        }
+        if (providerID && modelID && variant) {
+          const chosen = { providerID, id: modelID, variant };
+          if (checksPin) selectModel(sessionID, 10, chosen);
+          else storedModels.set(sessionID, chosen);
+        }
+        await progress({ sessionID, status: 'running' });
+        if (checksPin) {
+          steeringProgress.resolve();
+          await releaseProgress.promise;
+        }
+        if (nativePublication && id === 'call_claim') await pauseClaim();
+        const steers = id === 'call_steer' || id === 'call_tracked_steer';
+        const isMoved = movedResume && id === 'call_moved_resume';
+        if (isMoved) {
+          movedPromptEntered.resolve();
+          await releaseMovedPrompt.promise;
+        }
+        const promptHook = isMoved ? movedPrompt : calls.promptHookCb;
+        if (!promptHook && !isMoved)
+          throw new Error('Missing native prompt hook');
+        await promptHook?.({
+          sessionID,
+          messageID: inboxID,
+          prompt: { text: (args as { prompt: string }).prompt },
+        });
+        if (isMoved && pauseEnqueue) {
+          movedPromptCaptured.resolve();
+          await releaseMovedEnqueue.promise;
+        }
+        if (checksPin) {
+          emit(sessionID, 13, 'session.inbox.enqueued', inboxID);
+          emit(sessionID, 14, 'session.execution.started');
+          emit(sessionID, 15, 'session.inbox.delivered', inboxID);
+        } else if (admittedRetry && id === 'call_retry_B') {
+          emit(
+            sessionID,
+            retryFailureSeq + 1,
+            'session.inbox.enqueued',
+            inboxID,
+          );
+          emit(sessionID, retryFailureSeq + 2, 'session.execution.started');
+          emit(
+            sessionID,
+            retryFailureSeq + 3,
+            'session.inbox.delivered',
+            inboxID,
+          );
+        } else if (!isMoved && !(moveBoundary && id === 'call_first')) {
+          const existingOffset = scenario.endsWith('resume') ? 6 : 4;
+          const sameRunOffset = scenario === 'pinned steering resume' ? 9 : 3;
+          const seq = steers ? sameRunOffset : existing ? existingOffset : 0;
+          emit(sessionID, seq + 1, 'session.inbox.enqueued', inboxID);
+          if (!steers) emit(sessionID, seq + 2, 'session.execution.started');
+          if (!destinationDelivery || id !== 'call_first')
+            emit(
+              sessionID,
+              steers ? seq + 2 : seq + 3,
+              'session.inbox.delivered',
+              inboxID,
+            );
+        }
+        return {
+          output:
+            scenario === 'nonobject output'
+              ? 'Native launch'
+              : { sessionID, status: 'running', output: 'Native launch' },
+          content: 'Native launch',
+          metadata: { sessionID, status: 'running' },
+        };
+      },
+    });
+    const cleanup = await createV2Setup(
+      async (input) => {
+        const hooks = await OhMyOpenCodeLite(input);
+        const before = hooks['tool.execute.before'];
+        return {
+          ...hooks,
+          ...(trackedRetry
+            ? {
+                event: async (
+                  event: Parameters<NonNullable<typeof hooks.event>>[0],
+                ) => {
+                  if (event.event.type === 'session.execution.failed')
+                    rawFailures += 1;
+                  await hooks.event?.(event);
+                },
+              }
+            : {}),
+          // Let native use its default model, so the profile must await a switch.
+          ...(profileTimeout ? { 'v2.resolveDelegatedModel': undefined } : {}),
+          'tool.execute.before': async (event, output) => {
+            await before?.(event, output);
+            if (scenario === 'before denial' && event.callID === 'call_claim')
+              throw new Error('Injected before guard refusal');
+            if (event.callID === 'call_denied_steer')
+              throw new Error('Injected steering before guard refusal');
+          },
+        };
+      },
+      {
+        publicationDrainTimers: publicationTimers,
+        resumeIdentityTimers: resumeTimers,
+        guardedActivationNotice:
+          scenario === 'pinned host Stop boundary' || peerScenario
+            ? undefined
+            : nativeActivationNotifier({
+                get: ctx.session.get,
+                guardedSynthetic: ctx.session.synthetic,
+              }),
+      },
+    )(ctx);
+    let disposing: Promise<void> | undefined;
+    try {
+      await calls.activatePlugins();
+      const before = calls.toolBeforeCb;
+      if (!before) throw new Error('Missing tool before hook');
+      if (!noObserver && !firstReadOnly) {
+        emit(parentID, 1, 'session.execution.started');
+        await events.drained();
+      }
+      const input = native.input as StandardSchemaV1 & {
+        '~standard': {
+          jsonSchema: { input(options: { target: string }): unknown };
+        };
+      };
+      const output = native.output as StandardSchemaV1;
+      const serializedInput = input['~standard'].jsonSchema.input({
+        target: 'draft-2020-12',
+      });
+      if (scenario === 'nonobject output') {
+        expect(native.output).toBe(Schema.String);
+        expect(native.description).not.toContain('activate_admission_id');
+        expect(serializedInput).not.toHaveProperty(
+          'properties.activate_admission_id',
+        );
+      } else if (scenario === 'pinned host Stop boundary') {
+        expect(serializedInput).toMatchObject({
+          required: ['description', 'prompt'],
+          anyOf: [{ required: ['agent'] }, { required: ['sessionID'] }],
+        });
+      } else if (!peerScenario) {
+        expect(serializedInput).toMatchObject({
+          required: [],
+          properties: { activate_admission_id: { type: 'string' } },
+        });
+      }
+      const run = async (
+        args: unknown,
+        id: string,
+        agent = caller,
+        automation = false,
+        owner = parentID,
+      ) => {
+        // Pinned host derives both the hook and executor identities from one call.
+        const identity = {
+          sessionID: owner,
+          agent,
+          id,
+          messageID: `msg_${id}`,
+        };
+        const event = { ...identity, tool: 'subagent', input: args };
+        await before(event);
+        const decoded = await input['~standard'].validate(event.input);
+        if (!('value' in decoded))
+          throw new Error(JSON.stringify(decoded.issues));
+        const result = await native.execute(decoded.value, {
+          ...identity,
+          automation,
+          signal: new AbortController().signal,
+          progress: async () => {},
+        });
+        if (
+          typeof result !== 'object' ||
+          result === null ||
+          !('output' in result) ||
+          !('content' in result)
+        )
+          throw new Error('Missing structured tool result');
+        if (Schema.isSchema(native.output)) {
+          expect(
+            Schema.decodeUnknownSync(native.output)(result.output),
+          ).toEqual(result.output);
+        } else {
+          expect(await output['~standard'].validate(result.output)).toEqual({
+            value: result.output,
+          });
+        }
+        await calls.toolAfterCb?.({ ...event, status: 'completed', result });
+        return result;
+      };
+      const first = {
+        agent: childAgent,
+        ...(pinned || modeledSteering ? { model: 'manual/pinned#low' } : {}),
+        description: 'Prepare',
+        prompt: 'Prepare the work',
+      };
+      const work = {
+        agent: childAgent,
+        ...(nativePublication ? { model: 'manual/pinned#low' } : {}),
+        description: 'Verify',
+        prompt: 'Verify private work',
+      };
+      const queueOffObserver = async (location: {
+        directory: string;
+        workspaceID: string;
+      }) => {
+        const config = path.join(location.directory, '.opencode');
+        await mkdir(config, { recursive: true });
+        await Bun.write(
+          path.join(config, 'oh-my-opencode-slim.json'),
+          JSON.stringify({
+            backgroundJobs: { mode: 'native', queue: { enabled: false } },
+            sidebar: false,
+            sessionPresetRouting: false,
+            autoUpdate: false,
+            liveConfigRefresh: false,
+            companion: { enabled: false },
+            interview: { enabled: false },
+          }),
+        );
+        const observer = makeMockV2Context(location.directory);
+        Object.assign(observer.ctx.location ?? {}, location);
+        const dispose = await createV2Setup()(observer.ctx);
+        await observer.calls.activatePlugins();
+        return { observer, dispose };
+      };
+      if (censusRace) {
+        const entered = Promise.withResolvers<void>();
+        const page = Promise.withResolvers<void>();
+        const recovered = 'ses_q_census';
+        ctx.session.list = async () => {
+          entered.resolve();
+          await page.promise;
+          return {
+            data: [
+              {
+                id: recovered,
+                parentID,
+                location: { directory: projectDir },
+                time: { created: 1, updated: 20, busy: 20 },
+              },
+            ],
+            cursor: {},
+          };
+        };
+        const lease = acquireNativeAdmissionRuntime(
+          projectDir,
+          laneConfiguration,
+        );
+        const pending = run(
+          { ...work, id: 'census-next' },
+          'call_census',
+          caller,
+          true,
+        );
+        const result = pending.then(
+          () => 'launched',
+          (error: unknown) => String(error),
+        );
+        let peer: ReturnType<typeof makeMockV2Context> | undefined;
+        let disposePeer: V2Cleanup | undefined;
+        const movedPeer = scenario.includes('moved census');
+        const peerLocation = {
+          directory: movedPeer
+            ? path.join(fixtureRoot, 'census-dest')
+            : projectDir,
+          workspaceID: 'wrk_census_peer',
+        };
+        const peerEvent = async (type: string, seq: number) => {
+          if (!peer) throw new Error('Missing census peer');
+          peer.events.push({
+            type,
+            created: seq,
+            location: peerLocation,
+            durable: { aggregateID: recovered, seq },
+            data: { sessionID: recovered },
+          });
+          await peer.events.drained();
+        };
+        try {
+          await entered.promise;
+          if (censusPeer) {
+            ({ observer: peer, dispose: disposePeer } =
+              await queueOffObserver(peerLocation));
+            expect(peer.calls.toolAdds.map(({ name }) => name)).not.toContain(
+              'task_wait',
+            );
+            if (movedPeer) {
+              const move = {
+                type: 'session.moved',
+                created: 21,
+                location: ctx.location,
+                durable: { aggregateID: recovered, seq: 21 },
+                data: { sessionID: recovered, location: peerLocation },
+              };
+              // The origin loses its FIFO before the destination pulls the
+              // durable move. Unrelated destination activity is not evidence.
+              await events.end();
+              peer.events.push(move);
+              for (let i = 0; i < 512; i++) {
+                const sessionID = `ses_census_other_${i}`;
+                peer.events.push({
+                  type: 'session.execution.succeeded',
+                  created: 25,
+                  location: peerLocation,
+                  durable: { aggregateID: sessionID, seq: 2 },
+                  data: { sessionID },
+                });
+              }
+              await peer.events.drained();
+              await peerEvent('session.execution.succeeded', 30);
+            } else await peerEvent('session.execution.started', 20);
+          } else {
+            emit(
+              recovered,
+              scenario.includes('stale') ? 10 : 20,
+              'session.execution.started',
+            );
+            if (scenario.includes('move')) {
+              const get = ctx.session.get;
+              ctx.session.get = async (input) =>
+                input.sessionID === recovered
+                  ? {
+                      id: recovered,
+                      parentID,
+                      location: { directory: projectDir },
+                      time: { updated: 21, busy: 20 },
+                      model: { providerID: 'test', id: 'delegated' },
+                    }
+                  : get(input);
+              events.push({
+                type: 'session.moved',
+                created: 21,
+                location: ctx.location,
+                durable: { aggregateID: recovered, seq: 21 },
+                data: {
+                  sessionID: recovered,
+                  location: {
+                    directory: projectDir,
+                    workspaceID: 'wrk_elsewhere',
+                  },
+                },
+              });
+            }
+            if (scenario.includes('terminal during'))
+              emit(recovered, 30, 'session.execution.succeeded');
+            await events.drained();
+            if (scenario.includes('closed')) await events.end();
+          }
+          page.resolve();
+          await tick();
+          const state = await Promise.race([
+            result,
+            tick().then(() => 'waiting'),
+          ]);
+          if (movedPeer || scenario.includes('terminal during')) {
+            expect(state).toBe('launched');
+            expect(lease.scheduler.holdsReservation(recovered)).toBe(false);
+          } else if (censusPeer || scenario.includes('exact live')) {
+            expect(state).toBe('waiting');
+            expect(lease.scheduler.holdsReservation(recovered)).toBe(true);
+            const waitTool = calls.toolAdds.find(
+              ({ name }) => name === 'task_wait',
+            );
+            if (!waitTool) throw new Error('Missing task_wait');
+            const waited = waitTool.execute(
+              { ids: ['census-next'] },
+              { sessionID: parentID, agent: caller },
+            );
+            void waited.catch(() => undefined);
+            expect(
+              await Promise.race([waited, tick().then(() => 'waiting')]),
+            ).toBe('waiting');
+            if (peer) await peerEvent('session.execution.succeeded', 30);
+            else emit(recovered, 30, 'session.execution.succeeded');
+            expect(await result).toBe('launched');
+            emit('ses_activate_child_1', 4, 'session.execution.succeeded');
+            await expect(waited).resolves.toBeDefined();
+          } else {
+            expect(state).toMatch(/observer unavailable/i);
+            expect(lease.scheduler.holdsReservation(recovered)).toBe(true);
+            expect(called).toHaveLength(0);
+            if (scenario.includes('move')) {
+              emit(recovered, 20, 'session.execution.started');
+              await events.drained();
+              await expect(
+                run(work, 'call_after_move', caller, true),
+              ).rejects.toThrow(/observer unavailable/i);
+            }
+          }
+        } finally {
+          page.resolve();
+          await disposePeer?.();
+          await lease.release();
+        }
+        return;
+      }
+      if (namedSwitch) {
+        const sessionID = 'ses_activate_child_1';
+        const unpinned = scenario.includes('without a pin');
+        let target = {
+          providerID: 'test',
+          id: 'delegated',
+          modelID: 'upstream-alias',
+        };
+        ctx.agent.list = async () => [
+          { id: childAgent, mode: 'subagent' },
+          {
+            id: 'fixer',
+            mode: 'subagent',
+            ...(unpinned ? {} : { model: target }),
+          },
+        ];
+        await run({ ...first, model: 'manual/pinned#low' }, 'call_a');
+        await events.drained();
+        const lease = acquireNativeAdmissionRuntime(
+          projectDir,
+          laneConfiguration,
+        );
+        const blocker = lease.scheduler.acquire({ model: modelB });
+        const get = ctx.session.get;
+        let disposeResumePeer: V2Cleanup | undefined;
+        try {
+          await blocker.ready;
+          if (settledResume) {
+            emit(sessionID, 4, 'session.execution.succeeded');
+            await events.drained();
+            expect(lease.scheduler.holdsReservation(sessionID)).toBe(false);
+          }
+          if (dispatchDrift)
+            storedModels.set(sessionID, {
+              providerID: 'test',
+              id: 'delegated',
+              variant: 'high',
+            });
+          const resumed = run(
+            {
+              ...work,
+              agent: settledImplicit
+                ? undefined
+                : dispatchDrift
+                  ? childAgent
+                  : 'fixer',
+              sessionID,
+            },
+            'call_b',
+            caller,
+            true,
+          );
+          const result = resumed.then(
+            () => 'launched',
+            (error: unknown) => String(error),
+          );
+          if (unpinned) {
+            // A switch with no configured pin needs ordinary A capacity, not A's busy hold.
+            expect(
+              await Promise.race([result, tick().then(() => 'blocked')]),
+            ).toBe('blocked');
+            expect(called).toHaveLength(1);
+            emit(sessionID, 4, 'session.execution.succeeded');
+          } else {
+            expect(
+              await Promise.race([result, tick().then(() => 'blocked')]),
+            ).toBe('blocked');
+            expect(called).toHaveLength(1);
+            expect(lease.scheduler.snapshot()).toEqual({
+              active: settledResume ? 1 : 2,
+              queued: 1,
+            });
+            if (scenario.includes('lane drift'))
+              target = { ...target, providerID: 'manual', id: 'pinned' };
+            if (scenario.includes('owner drift'))
+              ctx.session.get = async (input) => ({
+                ...((await get(input)) as object),
+                parentID: 'ses_other',
+              });
+            if (settledImplicit) {
+              // The public row omits workspace, but a same-directory native
+              // queue-off instance can pull this exact child's selection.
+              const location = {
+                directory: projectDir,
+                workspaceID: 'wrk_resume_peer',
+              };
+              const { observer, dispose } = await queueOffObserver(location);
+              disposeResumePeer = dispose;
+              ctx.session.get = async (input) => {
+                const info = await get(input);
+                if (input.sessionID === sessionID) {
+                  const aggregateID = scenario.includes('unrelated')
+                    ? 'ses_unrelated'
+                    : sessionID;
+                  if (aggregateID === sessionID) storedChildAgent = 'fixer';
+                  observer.events.push({
+                    type: 'session.agent.selected',
+                    created: 9,
+                    location,
+                    durable: { aggregateID, seq: 9 },
+                    data: { sessionID: aggregateID, agent: 'fixer' },
+                  });
+                  await observer.events.drained();
+                }
+                return info;
+              };
+            } else if (dispatchDrift) {
+              ctx.session.get = async (input) => {
+                const info = await get(input);
+                if (input.sessionID !== sessionID) return info;
+                return {
+                  ...(info as object),
+                  model: {
+                    providerID: 'test',
+                    get id() {
+                      // Reading the retained selection queues the event pump
+                      // ahead of the awaiting caller, not inside readSample.
+                      if (settledResume)
+                        storedModels.set(sessionID, pinnedModel);
+                      events.push({
+                        type: 'session.model.selected',
+                        created: 9,
+                        location: ctx.location,
+                        durable: { aggregateID: sessionID, seq: 9 },
+                        data: {
+                          sessionID,
+                          model: { providerID: 'manual', id: 'pinned' },
+                        },
+                      });
+                      return 'delegated';
+                    },
+                  },
+                };
+              };
+            }
+            blocker.release();
+          }
+          if (scenario.includes('drift')) {
+            expect(await result).toMatch(
+              /subagent (model|identity|selection) changed/i,
+            );
+            expect(called).toHaveLength(1);
+            if (settledResume) {
+              expect(lease.scheduler.snapshot()).toEqual({
+                active: 0,
+                queued: 0,
+              });
+              ctx.session.get = get;
+              await expect(
+                run(
+                  {
+                    ...work,
+                    agent: settledImplicit ? 'fixer' : childAgent,
+                    sessionID,
+                  },
+                  'call_t1_fresh',
+                  caller,
+                  true,
+                ),
+              ).resolves.toBeDefined();
+            }
+          } else {
+            expect(await result).toBe('launched');
+            expect(called.at(-1)?.args).toMatchObject({
+              sessionID,
+              agent: settledResume ? childAgent : 'fixer',
+            });
+            expect(called.at(-1)?.args).not.toHaveProperty('model');
+            if (!unpinned)
+              expect(lease.scheduler.snapshot().active).toBe(
+                settledResume ? 1 : 2,
+              );
+          }
+        } finally {
+          blocker.release();
+          await disposeResumePeer?.();
+          await lease.release();
+        }
+        return;
+      }
+      if (parentDeadline) {
+        const sessionID = 'ses_activate_child_1';
+        await run(first, 'call_initial');
+        await events.drained();
+        if (!ctx.storage) throw new Error('Missing KV');
+        const parentKey = `session-preset/v1/${parentID}`;
+        const previous = await ctx.storage.get(parentKey);
+        expect(previous).toBeDefined();
+        if (scenario.includes('inherited'))
+          expect(previous).toMatchObject({
+            bundle: { inheritance: { explorer: 'session' } },
+          });
+        const getKV = ctx.storage.get;
+        const getSession = ctx.session.get;
+        const entered = Promise.withResolvers<void>();
+        const unstall = Promise.withResolvers<void>();
+        const activeLock = scenario.includes('writer');
+        const retirement = scenario.includes('retirement');
+        let writer: Promise<void> | undefined;
+        const setKV = ctx.storage.set;
+        let parentWrites = 0;
+        ctx.storage.set = async (key, value) => {
+          if (key === parentKey) {
+            if (activeLock) {
+              entered.resolve();
+              await unstall.promise;
+            }
+            parentWrites++;
+          }
+          return setKV(key, value);
+        };
+        if (activeLock) {
+          // Give the named call an unbound root so its transaction owns a write.
+          ctx.storage.get = async (key) =>
+            key === parentKey ? undefined : getKV(key);
+        } else if (scenario.includes('inherited')) {
+          ctx.session.get = async (...args) => {
+            if (args[0].sessionID === parentID) {
+              entered.resolve();
+              await unstall.promise;
+            }
+            return getSession(...args);
+          };
+        } else {
+          ctx.storage.get = async (key) => {
+            if (key === parentKey) {
+              entered.resolve();
+              await unstall.promise;
+            }
+            return getKV(key);
+          };
+        }
+        const args = { description: 'Resume', prompt: 'Continue', sessionID };
+        const implicit = async (id: string) => {
+          const event = {
+            tool: 'subagent',
+            sessionID: parentID,
+            agent: caller,
+            id,
+            messageID: `msg_${id}`,
+            input: args,
+          };
+          await before(event);
+          return event;
+        };
+        try {
+          if (activeLock) {
+            writer = before({
+              tool: 'subagent',
+              sessionID: parentID,
+              agent: caller,
+              id: 'writer',
+              messageID: 'msg_writer',
+              input: first,
+            });
+            void writer.catch(() => undefined);
+            await entered.promise;
+          }
+          const call = implicit('timeout').then(
+            () => 'completed',
+            (err: unknown) => String(err),
+          );
+          await entered.promise;
+          await tick();
+          if (retirement) disposing = Promise.resolve(cleanup());
+          else await resumeTimers.advance(5_000);
+          expect(
+            await Promise.race([call, tick().then(() => 'waiting')]),
+          ).toMatch(retirement ? /generation retired/i : /timed out/i);
+          expect(called).toHaveLength(1);
+          expect(parentWrites).toBe(0);
+          ctx.storage.get = getKV;
+          ctx.session.get = getSession;
+          if (retirement) {
+            unstall.resolve();
+            await disposing;
+            expect(parentWrites).toBe(0);
+            expect(await ctx.storage.get(parentKey)).toEqual(previous);
+            expect(called).toHaveLength(1);
+            return;
+          }
+          const fresh = implicit('fresh');
+          void fresh.catch(() => undefined);
+          if (writer)
+            expect(
+              await Promise.race([fresh, tick().then(() => 'locked')]),
+            ).toBe('locked');
+          unstall.resolve();
+          await writer;
+          const verified = await fresh;
+          const decoded = await input['~standard'].validate(verified.input);
+          if (!('value' in decoded))
+            throw new Error('Could not decode verified resume');
+          const abort = new AbortController();
+          abort.abort(new Error('Caller cancelled'));
+          await expect(
+            native.execute(decoded.value, {
+              ...verified,
+              signal: abort.signal,
+              progress: async () => {},
+            }),
+          ).rejects.toThrow('Caller cancelled');
+          expect(await ctx.storage.get(parentKey)).toEqual(previous);
+          expect(called).toHaveLength(1);
+          expect(parentWrites).toBe(activeLock ? 1 : 0);
+          await expect(
+            run(args, 'call_fresh_resume', caller, true),
+          ).resolves.toMatchObject({
+            output: { sessionID },
+          });
+          expect(called.map(({ id }) => id)).toEqual([
+            'call_initial',
+            'call_fresh_resume',
+          ]);
+        } finally {
+          unstall.resolve();
+          await writer;
+        }
+        return;
+      }
+      if (scenario === 'nonobject output') {
+        const lease = acquireNativeAdmissionRuntime(projectDir, {
+          defaultConcurrency: 1,
+        });
+        const occupying = lease.scheduler.acquire({
+          parentSessionID: 'ses_other',
+        });
+        try {
+          await occupying.ready;
+          const pending = run(work, 'call_sync');
+          void pending.catch(() => undefined);
+          expect(
+            await Promise.race([pending, tick().then(() => 'blocked')]),
+          ).toBe('blocked');
+          expect(called).toHaveLength(0);
+          occupying.release();
+          expect(await pending).toMatchObject({ output: 'Native launch' });
+          expect(called).toHaveLength(1);
+          expect(notices).toHaveLength(0);
+        } finally {
+          occupying.release();
+          await lease.release();
+        }
+        return;
+      }
+      if (nestedResume) {
+        const lease = acquireNativeAdmissionRuntime(
+          projectDir,
+          laneConfiguration,
+        );
+        const finishBacking = () =>
+          emit(nestedParent, 4, 'session.execution.succeeded');
+        try {
+          const onLane = { ...work, model: 'test/delegated#high' };
+          await expect(run(onLane, 'call_backing')).resolves.toMatchObject({
+            output: { sessionID: nestedParent },
+          });
+          await expect(
+            run(onLane, 'call_nested', childAgent, true, nestedParent),
+          ).resolves.toMatchObject({
+            output: { sessionID: nestedChild },
+          });
+          await events.drained();
+          expect(lease.scheduler.snapshot()).toEqual({ active: 1, queued: 0 });
+          nestedIdle = true;
+          emit(nestedChild, 4, 'session.execution.succeeded');
+          await events.drained();
+          expect(lease.scheduler.holdsReservation(nestedChild)).toBe(false);
+          expect(lease.scheduler.list(nestedParent)[0]?.state).toBe(
+            'completed',
+          );
+          if (offLaneResume) {
+            await expect(
+              run({ ...work, model: modelA }, 'call_other_lane'),
+            ).resolves.toMatchObject({
+              output: { sessionID: 'ses_activate_child_3' },
+            });
+          }
+          const resumed = run(
+            {
+              description: work.description,
+              prompt: work.prompt,
+              sessionID: nestedChild,
+              ...(offLaneResume ? { model: modelA } : {}),
+            },
+            'call_nested_resume',
+            childAgent,
+            true,
+            nestedParent,
+          );
+          void resumed.catch(() => undefined);
+          // The host step waits for the synchronous tool while B stays active.
+          const outcome = await Promise.race([
+            resumed,
+            tick().then(() => 'blocked'),
+          ]);
+          if (offLaneResume) {
+            expect(outcome).toBe('blocked');
+            expect(called).toHaveLength(3);
+            expect(lease.scheduler.snapshot()).toEqual({
+              active: 2,
+              queued: 1,
+            });
+            emit('ses_activate_child_3', 4, 'session.execution.succeeded');
+            await events.drained();
+          } else {
+            expect(outcome).not.toBe('blocked');
+          }
+          await expect(resumed).resolves.toMatchObject({
+            output: { sessionID: nestedChild },
+          });
+          expect(called.at(-1)).toMatchObject({
+            id: 'call_nested_resume',
+            sessionID: nestedParent,
+            args: {
+              sessionID: nestedChild,
+              agent: childAgent,
+              ...(offLaneResume ? { model: modelA } : {}),
+            },
+          });
+          expect(lease.scheduler.holdsReservation(nestedParent)).toBe(true);
+          expect(lease.scheduler.snapshot()).toEqual({
+            active: offLaneResume ? 2 : 1,
+            queued: 0,
+          });
+          await events.drained();
+          emit(nestedChild, 8, 'session.execution.succeeded');
+          await events.drained();
+          expect(lease.scheduler.snapshot()).toEqual({ active: 1, queued: 0 });
+        } finally {
+          finishBacking();
+          await events.drained();
+          await lease.release();
+        }
+        return;
+      }
+      if (siblingCensus) {
+        const lease = acquireNativeAdmissionRuntime(
+          projectDir,
+          laneConfiguration,
+        );
+        const tool = calls.toolAdds.find(({ name }) => name === 'task_wait');
+        if (!tool) throw new Error('Missing task_wait');
+        const blockedWork = { ...work, model: modelB };
+        const observe = (pending: Promise<unknown>) =>
+          Promise.race([
+            pending.then(
+              () => 'completed',
+              (error: unknown) => String(error),
+            ),
+            tick().then(() => 'waiting'),
+          ]);
+        try {
+          const blocked = run(blockedWork, 'call_blocked', caller, true);
+          void blocked.catch(() => undefined);
+          await censusListed.promise;
+          const submission = observe(blocked);
+          await tick();
+          expect(lease.scheduler.holdsReservation(recoveredID)).toBe(true);
+          // A caller-only FIFO is live. Neither another child nor a terminal
+          // from this child's previous round can settle the recovered slot.
+          emit('ses_unrelated', 30, 'session.execution.succeeded');
+          emit(recoveredID, 10, 'session.execution.succeeded');
+          await events.drained();
+          expect(lease.scheduler.holdsReservation(recoveredID)).toBe(true);
+          expect(called).toHaveLength(0);
+          // Put a queued admission in the scheduler without its synchronous
+          // executor so task_wait can test the same indispensable lane.
+          const queued = lease.scheduler.acquire({
+            parentSessionID: parentID,
+            model: modelB,
+            id: 'wait-blocked',
+            retainRecord: true,
+          });
+          void queued.ready.catch(() => undefined);
+          try {
+            const wait = observe(
+              tool.execute(
+                { ids: ['wait-blocked'] },
+                { sessionID: parentID, agent: caller },
+              ),
+            );
+            const dependent = observe(
+              run(
+                { ...work, model: modelA, depends_on: ['wait-blocked'] },
+                'call_dependent',
+                caller,
+                true,
+              ),
+            );
+            const healthyChild = 'ses_activate_child_1';
+            await expect(
+              run({ ...work, model: modelA, id: 'healthy' }, 'call_healthy'),
+            ).resolves.toMatchObject({ output: { sessionID: healthyChild } });
+            await events.drained();
+            emit(healthyChild, 4, 'session.execution.succeeded');
+            await events.drained();
+            await expect(
+              tool.execute(
+                { ids: ['healthy'] },
+                { sessionID: parentID, agent: caller },
+              ),
+            ).resolves.toBeDefined();
+            expect([await submission, await wait, await dependent]).toEqual([
+              expect.stringMatching(/native event observer unavailable/i),
+              expect.stringMatching(/native event observer unavailable/i),
+              expect.stringMatching(/native event observer unavailable/i),
+            ]);
+          } finally {
+            queued.cancel();
+          }
+          expect(lease.scheduler.holdsReservation(recoveredID)).toBe(true);
+          expect(called.map(({ id }) => id)).toEqual(['call_healthy']);
+          const sibling = makeMockV2Context(projectDir);
+          Object.assign(sibling.nativeSubagent, {
+            name: 'subagent',
+            input: nativeInput,
+            output: native.output,
+          });
+          const siblingLocation = {
+            directory: projectDir,
+            workspaceID: 'wrk_sibling',
+          };
+          if (sibling.ctx.location)
+            Object.assign(sibling.ctx.location, siblingLocation);
+          const disposeSibling = await createV2Setup()(sibling.ctx);
+          try {
+            await sibling.calls.activatePlugins();
+            sibling.events.push({
+              type: 'session.execution.succeeded',
+              created: 40,
+              location: siblingLocation,
+              durable: { aggregateID: recoveredID, seq: 40 },
+              data: { sessionID: recoveredID },
+            });
+            await sibling.events.drained();
+            expect(lease.scheduler.holdsReservation(recoveredID)).toBe(false);
+            expect(called.map(({ id }) => id)).toEqual(['call_healthy']);
+            await expect(run(blockedWork, 'call_fresh')).resolves.toMatchObject(
+              {
+                output: { sessionID: 'ses_activate_child_2' },
+              },
+            );
+            expect(called.map(({ id }) => id)).toEqual([
+              'call_healthy',
+              'call_fresh',
+            ]);
+          } finally {
+            await disposeSibling();
+          }
+        } finally {
+          await lease.release();
+        }
+        return;
+      }
+      if (firstReadOnly) {
+        const pending = run(work, 'call_quiet', caller, true);
+        const outcome = pending.then(
+          () => 'launched',
+          (error: unknown) => String(error),
+        );
+        if (scenario === 'observer initial rejection')
+          events.fail(new Error('Initially rejected'));
+        if (scenario === 'observer initial close') await events.end();
+        if (censusFailure) {
+          const childID = recoveredID;
+          const { readTuiSnapshot } = await import('../tui-state');
+          const lease = acquireNativeAdmissionRuntime(projectDir, {
+            defaultConcurrency: concurrency,
+          });
+          try {
+            expect(await outcome).toMatch(/native event observer unavailable/i);
+            expect(lease.scheduler.holdsReservation(childID)).toBe(true);
+            await calls.contextHookCb?.({
+              sessionID: childID,
+              agent: childAgent,
+              model: { providerID: 'test', id: 'delegated' },
+              system: [],
+              tools: {},
+              messages: [],
+            });
+            emit(childID, 3, 'session.execution.started');
+            await events.drained();
+            expect(readTuiSnapshot(projectDir).activeSessions[childID]).toBe(
+              childAgent,
+            );
+            // The exact start on this FIFO now justifies a fresh wait.
+            const retry = run(
+              { ...work, id: 'local-retry' },
+              'call_local_retry',
+              caller,
+              true,
+            );
+            void retry.catch(() => undefined);
+            expect(
+              await Promise.race([retry, tick().then(() => 'waiting')]),
+            ).toBe('waiting');
+            expect(
+              lease.scheduler
+                .list(parentID)
+                .find(({ logicalID }) => logicalID === 'local-retry')?.state,
+            ).toBe('queued');
+            expect(called).toHaveLength(0);
+            events.push({
+              type: 'session.execution.failed',
+              created: 4,
+              location: ctx.location,
+              durable: { aggregateID: childID, seq: 4 },
+              data: {
+                sessionID: childID,
+                error: { type: 'invalid-request', message: 'Input rejected' },
+              },
+            });
+            await events.drained();
+            await expect(retry).resolves.toMatchObject({
+              output: { sessionID: 'ses_activate_child_1' },
+            });
+            expect(called.map(({ id }) => id)).toEqual(['call_local_retry']);
+            expect(lease.scheduler.holdsReservation(childID)).toBe(false);
+            expect(
+              readTuiSnapshot(projectDir).activeSessions[childID],
+            ).toBeUndefined();
+          } finally {
+            await lease.release();
+          }
+          return;
+        }
+        if (scenario === 'observer quiet first terminal') {
+          expect(await outcome).toMatch(/native event observer unavailable/i);
+          expect(called).toHaveLength(0);
+          // A previous round on the same FIFO does not hide the next exact terminal.
+          emit(recoveredID, 2, 'session.execution.succeeded');
+          emit(recoveredID, 4, 'session.execution.succeeded');
+          await events.drained();
+          expect(called).toHaveLength(0);
+          await expect(
+            run(work, 'call_quiet_retry', caller, true),
+          ).resolves.toMatchObject({
+            output: { sessionID: 'ses_activate_child_1' },
+          });
+          expect(called.map(({ id }) => id)).toEqual(['call_quiet_retry']);
+        } else {
+          expect(
+            await Promise.race([outcome, tick().then(() => 'waiting')]),
+          ).toMatch(/native event observer unavailable/i);
+          expect(called).toHaveLength(0);
+        }
+        expect(notices).toHaveLength(0);
+        return;
+      }
+      expect(
+        (await run({ ...first, id: 'prepare' }, 'call_first')).output,
+      ).toEqual({
+        sessionID: 'ses_activate_child_1',
+        status: 'running',
+        output: 'Native launch',
+      });
+      if (peerScenario) {
+        const peers: Array<() => void | Promise<void>> = [];
+        const setupPeer = async (name: string, workspaceID: string) => {
+          const directory = path.join(fixtureRoot, name);
+          await mkdir(path.join(directory, '.opencode'), { recursive: true });
+          await Bun.write(
+            path.join(directory, '.opencode', 'oh-my-opencode-slim.json'),
+            JSON.stringify({
+              backgroundJobs: { mode: 'native', queue: { enabled: false } },
+              disabled_hooks: [
+                'foreground-fallback',
+                'cache-monitor',
+                'tool-loop-guard',
+              ],
+              interview: { enabled: false },
+              companion: { enabled: false },
+              sidebar: false,
+              sessionPresetRouting: false,
+              liveConfigRefresh: false,
+              autoUpdate: false,
+            }),
+          );
+          const peer = makeMockV2Context(directory);
+          if (movedResume) peer.ctx.session.get = ctx.session.get;
+          const location = { directory, workspaceID };
+          if (peer.ctx.location) Object.assign(peer.ctx.location, location);
+          const subscribe = jest.fn(peer.ctx.event.subscribe);
+          peer.ctx.event.subscribe = subscribe;
+          peers.push(await createV2Setup()(peer.ctx));
+          await peer.calls.activatePlugins();
+          expect(peer.calls.toolAdds.map(({ name }) => name)).not.toContain(
+            'task_wait',
+          );
+          expect(peer.calls.retryHookCb).toBeUndefined();
+          const types = subscribe.mock.calls[0]?.[0]?.types;
+          expect(types).toContain('session.inbox.delivered');
+          expect(types).not.toContain('session.status');
+          return {
+            location,
+            prompt: peer.calls.promptHookCb,
+            async push(event: { type: string } & Record<string, unknown>) {
+              if (types?.includes(event.type)) peer.events.push(event);
+              await peer.events.drained();
+            },
+          };
+        };
+        const lease = acquireNativeAdmissionRuntime(projectDir, {
+          defaultConcurrency: concurrency,
+        });
+        try {
+          if (moveBoundary) {
+            const dest = await setupPeer('dest', 'wrk_dest');
+            const childID = 'ses_activate_child_1';
+            const tool = calls.toolAdds.find(
+              ({ name }) => name === 'task_wait',
+            );
+            if (!tool) throw new Error('Missing task_wait');
+            const waitForPrepare = () =>
+              tool.execute(
+                { ids: ['prepare'] },
+                { sessionID: parentID, agent: caller },
+              );
+            const afterMove = (callID: string) =>
+              run({ ...work, depends_on: ['prepare'] }, callID);
+            const wait = waitForPrepare();
+            const pending = afterMove('call_after_move');
+            void wait.catch(() => undefined);
+            void pending.catch(() => undefined);
+            const move = {
+              type: 'session.moved',
+              created: 4,
+              location: { directory: dest.location.directory },
+              durable: { aggregateID: childID, seq: 4, version: 1 },
+              data: { sessionID: childID, location: dest.location },
+            };
+            const arrive = async () => {
+              await dest.push(move);
+              await dest.push({
+                ...move,
+                type: 'session.execution.succeeded',
+                created: 5,
+                durable: { ...move.durable, seq: 5 },
+                data: { sessionID: childID },
+              });
+            };
+            const depart = async () => {
+              emit(childID, 1, 'session.inbox.enqueued', 'msg_child_1');
+              emit(childID, 2, 'session.execution.started');
+              emit(childID, 3, 'session.inbox.delivered', 'msg_child_1');
+              events.push(move);
+              await events.drained();
+            };
+            const arrivalFirst =
+              scenario === 'H2: typed destination drains first';
+            const inspect = (result: Promise<unknown>) =>
+              Promise.race([result, tick().then(() => 'waiting')]);
+            expect(await inspect(pending)).toBe('waiting');
+            await (arrivalFirst ? arrive() : depart());
+            if (arrivalFirst) {
+              expect(await inspect(wait)).toBe('waiting');
+              expect(await inspect(pending)).toBe('waiting');
+              expect(called).toHaveLength(1);
+              await depart();
+              await expect(wait).resolves.toHaveProperty(
+                'content',
+                expect.stringContaining(childID),
+              );
+              await expect(pending).resolves.toMatchObject({
+                output: { sessionID: 'ses_activate_child_2' },
+              });
+            } else {
+              // The destination subscribed after capture. Until it pulls
+              // the exact move, its silent backlog is unconfirmed.
+              for (const blocked of [wait, pending]) {
+                expect(
+                  await inspect(blocked.catch((error) => String(error))),
+                ).toMatch(/observer unavailable/i);
+              }
+              expect(lease.scheduler.snapshot().active).toBe(1);
+              expect(called).toHaveLength(1);
+              await arrive();
+              await expect(waitForPrepare()).resolves.toHaveProperty(
+                'content',
+                expect.stringContaining(childID),
+              );
+              expect(called).toHaveLength(1);
+              await expect(
+                afterMove('call_retry_after_move'),
+              ).resolves.toMatchObject({
+                output: { sessionID: 'ses_activate_child_2' },
+              });
+            }
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('completed');
+            expect(called).toHaveLength(2);
+            return;
+          }
+          if (movedResume) {
+            const childID = 'ses_activate_child_1';
+            if (retainedResume) {
+              const missingMiddle = {
+                directory: path.join(fixtureRoot, 'middle'),
+                workspaceID: 'wrk_middle',
+              };
+              events.push({
+                type: 'session.moved',
+                created: 4,
+                location: missingMiddle,
+                durable: { aggregateID: childID, seq: 4, version: 1 },
+                data: { sessionID: childID, location: missingMiddle },
+              });
+            } else emit(childID, 4, 'session.execution.succeeded');
+            await events.drained();
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe(
+              retainedResume ? 'running' : 'completed',
+            );
+            const newerMove = scenario.endsWith('with a newer move');
+            const destination =
+              newerMove || pauseEnqueue || scenario.endsWith('with destination')
+                ? await setupPeer('dest', 'wrk_dest')
+                : undefined;
+            if (!destination) await setupPeer('dest', 'wrk_other');
+            movedLocation = destination?.location ?? {
+              directory: path.join(fixtureRoot, 'dest'),
+              workspaceID: 'wrk_dest',
+            };
+            movedPrompt = destination?.prompt;
+            if (staleReturn) childIdle = 4;
+            const resumed = run(
+              { ...work, sessionID: childID, id: 'moved-resume' },
+              'call_moved_resume',
+            );
+            void resumed.catch(() => undefined);
+            await movedPromptEntered.promise;
+            const tool = calls.toolAdds.find(
+              ({ name }) => name === 'task_wait',
+            );
+            if (!tool) throw new Error('Missing task_wait');
+            const waitForResume = () =>
+              tool.execute(
+                { ids: ['moved-resume'] },
+                { sessionID: parentID, agent: caller },
+              );
+            const wait = waitForResume();
+            const waitForOld = () =>
+              tool.execute(
+                { ids: ['prepare'] },
+                { sessionID: parentID, agent: caller },
+              );
+            const submitDependent = (id: string) =>
+              run({ ...work, id, depends_on: ['moved-resume'] }, id);
+            const dependent = staleEnqueue
+              ? submitDependent('stale-dependent')
+              : undefined;
+            void dependent?.catch(() => undefined);
+            const queued = run(
+              {
+                ...work,
+                id: 'capacity-waiter',
+                ...(movesIntoPrompt ? { depends_on: ['moved-resume'] } : {}),
+              },
+              'call_capacity',
+            );
+            void wait.catch(() => undefined);
+            void queued.catch(() => undefined);
+            const inspect = (promise: Promise<unknown>) =>
+              Promise.race([
+                promise.catch((err) => String(err)),
+                tick().then(() => 'waiting'),
+              ]);
+            const stillWaiting = async () => {
+              expect(await inspect(wait)).toBe('waiting');
+              expect(await inspect(waitForResume())).toBe('waiting');
+              expect(await inspect(queued)).toBe('waiting');
+              if (dependent) expect(await inspect(dependent)).toBe('waiting');
+              expect(await inspect(waitForOld())).toMatch(
+                /observer unavailable/i,
+              );
+              expect(lease.scheduler.snapshot().active).toBe(concurrency);
+              expect(called).toHaveLength(2);
+            };
+            if (retainedResume)
+              expect(await inspect(waitForOld())).toMatch(
+                /observer unavailable/i,
+              );
+            const childEvent = (type: string, seq: number, data = {}) => ({
+              type,
+              created: seq,
+              durable: { aggregateID: childID, seq, version: 1 },
+              data: { sessionID: childID, ...data },
+            });
+            const arrival = destination && {
+              ...childEvent('session.moved', 5, {
+                location: destination.location,
+              }),
+              location: destination.location,
+            };
+            const send = (
+              peer: Awaited<ReturnType<typeof setupPeer>>,
+              type: string,
+              seq: number,
+              data = {},
+            ) =>
+              peer.push({
+                ...childEvent(type, seq, data),
+                location: peer.location,
+              });
+            let postCaptureWait = wait;
+            const unavailable = async () => {
+              const blocked = [wait, postCaptureWait, queued, dependent];
+              for (const pending of blocked) {
+                if (pending)
+                  expect(await inspect(pending)).toMatch(
+                    /observer unavailable/i,
+                  );
+              }
+              for (const read of [waitForResume, waitForOld]) {
+                expect(await inspect(read())).toMatch(/observer unavailable/i);
+              }
+              expect(lease.scheduler.snapshot().active).toBe(concurrency);
+              expect(called).toHaveLength(2);
+            };
+            const finalLocation = {
+              directory: path.join(fixtureRoot, 'final'),
+              workspaceID: 'wrk_final',
+            };
+            const departure = destination && {
+              ...childEvent('session.moved', 6, { location: finalLocation }),
+              location: destination.location,
+            };
+            let finalPeer: Awaited<ReturnType<typeof setupPeer>> | undefined;
+            try {
+              expect(await inspect(wait)).toBe('waiting');
+              expect(await inspect(queued)).toBe('waiting');
+              expect(lease.scheduler.snapshot()).toMatchObject({
+                active: concurrency,
+                queued: staleEnqueue ? 2 : 1,
+              });
+              if (pauseEnqueue) await stillWaiting();
+              // The host commits B -> C before taking the prompt snapshot;
+              // each subscriber may pull its copy independently afterward.
+              if (
+                destination &&
+                arrival &&
+                ((movesIntoPrompt && !captureFirst) || staleEnqueue)
+              ) {
+                await destination.push(arrival);
+                await stillWaiting();
+              }
+              if (newerMove && destination) {
+                await destination.push({
+                  type: 'session.moved',
+                  created: 5,
+                  durable: { aggregateID: childID, seq: 5, version: 1 },
+                  location: finalLocation,
+                  data: { sessionID: childID, location: finalLocation },
+                });
+                expect(await inspect(wait)).toBe('waiting');
+              }
+              if (pauseEnqueue && destination && departure) {
+                const depart = () => {
+                  movedLocation = finalLocation;
+                  return destination.push(departure);
+                };
+                if (staleEnqueue && !captureFirst) {
+                  await depart();
+                  await stillWaiting();
+                }
+                releaseMovedPrompt.resolve();
+                await movedPromptCaptured.promise;
+                postCaptureWait = waitForResume();
+                void postCaptureWait.catch(() => undefined);
+                if (!staleEnqueue || captureFirst) {
+                  await stillWaiting();
+                  expect(await inspect(postCaptureWait)).toBe('waiting');
+                }
+                if (movesIntoPrompt && captureFirst && arrival) {
+                  await destination.push(arrival);
+                  await stillWaiting();
+                }
+                if (staleEnqueue && captureFirst) {
+                  if (!staleReturn)
+                    finalPeer = await setupPeer('final', 'wrk_final');
+                  await stillWaiting();
+                  await depart();
+                }
+                if (staleEnqueue) await unavailable();
+                await send(
+                  destination,
+                  'session.inbox.enqueued',
+                  staleEnqueue ? 7 : 6,
+                  { inboxID: 'msg_child_2' },
+                );
+                if (staleEnqueue) await unavailable();
+                else await stillWaiting();
+              }
+            } finally {
+              releaseMovedPrompt.resolve();
+              releaseMovedEnqueue.resolve();
+              await expect(resumed).resolves.toMatchObject({
+                output: { sessionID: childID },
+              });
+            }
+            if (staleReturn && destination) {
+              // D ran the prompt while unobserved (seq 8–10). Its return
+              // reaches the same C FIFO, followed by unrelated work at C.
+              movedLocation = destination.location;
+              await send(destination, 'session.moved', 11, {
+                location: destination.location,
+              });
+              const afterReturn = await inspect(waitForResume());
+              await send(destination, 'session.execution.started', 12);
+              const afterStart = await inspect(waitForResume());
+              await send(destination, 'session.execution.failed', 13, {
+                error: {
+                  type: 'invalid-request',
+                  message: 'Unrelated preparation error',
+                },
+              });
+              await tick();
+              expect(lease.scheduler.list(parentID)[1]?.state).toBe('running');
+              expect(afterReturn).toMatch(/observer unavailable/i);
+              expect(afterStart).toMatch(/observer unavailable/i);
+              await unavailable();
+              return;
+            }
+            if (staleEnqueue) {
+              await unavailable();
+              for (const rejected of [
+                submitDependent('premature-dependent'),
+                run(
+                  { ...work, id: 'premature-capacity' },
+                  'premature-capacity',
+                ),
+              ]) {
+                void rejected.catch(() => undefined);
+                expect(await inspect(rejected)).toMatch(
+                  /observer unavailable/i,
+                );
+              }
+              if (finalPeer && departure) {
+                // C must drain departure before receiving its stale enqueue.
+                // D can pull the same move afterward on its own FIFO.
+                await finalPeer.push(departure);
+              } else {
+                finalPeer = await setupPeer('final', 'wrk_final');
+                await unavailable();
+              }
+              await send(finalPeer, 'session.execution.started', 8);
+              await send(finalPeer, 'session.inbox.delivered', 9, {
+                inboxID: 'msg_child_2',
+              });
+              const retry = waitForResume();
+              void retry.catch(() => undefined);
+              expect(await inspect(retry)).toBe('waiting');
+              expect(lease.scheduler.snapshot().active).toBe(concurrency);
+              expect(called).toHaveLength(2);
+              await send(finalPeer, 'session.execution.succeeded', 10);
+              for (const ready of [retry, waitForResume()]) {
+                await expect(ready).resolves.toHaveProperty(
+                  'content',
+                  expect.stringContaining(childID),
+                );
+              }
+              expect(
+                lease.scheduler
+                  .list(parentID)
+                  .slice(0, 2)
+                  .map(({ state }) => state),
+              ).toEqual(['running', 'completed']);
+              expect(lease.scheduler.snapshot().active).toBe(1);
+              expect(called).toHaveLength(2);
+              await expect(
+                submitDependent('retry-dependent'),
+              ).resolves.toMatchObject({
+                output: { sessionID: 'ses_activate_child_3' },
+              });
+              expect(called).toHaveLength(3);
+            } else if (!destination || newerMove) {
+              expect(await inspect(wait)).toMatch(/observer unavailable/i);
+              expect(await inspect(queued)).toMatch(/observer unavailable/i);
+              expect(lease.scheduler.list(parentID)[1]?.state).toBe('running');
+              expect(lease.scheduler.snapshot().active).toBe(concurrency);
+              expect(called).toHaveLength(2);
+            } else {
+              if (movesIntoPrompt) await stillWaiting();
+              await events.end();
+              expect(await inspect(wait)).toBe('waiting');
+              expect(await inspect(postCaptureWait)).toBe('waiting');
+              expect(await inspect(queued)).toBe('waiting');
+              if (movesIntoPrompt) await stillWaiting();
+              if (!pauseEnqueue)
+                await send(destination, 'session.inbox.enqueued', 6, {
+                  inboxID: 'msg_child_2',
+                });
+              if (movesIntoPrompt) await stillWaiting();
+              await send(destination, 'session.execution.started', 7);
+              if (movesIntoPrompt) await stillWaiting();
+              await send(destination, 'session.inbox.delivered', 8, {
+                inboxID: 'msg_child_2',
+              });
+              if (movesIntoPrompt) await stillWaiting();
+              await send(destination, 'session.execution.succeeded', 9);
+              await expect(wait).resolves.toHaveProperty(
+                'content',
+                expect.stringContaining(childID),
+              );
+              if (movesIntoPrompt)
+                await expect(postCaptureWait).resolves.toHaveProperty(
+                  'content',
+                  expect.stringContaining(childID),
+                );
+              await expect(queued).resolves.toMatchObject({
+                output: { sessionID: 'ses_activate_child_3' },
+              });
+              if (retainedResume) {
+                expect(lease.scheduler.list(parentID)[0]?.state).toBe(
+                  'running',
+                );
+                expect(await inspect(waitForOld())).toMatch(
+                  /observer unavailable/i,
+                );
+                expect(lease.scheduler.snapshot().active).toBe(2);
+              }
+              expect(lease.scheduler.list(parentID)[1]?.state).toBe(
+                'completed',
+              );
+              expect(called).toHaveLength(3);
+            }
+            return;
+          }
+          const middle = await setupPeer('middle', 'wrk_middle');
+          const dest = await setupPeer('dest', 'wrk_dest');
+          const childID = 'ses_activate_child_1';
+          const pending = run(
+            { ...work, depends_on: ['prepare'] },
+            'call_after_move',
+          );
+          void pending.catch(() => undefined);
+          const checkPending = () =>
+            Promise.race([pending, tick().then(() => 'waiting')]);
+          expect(await checkPending()).toBe('waiting');
+          const receipt = (
+            type: string,
+            seq: number,
+            data = {},
+            location = dest.location,
+          ) => ({
+            type,
+            location,
+            durable: { aggregateID: childID, seq },
+            data: { sessionID: childID, ...data },
+          });
+          const move1 = receipt(
+            'session.moved',
+            4,
+            { location: middle.location },
+            middle.location,
+          );
+          const move2 = receipt('session.moved', 5, {
+            location: dest.location,
+          });
+          await dest.push(move2);
+          await dest.push(
+            receipt('session.model.selected', 6, {
+              model: { providerID: 'test', id: 'moved' },
+            }),
+          );
+          const success = receipt(
+            'session.execution.succeeded',
+            destinationDelivery ? 8 : 7,
+          );
+          if (!destinationDelivery) await dest.push(success);
+          expect(lease.scheduler.list(parentID)[0]).toMatchObject({
+            state: 'running',
+            model: 'test/moved',
+          });
+          expect(called).toHaveLength(1);
+          expect(await checkPending()).toBe('waiting');
+          if (destinationDelivery) {
+            // This stream did not see execution.started. The exact delivery
+            // is sufficient, even before either departure is drained.
+            await dest.push(
+              receipt('session.inbox.delivered', 7, { inboxID: 'msg_child_1' }),
+            );
+            await dest.push(success);
+          } else {
+            await middle.push(move1);
+            await middle.push(move2);
+            events.push(move1);
+            await events.drained();
+          }
+          await expect(pending).resolves.toMatchObject({
+            output: { sessionID: 'ses_activate_child_2' },
+          });
+          await dest.push(success);
+          expect(called.map(({ id }) => id)).toEqual([
+            'call_first',
+            'call_after_move',
+          ]);
+          expect(notices).toHaveLength(0);
+        } finally {
+          for (const dispose of peers.reverse()) await dispose();
+          await lease.release();
+        }
+        return;
+      }
+      if (scenario === 'pinned host Stop boundary') {
+        const childID = 'ses_activate_child_1';
+        const eligible = run(work, 'call_sync_eligible');
+        void eligible.catch(() => undefined);
+        await tick();
+        emit(childID, 4, 'session.execution.succeeded');
+        await events.drained();
+        await tick();
+        expect(wakesAfterStop).toBe(0);
+        expect(await eligible).toMatchObject({
+          output: { sessionID: 'ses_activate_child_2', status: 'running' },
+        });
+        const stopped = run(work, 'call_sync_stopped');
+        const outcome = stopped.then(
+          () => 'launched',
+          () => 'cancelled',
+        );
+        await tick();
+        emit(parentID, 2, 'session.execution.interrupted');
+        await events.drained();
+        expect(await outcome).toBe('cancelled');
+        expect(called.map(({ id }) => id)).toEqual([
+          'call_first',
+          'call_sync_eligible',
+        ]);
+        expect(notices).toHaveLength(0);
+        expect(serializedInput).not.toHaveProperty(
+          'properties.activate_admission_id',
+        );
+        return;
+      }
+      if (scenario.startsWith('agentless authoritative ')) {
+        const sessionID = 'ses_activate_child_1';
+        await events.drained();
+        if (scenario === 'agentless authoritative agent changes') {
+          // Make team adoption eligible, so choosing the wrong agent can also
+          // inject the wrong resolver's model into the native input.
+          const key = `session-preset/v1/${sessionID}`;
+          const record = (await ctx.storage?.get(key)) as SessionPresetRecord;
+          await ctx.storage?.set(key, {
+            ...record,
+            bundle: { ...record.bundle, presetName: 'previous' },
+          });
+        }
+        contradictTrackedIdentity = true;
+        const pending = run(
+          { sessionID, description: 'Continue', prompt: 'Continue' },
+          'call_tracked_steer',
+          caller,
+          true,
+        );
+        void pending.catch(() => undefined);
+        await expect(pending).rejects.toThrow(
+          'Subagent resume identity changed',
+        );
+        expect(called).toHaveLength(1);
+        expect(contradictoryReads).toBe(
+          scenario === 'agentless authoritative parent changes' ? 1 : 2,
+        );
+        expect(notices).toHaveLength(0);
+        return;
+      }
+      if (scenario.startsWith('authoritative ')) {
+        const sessionID = 'ses_activate_child_1';
+        await events.drained();
+        contradictTrackedIdentity = true;
+        const pending = run(
+          { ...work, sessionID, model: 'test/delegated#high' },
+          'call_tracked_steer',
+          caller,
+          true,
+        ).catch((error: unknown) => String(error));
+        expect(
+          await Promise.race([pending, tick().then(() => 'blocked')]),
+        ).toBe('blocked');
+        expect(called).toHaveLength(1);
+        expect(contradictoryReads).toBe(1);
+        return;
+      }
+      if (trackedRetry) {
+        const sessionID = 'ses_activate_child_1';
+        const storedBeforeRetry = storedModels.get(sessionID);
+        const requestModel = storedBeforeRetry ?? {
+          providerID: 'test',
+          id: 'delegated',
+          variant: 'high',
+        };
+        await calls.contextHookCb?.({
+          sessionID,
+          agent: childAgent,
+          model: requestModel,
+          system: [],
+          tools: {},
+          messages: [],
+        });
+        const lease = acquireNativeAdmissionRuntime(
+          projectDir,
+          laneConfiguration,
+        );
+        const { readTuiSnapshot } = await import('../tui-state');
+        const status = () =>
+          readTuiSnapshot(projectDir).activeSessions[sessionID];
+        let disposeStepPeer: V2Cleanup | undefined;
+        const retryEvent = async (
+          type: string,
+          seq: number,
+          data = {},
+          target = sessionID,
+        ) => {
+          events.push({
+            id: `evt_retry_${seq}`,
+            type,
+            created: 1_900_000_000_000 + seq,
+            location: ctx.location,
+            durable: { aggregateID: target, seq },
+            data: { sessionID: target, ...data },
+          });
+          await events.drained();
+        };
+        try {
+          const failure = {
+            id: 'evt_no_route',
+            type: 'session.execution.failed',
+            created: 1_900_000_000_000,
+            location: ctx.location,
+            durable: { aggregateID: sessionID, seq: retryFailureSeq },
+            data: {
+              sessionID,
+              error: {
+                type: stepRetry
+                  ? 'provider.content-filter'
+                  : 'provider.no-route',
+                message: stepRetry
+                  ? 'The response was blocked by a content filter'
+                  : 'Model unavailable: test/delegated',
+              },
+            },
+          };
+          if (inverseRetry) {
+            const aEntered = Promise.withResolvers<void>();
+            const releaseA = Promise.withResolvers<void>();
+            const get = ctx.session.get;
+            let firstLookup = true;
+            ctx.session.get = async (...args) => {
+              if (firstLookup && args[0].sessionID === sessionID) {
+                firstLookup = false;
+                aEntered.resolve();
+                await releaseA.promise;
+                throw new Error('A lookup unavailable');
+              }
+              return get(...args);
+            };
+            try {
+              events.push(failure);
+              await events.drained();
+              await aEntered.promise;
+              const depend = run(
+                { ...work, depends_on: ['prepare'] },
+                'call_after_A',
+                caller,
+                true,
+              ).then(
+                () => 'launched',
+                (error: unknown) => String(error),
+              );
+              if (admittedRetry) {
+                await run(
+                  {
+                    ...work,
+                    id: 'recover-b',
+                    sessionID,
+                    model: 'test/delegated#high',
+                  },
+                  'call_retry_B',
+                  caller,
+                  true,
+                );
+                await events.drained();
+                ctx.session.context = async () => [
+                  {
+                    id: 'msg_child_2',
+                    type: 'user',
+                    time: { created: 1_900_000_000_001 },
+                  },
+                ];
+                await retryEvent(
+                  'session.execution.failed',
+                  retryFailureSeq + 4,
+                  { error: failure.data.error },
+                );
+                await retryEntered.promise;
+                await retryEvent(
+                  'session.execution.started',
+                  retryFailureSeq + 5,
+                );
+                releaseRetry.resolve();
+                await tick();
+                const stateOf = (id: string) =>
+                  lease.scheduler
+                    .list(parentID)
+                    .find((record) => record.logicalID === id)?.state;
+                expect(stateOf('recover-b')).toBe('running');
+                const afterB = run(
+                  { ...work, depends_on: ['recover-b'] },
+                  'call_after_B',
+                  caller,
+                  true,
+                ).then(
+                  () => 'launched',
+                  (error: unknown) => String(error),
+                );
+                expect(
+                  await Promise.race([afterB, tick().then(() => 'blocked')]),
+                ).toBe('blocked');
+                releaseA.resolve();
+                expect(await depend).toMatch(/prerequisite failed/i);
+                expect(stateOf('recover-b')).toBe('running');
+                expect(lease.scheduler.holdsReservation(sessionID)).toBe(true);
+                expect(status()).toBe(childAgent);
+                await retryEvent(
+                  'session.execution.succeeded',
+                  retryFailureSeq + 6,
+                );
+                expect(await afterB).toBe('launched');
+                expect(stateOf('prepare')).toBe('error');
+                expect(stateOf('recover-b')).toBe('completed');
+                expect(called.map(({ id }) => id)).toEqual([
+                  'call_first',
+                  'call_retry_B',
+                  'call_after_B',
+                ]);
+                expect(
+                  notices.filter((notice) => notice.sessionID === sessionID),
+                ).toHaveLength(1);
+                return;
+              }
+              if (scenario.includes('different inbox')) {
+                ctx.session.context = async () => [
+                  {
+                    id: 'msg_retry_B',
+                    type: 'synthetic',
+                    time: { created: 1_900_000_000_001 },
+                  },
+                ];
+              }
+              await retryEvent(
+                'session.execution.started',
+                retryFailureSeq + 1,
+              );
+              await retryEvent(
+                'session.execution.failed',
+                retryFailureSeq + 2,
+                { error: failure.data.error },
+              );
+              await retryEntered.promise;
+              expect(
+                notices.filter((notice) => notice.sessionID === sessionID),
+              ).toHaveLength(1);
+              await retryEvent(
+                'session.execution.started',
+                retryFailureSeq + 3,
+              );
+              await retryEvent(
+                'session.execution.succeeded',
+                retryFailureSeq + 4,
+              );
+              releaseRetry.resolve();
+              await tick();
+              expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+              releaseA.resolve();
+              await tick();
+              expect(lease.scheduler.list(parentID)[0]?.state).toBe('error');
+              expect(await depend).toMatch(/prerequisite failed/i);
+              expect(called).toHaveLength(1);
+              return;
+            } finally {
+              releaseA.resolve();
+            }
+          }
+          if (retryRace) expect(status()).toBe(childAgent);
+          if (stepRetry) {
+            const assistantMessageID = 'msg_refused';
+            const target = unrelatedStep ? 'ses_u4_other' : sessionID;
+            ctx.session.context = async () => [
+              {
+                id: assistantMessageID,
+                type: 'assistant',
+                agent: childAgent,
+                model: storedModels.get(sessionID),
+                error: failure.data.error,
+              },
+            ];
+            await retryEvent(
+              'session.step.started',
+              retryFailureSeq - 2,
+              {
+                assistantMessageID,
+                agent: childAgent,
+                model: requestModel,
+              },
+              target,
+            );
+            await retryEvent(
+              'session.step.failed',
+              retryFailureSeq - 1,
+              {
+                assistantMessageID,
+                finish: 'content-filter',
+                error: failure.data.error,
+              },
+              target,
+            );
+            await tick();
+            expect(
+              notices.filter((notice) => notice.sessionID === target),
+            ).toHaveLength(0);
+            if (stepOverlap && !unrelatedStep) {
+              const {
+                ctx: peer,
+                calls: peerCalls,
+                nativeSubagent: peerNative,
+              } = makeMockV2Context(projectDir);
+              peerNative.input = nativeInput;
+              peerNative.output = native.output;
+              disposeStepPeer = await createV2Setup()(peer);
+              await peerCalls.activatePlugins();
+            }
+          }
+          events.push(failure);
+          events.push({ ...failure });
+          await events.drained();
+          if (retryRace) await retryEntered.promise;
+          await tick();
+          if (stepOverlap && !unrelatedStep)
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+          expect(rawFailures).toBe(1);
+          if (unrelatedStep) {
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('error');
+            expect(
+              notices.filter((notice) => notice.sessionID === sessionID),
+            ).toHaveLength(0);
+            await expect(
+              run(
+                { ...work, depends_on: ['prepare'] },
+                'call_after_unrelated_step',
+                caller,
+                true,
+              ),
+            ).rejects.toThrow(/prerequisite failed/i);
+            expect(called).toHaveLength(1);
+            return;
+          }
+          expect(
+            notices.filter((notice) => notice.sessionID === sessionID),
+          ).toHaveLength(1);
+          if (stepRetry)
+            expect(storedModels.get(sessionID)).toEqual(storedBeforeRetry);
+          else expect(storedModels.get(sessionID)?.id).toBe('backup');
+          expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+          await retryEvent('session.execution.started', retryFailureSeq + 1);
+          if (stepRetry) {
+            const wake = notices.find(
+              (notice) => notice.sessionID === sessionID,
+            );
+            expect(wake).toMatchObject({
+              text: '',
+              metadata: { [CONTINUE_WAKE]: 'msg_refused' },
+            });
+            const continued = {
+              sessionID,
+              agent: childAgent,
+              model: requestModel,
+              system: [],
+              tools: {},
+              messages: [
+                {
+                  id: 'msg_activation_notice',
+                  role: 'user',
+                  metadata: {
+                    [CONTINUE_WAKE]: 'msg_refused',
+                    [INTERNAL_INITIATOR_METADATA_KEY]: true,
+                  },
+                  content: [{ type: 'text', text: '' }],
+                },
+              ],
+            };
+            await calls.contextHookCb?.(continued);
+            expect(continued.messages).toEqual([
+              { role: 'user', content: [{ type: 'text', text: 'CONTINUE' }] },
+            ]);
+          }
+          if (retryRace) expect(status()).toBe(childAgent);
+          const depend = run(
+            { ...work, depends_on: ['prepare'] },
+            'call_recovered_dependent',
+            caller,
+            true,
+          );
+          void depend.catch(() => undefined);
+          expect(
+            await Promise.race([depend, tick().then(() => 'waiting')]),
+          ).toBe('waiting');
+          if (earlyRetryTerminal) {
+            if (laterRetryFailure) {
+              await retryEvent(
+                'session.execution.failed',
+                retryFailureSeq + 2,
+                {
+                  ...(repeatedRefusal
+                    ? { assistantMessageID: 'msg_refused' }
+                    : {}),
+                  error:
+                    repeatedNoRoute || repeatedRefusal
+                      ? failure.data.error
+                      : { ...failure.data.error, type: 'invalid-request' },
+                },
+              );
+            } else {
+              await retryEvent(
+                'session.execution.succeeded',
+                retryFailureSeq + 2,
+              );
+            }
+            expect(status()).toBeUndefined();
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+            expect(lease.scheduler.snapshot().active).toBe(1);
+            expect(
+              await Promise.race([depend, tick().then(() => 'waiting')]),
+            ).toBe('waiting');
+          }
+          if (retryRace) {
+            releaseRetry.resolve();
+            await tick();
+            if (!earlyRetryTerminal) {
+              expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+              expect(status()).toBe(childAgent);
+              expect(lease.scheduler.snapshot().active).toBe(1);
+              expect(
+                await Promise.race([depend, tick().then(() => 'waiting')]),
+              ).toBe('waiting');
+            }
+          }
+          if (!earlyRetryTerminal)
+            await retryEvent(
+              'session.execution.succeeded',
+              retryFailureSeq + 2,
+            );
+          if (laterRetryFailure) {
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('error');
+            await expect(depend).rejects.toThrow(/prerequisite failed/i);
+            expect(rawFailures).toBe(2);
+            expect(called).toHaveLength(1);
+            expect(
+              notices.filter((notice) => notice.sessionID === sessionID),
+            ).toHaveLength(1);
+            return;
+          }
+          await expect(depend).resolves.toMatchObject({
+            output: { sessionID: 'ses_activate_child_2' },
+          });
+          expect(lease.scheduler.list(parentID)[0]?.state).toBe('completed');
+          if (retryRace) expect(status()).toBeUndefined();
+          expect(rawFailures).toBe(1);
+          expect(
+            notices.filter((notice) => notice.sessionID === sessionID),
+          ).toHaveLength(1);
+        } finally {
+          releaseRetry.resolve();
+          await disposeStepPeer?.();
+          await lease.release();
+        }
+        return;
+      }
+      if (steeringPin || pausedSteering) {
+        await events.drained();
+        const sessionID = 'ses_activate_child_1';
+        const model = `${modelA}#low`;
+        const backup = { providerID: 'test', id: 'delegated', variant: 'high' };
+        const lease = acquireNativeAdmissionRuntime(
+          projectDir,
+          laneConfiguration,
+        );
+        const blocked = <T>(pending: Promise<T>) =>
+          Promise.race([pending, tick().then(() => 'blocked')]);
+        try {
+          if (pinPreset) {
+            const key = `session-preset/v1/${sessionID}`;
+            const record = (await ctx.storage?.get(key)) as SessionPresetRecord;
+            await ctx.storage?.set(key, {
+              ...record,
+              bundle: { ...record.bundle, presetName: 'previous' },
+            });
+          }
+          if (pausedSteering) lease.scheduler.pauseAdmissions(parentID);
+          const followup = run(
+            {
+              ...work,
+              sessionID,
+              ...(pinPreset || pinRetained || pausedSteering ? {} : { model }),
+            },
+            'call_s2_steer',
+            caller,
+            true,
+          );
+          const result = followup.then(
+            () => 'launched',
+            (error: unknown) => String(error),
+          );
+          if (pausedSteering) {
+            expect(await blocked(result)).toBe('blocked');
+            expect(called).toHaveLength(1);
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+            expect(lease.scheduler.snapshot()).toMatchObject({
+              active: 1,
+              queued: 1,
+            });
+            lease.scheduler.resumeAdmissions(parentID);
+            // Resume lifts the pause but does not steal the live child's slot.
+            expect(await blocked(result)).toBe('blocked');
+            emit(sessionID, 9, 'session.execution.succeeded');
+            await events.drained();
+            expect(await result).toBe('launched');
+            expect(called).toHaveLength(2);
+            return;
+          }
+          expect(
+            await Promise.race([
+              steeringEntered.promise.then(() => 'approval'),
+              result,
+            ]),
+          ).toBe('approval');
+          const forwarded = called[1]?.args as { model?: string } | undefined;
+          expect(called[1]?.args).toMatchObject({
+            sessionID,
+            agent: childAgent,
+          });
+          expect(forwarded?.model).toBe(pinRetained ? undefined : model);
+          const competitor = run(
+            { ...work, model },
+            'call_pin_competitor',
+            caller,
+            true,
+          ).then(() => 'launched');
+          void competitor.catch(() => undefined);
+          expect(await blocked(competitor)).toBe('blocked');
+          expect(lease.scheduler.snapshot()).toMatchObject({
+            active: 1,
+            queued: 1,
+          });
+          selectModel(sessionID, 7, backup);
+          await events.drained();
+          if (pinRetained) {
+            expect(await competitor).toBe('launched');
+            releaseApproval.resolve();
+            releaseProgress.resolve();
+            expect(await result).toBe('launched');
+            expect(
+              lease.scheduler
+                .list(parentID)
+                .find(({ previousSessionIDs }) =>
+                  previousSessionIDs.includes(sessionID),
+                )?.model,
+            ).toBe(modelB);
+            return;
+          }
+          expect(await blocked(competitor)).toBe('blocked');
+          expect(lease.scheduler.snapshot()).toMatchObject({
+            active: 2,
+            queued: 1,
+          });
+          emit(sessionID, 9, 'session.execution.succeeded');
+          await events.drained();
+          expect(await blocked(competitor)).toBe('blocked');
+          expect(lease.scheduler.snapshot()).toMatchObject({
+            active: 1,
+            queued: 1,
+          });
+          releaseApproval.resolve();
+          if (pinRefused) {
+            expect(await result).toMatch(/permission denied/i);
+            expect(await competitor).toBe('launched');
+            return;
+          }
+          await steeringProgress.promise;
+          await events.drained();
+          expect(await blocked(competitor)).toBe('blocked');
+          expect(lease.scheduler.snapshot()).toMatchObject({
+            active: 1,
+            queued: 1,
+          });
+          if (laggingSelection) storedModels.set(sessionID, backup);
+          releaseProgress.resolve();
+          expect(await result).toBe('launched');
+          await events.drained();
+          if (laggingSelection) {
+            // Another FIFO pulls the pre-enqueue selection after the prompt's
+            // own feed has already delivered the exact inbox receipt.
+            const peer = { directory: projectDir };
+            lease.observeStream(peer);
+            lease.observeEvent(selection(sessionID, 11, backup), peer);
+          }
+          expect(await blocked(competitor)).toBe('blocked');
+          if (pinPreset) {
+            selectModel(sessionID, 16, backup);
+            await events.drained();
+            expect(await competitor).toBe('launched');
+            expect(
+              lease.scheduler
+                .list(parentID)
+                .find(({ previousSessionIDs }) =>
+                  previousSessionIDs.includes(sessionID),
+                )?.model,
+            ).toBe(modelB);
+          }
+          emit(sessionID, 18, 'session.execution.succeeded');
+          await events.drained();
+          expect(await competitor).toBe('launched');
+          expect(called).toHaveLength(3);
+        } finally {
+          releaseApproval.resolve();
+          releaseProgress.resolve();
+          await lease.release();
+        }
+        return;
+      }
+      if (modeledSteering) {
+        await events.drained();
+        const sessionID = 'ses_activate_child_1';
+        const queuedChange =
+          scenario === 'N4: retained selection changes while queued';
+        const retainedChanged =
+          queuedChange || scenario === 'N4: retained model changed lanes';
+        const sameVariantLane = scenario === 'N4: same model variant holds';
+        const agentless = scenario === 'N4: agentless retains its model lane';
+        if (presetSteering) {
+          const key = `session-preset/v1/${sessionID}`;
+          const record = (await ctx.storage?.get(key)) as SessionPresetRecord;
+          await ctx.storage?.set(key, {
+            ...record,
+            bundle: { ...record.bundle, presetName: 'previous' },
+          });
+        }
+        if (retainedChanged)
+          storedModels.set(sessionID, {
+            providerID: 'test',
+            id: 'delegated',
+            variant: 'high',
+          });
+        unknownRetainedModel =
+          scenario === 'N4: unknown retained model is refused';
+        const override = sameProvider
+          ? 'manual/override#low'
+          : sameVariantLane
+            ? 'manual/pinned#high'
+            : scenario === 'N4: explicit override uses its lane'
+              ? 'test/delegated#high'
+              : undefined;
+        const lease = acquireNativeAdmissionRuntime(
+          projectDir,
+          laneConfiguration,
+        );
+        const occupyingB = lease.scheduler.acquire({ model: modelB });
+        try {
+          await occupyingB.ready;
+          const followup = run(
+            {
+              sessionID,
+              description: 'Steer',
+              prompt: 'Continue the same child',
+              ...(agentless ? {} : { agent: childAgent }),
+              ...(override ? { model: override } : {}),
+            },
+            'call_tracked_steer',
+            caller,
+            true,
+          );
+          void followup.catch(() => undefined);
+          if (unknownRetainedModel) {
+            await expect(followup).rejects.toThrow(/retained subagent model/i);
+            expect(called).toHaveLength(1);
+            return;
+          }
+          if (!agentless && !sameProvider && !sameVariantLane) {
+            expect(
+              await Promise.race([followup, tick().then(() => 'blocked')]),
+            ).toBe('blocked');
+            expect(called).toHaveLength(1);
+            expect(lease.scheduler.snapshot()).toMatchObject({
+              active: 2,
+              queued: 1,
+            });
+            if (queuedChange)
+              storedModels.set(sessionID, {
+                providerID: 'manual',
+                id: 'pinned',
+                variant: 'low',
+              });
+            occupyingB.release();
+            if (queuedChange) {
+              await expect(followup).rejects.toThrow(
+                /retained subagent model changed/i,
+              );
+              expect(called).toHaveLength(1);
+              return;
+            }
+          }
+          await expect(followup).resolves.toMatchObject({
+            output: { sessionID },
+          });
+          expect(called).toHaveLength(2);
+          expect(called[1]?.args).toMatchObject({
+            agent: childAgent,
+            sessionID,
+          });
+          const forwarded = called[1]?.args as { model?: string } | undefined;
+          expect(forwarded?.model).toBe(
+            presetSteering ? 'test/delegated#high' : override,
+          );
+          expect(lease.scheduler.snapshot()).toMatchObject({
+            active: 2,
+            queued: 0,
+          });
+        } finally {
+          occupyingB.release();
+          await lease.release();
+        }
+        return;
+      }
+      if (scenario === 'tracked preset steering') {
+        const sessionID = 'ses_activate_child_1';
+        const args = {
+          sessionID,
+          agent: childAgent,
+          prompt: 'Steer existing native child',
+          description: 'Steer',
+        };
+        const childKey = `session-preset/v1/${sessionID}`;
+        expect(
+          await ctx.storage?.get(`session-preset/v1/${parentID}`),
+        ).toBeDefined();
+        const previous = await ctx.storage?.get(childKey);
+        expect(previous).toBeDefined();
+        failingChildKV = true;
+        await expect(run(args, 'call_kv_failed')).rejects.toThrow(
+          'Injected child preset KV failure',
+        );
+        failingChildKV = false;
+        mismatchedChildRead = true;
+        await expect(run(args, 'call_mismatched_read')).rejects.toThrow(
+          'Session preset session/location mismatch',
+        );
+        mismatchedChildRead = false;
+        failingChildRead = new DOMException(
+          'Injected child lookup abort',
+          'AbortError',
+        );
+        await expect(run(args, 'call_read_aborted')).rejects.toThrow(
+          'Injected child lookup abort',
+        );
+        failingChildRead = sessionReadFailure;
+        await expect(run(args, 'call_denied_steer')).rejects.toThrow(
+          'Injected steering before guard refusal',
+        );
+        await expect(
+          run({ ...args, agent: 'fixer' }, 'call_wrong_target'),
+        ).rejects.toThrow(sessionReadFailure.message);
+        await expect(
+          run({ ...args, id: 'not-steering' }, 'call_new_admission'),
+        ).rejects.toThrow(sessionReadFailure.message);
+        await expect(
+          run({ ...args, model: 'manual/override#low' }, 'call_new_model'),
+        ).rejects.toThrow(sessionReadFailure.message);
+        expect(called).toHaveLength(1);
+        await expect(run(args, 'call_outage')).rejects.toThrow(
+          sessionReadFailure.message,
+        );
+        expect(called).toHaveLength(1);
+        failingChildRead = undefined;
+        expect(
+          await Promise.race([
+            run(args, 'call_tracked_steer'),
+            tick().then(() => 'blocked'),
+          ]),
+        ).toMatchObject({ output: { sessionID, status: 'running' } });
+        expect(called.map(({ id }) => id)).toEqual([
+          'call_first',
+          'call_tracked_steer',
+        ]);
+        expect(called.at(-1)?.args).toEqual(args);
+        expect(await ctx.storage?.get(childKey)).toEqual(previous);
+        expect(notices).toHaveLength(0);
+        emit(sessionID, 6, 'session.execution.succeeded');
+        await events.drained();
+        return;
+      }
+      if (scenario.startsWith('observer ')) {
+        const lease = acquireNativeAdmissionRuntime(projectDir, {
+          defaultConcurrency: 1,
+        });
+        const start = (id: string) =>
+          run(work, id, caller, true).then(
+            () => 'launched',
+            (error: unknown) => String(error),
+          );
+        const inspect = (task: Promise<string>) =>
+          Promise.race([task, tick().then(() => 'waiting')]);
+        try {
+          const running = lease.scheduler
+            .list(parentID)
+            .find((record) => record.logicalID === 'prepare');
+          expect(running).toMatchObject({
+            state: 'running',
+            assignedSessionID: 'ses_activate_child_1',
+          });
+          const wait = calls.toolAdds.find((tool) => tool.name === 'task_wait');
+          if (!wait) throw new Error('Missing task_wait');
+          const waitForChild = () =>
+            Promise.resolve(
+              wait.execute(
+                { ids: ['prepare'] },
+                {
+                  sessionID: parentID,
+                  id: 'call_wait',
+                  agent: caller,
+                  signal: new AbortController().signal,
+                },
+              ),
+            ).then(
+              () => 'finished',
+              (error: unknown) => String(error),
+            );
+          if (!noObserver) {
+            const waiting = start('call_waiting');
+            expect(await inspect(waiting)).toBe('waiting');
+            const blockedWait = waitForChild();
+            expect(await inspect(blockedWait)).toBe('waiting');
+            events.fail(new Error('Native observer disconnected'));
+            expect(await inspect(blockedWait)).toMatch(
+              /native event observer unavailable/i,
+            );
+            expect(await inspect(waiting)).toMatch(
+              /native event observer unavailable/i,
+            );
+          }
+          expect(await inspect(start('call_after_loss'))).toMatch(
+            /native event observer unavailable/i,
+          );
+          expect(await inspect(waitForChild())).toMatch(
+            /native event observer unavailable/i,
+          );
+          expect(running && lease.scheduler.get(running.id)?.state).toBe(
+            'running',
+          );
+          expect(firstNativeSignal?.aborted).toBe(false);
+          expect(called).toHaveLength(1);
+          expect(notices).toHaveLength(0);
+        } finally {
+          await lease.release();
+        }
+        return;
+      }
+      if (scenario.endsWith('resume')) {
+        const sessionID = 'ses_activate_child_1';
+        const resume = {
+          sessionID,
+          description: 'Continue',
+          prompt: 'Continue the same child',
+        };
+        if (!pinned) {
+          expect(
+            await Promise.race([
+              run(resume, 'call_steer'),
+              tick().then(() => 'blocked'),
+            ]),
+          ).toMatchObject({ output: { sessionID, status: 'running' } });
+        } else {
+          expect(
+            await ctx.storage?.get(`session-preset/v1/${sessionID}`),
+          ).toMatchObject({ explicitModel: true, preserveModel: true });
+        }
+        expect(notices).toHaveLength(0);
+        emit(sessionID, 6, 'session.execution.succeeded');
+        await events.drained();
+        const lease = acquireNativeAdmissionRuntime(projectDir, {
+          defaultConcurrency: 1,
+        });
+        const occupying = lease.scheduler.acquire({
+          parentSessionID: 'ses_other',
+        });
+        try {
+          await occupying.ready;
+          if (scenario === 'unverified resume') resumeIdentity = 'unverified';
+          if (scenario === 'Council resume') {
+            storedChildAgent = 'judge';
+            await expect(run(resume, 'call_resume')).rejects.toThrow(
+              /requires a final Seats: line/,
+            );
+            expect(called).toHaveLength(2);
+            expect(notices).toHaveLength(0);
+            return;
+          }
+          const args =
+            scenario === 'inconsistent resume'
+              ? { ...resume, agent: 'other-agent' }
+              : scenario === 'unverified resume'
+                ? { ...resume, agent: childAgent }
+                : resume;
+          const continuation = run(args, 'call_resume');
+          void continuation.catch(() => undefined);
+          const receipt = await Promise.race([
+            continuation,
+            tick().then(() => 'blocked'),
+          ]);
+          if (
+            scenario !== 'agentless resume' &&
+            !pinned &&
+            scenario !== 'changed resume'
+          ) {
+            expect(receipt).toBe('blocked');
+            expect(called).toHaveLength(2);
+            expect(notices).toHaveLength(0);
+            return;
+          }
+          expect(receipt).toMatchObject({ output: { status: 'queued' } });
+          expect(called).toHaveLength(pinned ? 1 : 2);
+          occupying.release();
+          await tick();
+          const token = notices[0]?.text.match(
+            /{"activate_admission_id":"[^"]+"}/,
+          )?.[0];
+          if (!token) throw new Error('Missing continuation activation token');
+          if (scenario === 'changed resume') {
+            storedChildAgent = 'other-agent';
+            await expect(run(JSON.parse(token), 'call_claim')).rejects.toThrow(
+              /identity or model changed/i,
+            );
+            expect(called).toHaveLength(2);
+            expect(lease.scheduler.snapshot().active).toBe(0);
+            return;
+          }
+          expect(await run(JSON.parse(token), 'call_claim')).toMatchObject({
+            output: { sessionID, status: 'running' },
+          });
+          expect(called.at(-1)?.args).toEqual({ ...resume, agent: childAgent });
+          if (pinned) {
+            expect(
+              await ctx.storage?.get(`session-preset/v1/${sessionID}`),
+            ).toMatchObject({ explicitModel: true, preserveModel: true });
+            expect(await ctx.session.get?.({ sessionID })).toMatchObject({
+              model: pinnedModel,
+            });
+          }
+          if (scenario === 'pinned steering resume') {
+            const childKey = `session-preset/v1/${sessionID}`;
+            const pinnedRecord = await ctx.storage?.get(childKey);
+            const admissions = lease.scheduler.list(parentID);
+            failingChildRead = sessionReadFailure;
+            const args = { ...resume, agent: childAgent };
+            await expect(run(args, 'call_pinned_outage')).rejects.toThrow(
+              sessionReadFailure.message,
+            );
+            expect(lease.scheduler.list(parentID)).toEqual(admissions);
+            failingChildRead = undefined;
+            const steered = await Promise.race([
+              run(args, 'call_tracked_steer'),
+              tick().then(() => 'blocked'),
+            ]);
+            expect(steered).toMatchObject({
+              output: { sessionID, status: 'running' },
+            });
+            expect(called.at(-1)?.args).toEqual(args);
+            expect(lease.scheduler.list(parentID)).toEqual([
+              ...admissions,
+              expect.objectContaining({
+                assignedSessionID: sessionID,
+                state: 'running',
+              }),
+            ]);
+            expect(lease.scheduler.snapshot().active).toBe(1);
+            emit(sessionID, 12, 'session.execution.succeeded');
+            await events.drained();
+            expect(
+              lease.scheduler.list(parentID).map(({ state }) => state),
+            ).toEqual(['completed', 'completed', 'completed']);
+            expect(await ctx.storage?.get(childKey)).toEqual(pinnedRecord);
+            expect(storedModels.get(sessionID)).toEqual(pinnedModel);
+            expect(notices).toHaveLength(1);
+          }
+        } finally {
+          occupying.release();
+          await lease.release();
+        }
+        return;
+      }
+      const queued = await Promise.race([
+        run({ ...work, id: 'verify', depends_on: ['prepare'] }, 'call_queue'),
+        tick().then(() => 'tool still open'),
+      ]);
+      expect(queued).toMatchObject({
+        output: {
+          status: 'queued',
+          id: 'verify',
+          admission_id: expect.any(String),
+        },
+      });
+      if (typeof queued === 'string') throw new Error(queued);
+      expect(queued.output).not.toHaveProperty('sessionID');
+      expect(called).toHaveLength(1);
+      expect(notices).toHaveLength(0);
+      emit('ses_activate_child_1', 4, 'session.execution.succeeded');
+      await events.drained();
+      await tick();
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({ sessionID: parentID, resume: true });
+      const notice = notices[0]?.text ?? '';
+      expect(notice).not.toContain(work.prompt);
+      const serialized = notice.match(
+        /\{"activate_admission_id":"[^"]+"\}/,
+      )?.[0];
+      if (!serialized) throw new Error('Missing exact activation token');
+      const claim: unknown = JSON.parse(serialized);
+      await expect(run(claim, 'call_wrong_agent', childAgent)).rejects.toThrow(
+        /not ready/i,
+      );
+      if (scenario === 'retire synchronous wait') {
+        const peer = acquireNativeAdmissionRuntime(projectDir, {
+          defaultConcurrency: 1,
+        });
+        try {
+          const sync = run(
+            { ...work, id: 'sync' },
+            'call_sync',
+            caller,
+            true,
+          ).then(
+            () => 'launched',
+            (error: unknown) => String(error),
+          );
+          expect(await Promise.race([sync, tick().then(() => 'blocked')])).toBe(
+            'blocked',
+          );
+          const peerLaunch = jest.fn(async () => 'peer launched');
+          const waitingPeer = peer.wrap(peerLaunch)(work, {
+            sessionID: 'ses_peer',
+          });
+          void waitingPeer.catch(() => undefined);
+          expect(
+            await Promise.race([waitingPeer, tick().then(() => 'blocked')]),
+          ).toBe('blocked');
+          disposing = cleanup();
+          await drainEntered.promise;
+          expect(
+            await Promise.race([sync, tick().then(() => 'still blocked')]),
+          ).toMatch(/aborted|cancelled|retired/i);
+          expect(
+            peer.scheduler
+              .list(parentID)
+              .find((record) => record.logicalID === 'sync')?.state,
+          ).toBe('cancelled');
+          expect(await waitingPeer).toBe('peer launched');
+          expect(called).toHaveLength(1);
+          expect(firstNativeSignal?.aborted).toBe(false);
+          expect(notices).toHaveLength(1);
+        } finally {
+          finishDrain.resolve();
+          await peer.release();
+        }
+        return;
+      }
+      if (nativePublication || presetPublication) {
+        const peer = acquireNativeAdmissionRuntime(projectDir, {
+          defaultConcurrency: 1,
+        });
+        try {
+          const launching = run(claim, 'call_claim');
+          void launching.catch(() => undefined);
+          const launchedSignal = await Promise.race([
+            claimEntered.promise,
+            tick().then(() => {
+              throw new Error('Native executor did not start');
+            }),
+          ]);
+          if (profileTimeout) {
+            finishClaim.resolve();
+            await Promise.race([
+              profileEntered.promise,
+              tick().then(() => {
+                throw new Error('Profile switch did not start');
+              }),
+            ]);
+            expect(switchModel).toHaveBeenCalledWith({
+              sessionID: 'ses_activate_child_2',
+              model: { providerID: 'test', id: 'delegated', variant: 'high' },
+            });
+            const key = 'session-preset/v1/ses_activate_child_2';
+            const admitted = await ctx.storage?.get(key);
+            expect(admitted).toMatchObject({ parentID });
+            disposing = cleanup();
+            expect(publicationTimers.pending()).toBe(1);
+            await publicationTimers.advance(5_000);
+            await disposing;
+            finishProfile.resolve();
+            await expect(launching).rejects.toThrow(
+              'Native prompt admission retired',
+            );
+            expect(await ctx.storage?.get(key)).toEqual(admitted);
+            expect(launchedSignal.aborted).toBe(false);
+            const request = {
+              sessionID: 'ses_activate_child_2',
+              agent: childAgent,
+              model: { providerID: 'test', id: 'delegated', variant: 'high' },
+              options: {},
+              system: [],
+              messages: [],
+              tools: {},
+            };
+            await calls.contextHookCb?.(request);
+            expect(request.options).not.toHaveProperty('temperature');
+            return;
+          }
+          const unclaimed = presetPublication
+            ? run(
+                { ...work, sessionID: 'ses_unclaimed_probe' },
+                'call_unclaimed_probe',
+              )
+            : undefined;
+          if (unclaimed) {
+            void unclaimed.catch(() => undefined);
+            await pausedRead.promise;
+          }
+          disposing = cleanup();
+          if (nativePublication) {
+            const sessionID = 'ses_activate_child_2';
+            expect(storedModels.get(sessionID)).toEqual(pinnedModel);
+            if (!calls.promptHookCb)
+              throw new Error('Missing native prompt hook');
+            await expect(
+              calls.promptHookCb({
+                sessionID: 'ses_unclaimed_probe',
+                messageID: 'msg_unclaimed_probe',
+                prompt: { text: 'Unclaimed prompt' },
+              }),
+            ).rejects.toThrow('Native prompt admission retired');
+            await publicationTimers.advance(4_999);
+            if (scenario === 'retire claimed launch timeout') {
+              expect(publicationTimers.pending()).toBe(1);
+              await publicationTimers.advance(1);
+              await disposing;
+              finishClaim.resolve();
+              await expect(launching).rejects.toThrow(
+                'Native prompt admission retired',
+              );
+            } else {
+              finishClaim.resolve();
+              expect(await launching).toMatchObject({
+                output: { status: 'running', sessionID },
+              });
+              await disposing;
+            }
+            expect(launchedSignal.aborted).toBe(false);
+            expect(storedModels.get(sessionID)).toEqual(pinnedModel);
+            expect(
+              await ctx.storage?.get(`session-preset/v1/${sessionID}`),
+            ).toBeUndefined();
+            expect(publicationTimers.pending()).toBe(0);
+            return;
+          }
+          if (unclaimed) {
+            finishRead.resolve({
+              id: 'ses_unclaimed_probe',
+              parentID,
+              agent: childAgent,
+              directory: projectDir,
+            });
+            await expect(unclaimed).rejects.toThrow(/retired/);
+            expect(publicationTimers.pending()).toBe(1);
+          }
+          if (scenario === 'preset claim publication timeout') {
+            await publicationTimers.advance(5_000);
+            await disposing;
+            expect(launchedSignal.aborted).toBe(false);
+            finishClaim.resolve();
+            await expect(launching).rejects.toThrow(
+              'Session preset generation retired',
+            );
+            expect(
+              await ctx.storage?.get('session-preset/v1/ses_activate_child_2'),
+            ).toBeUndefined();
+            expect(publicationTimers.pending()).toBe(0);
+            return;
+          }
+          expect(launchedSignal.aborted).toBe(false);
+          expect(peer.scheduler.snapshot().active).toBe(1);
+          finishClaim.resolve();
+          expect(await launching).toMatchObject({
+            output: { status: 'running', sessionID: 'ses_activate_child_2' },
+          });
+          await disposing;
+          if (scenario === 'preset claim publication') {
+            expect(
+              await ctx.storage?.get('session-preset/v1/ses_activate_child_2'),
+            ).toMatchObject({
+              parentID,
+              bundle: { presetName: 'activation' },
+            });
+          }
+          expect(peer.scheduler.snapshot().active).toBe(1);
+          expect(called.map(({ id }) => id)).toEqual([
+            'call_first',
+            'call_claim',
+          ]);
+        } finally {
+          finishClaim.resolve();
+          finishProfile.resolve();
+          await peer.release();
+        }
+        return;
+      }
+      if (scenario !== 'claim') {
+        const lease = acquireNativeAdmissionRuntime(projectDir, {
+          defaultConcurrency: 1,
+        });
+        try {
+          if (scenario === 'before denial') {
+            await expect(run(claim, 'call_claim')).rejects.toThrow(
+              'Injected before guard refusal',
+            );
+          } else if (scenario === 'after denial') {
+            const event = {
+              tool: 'subagent',
+              sessionID: parentID,
+              agent: caller,
+              id: 'call_claim',
+              messageID: 'msg_call_claim',
+              input: claim,
+            };
+            await before(event);
+            if (!calls.toolAfterCb)
+              throw new Error('Missing execute.after hook');
+            await calls.toolAfterCb({
+              ...event,
+              status: 'error',
+              error: { message: 'validation failed' },
+            });
+          } else if (
+            scenario === 'stream end' ||
+            scenario === 'stream rejection'
+          ) {
+            if (scenario === 'stream end') await events.end();
+            else events.fail(new Error('Event observer lost'));
+            await tick();
+          } else {
+            disposing = cleanup();
+          }
+          expect(lease.scheduler.snapshot().active).toBe(0);
+          await expect(run(claim, 'call_replay')).rejects.toThrow(
+            scenario === 'disposal'
+              ? 'Native tool admission retired'
+              : /not ready/i,
+          );
+          expect(called).toHaveLength(1);
+          expect(subscribe).toHaveBeenCalledTimes(1);
+          if (scenario === 'stream end' || scenario === 'stream rejection') {
+            const occupying = lease.scheduler.acquire({
+              parentSessionID: 'ses_other',
+            });
+            try {
+              await occupying.ready;
+              const fallback = run(work, 'call_after_loss');
+              void fallback.catch(() => undefined);
+              expect(
+                await Promise.race([fallback, tick().then(() => 'blocked')]),
+              ).toBe('blocked');
+              occupying.release();
+              expect(await fallback).toMatchObject({
+                output: { status: 'running' },
+              });
+              expect(notices).toHaveLength(1);
+            } finally {
+              occupying.release();
+            }
+          }
+        } finally {
+          await lease.release();
+        }
+        return;
+      }
+      const launched = await run(claim, 'call_claim');
+      await expect(run(claim, 'call_replay')).rejects.toThrow(/not ready/i);
+      expect(launched.output).toEqual({
+        sessionID: 'ses_activate_child_2',
+        status: 'running',
+        output: 'Native launch',
+      });
+      expect(called).toEqual([
+        {
+          args: { ...first, model: 'test/delegated#high' },
+          sessionID: parentID,
+          agent: caller,
+          id: 'call_first',
+          messageID: 'msg_call_first',
+        },
+        {
+          args: { ...work, model: 'test/delegated#high' },
+          sessionID: parentID,
+          agent: caller,
+          id: 'call_claim',
+          messageID: 'msg_call_claim',
+        },
+      ]);
+      expect(
+        await ctx.storage?.get('session-preset/v1/ses_activate_child_2'),
+      ).toMatchObject({
+        bundle: { presetName: 'activation' },
+        explicitModel: false,
+      });
+      expect(queued.content).toContain('end your response');
+      expect(queued.content).not.toMatch(/keep working|wait for/i);
+      expect(native.description).toContain('end your response');
+      expect(notice).toContain('still authorized');
+    } finally {
+      await (disposing ?? cleanup());
+    }
+  }
+
+  test.each([
+    'agentless authoritative parent changes',
+    'agentless authoritative agent changes',
+    'preset claim publication profile timeout',
+  ] as const)('admission boundary review %s', exerciseQueuedSetup);
+
+  test('mock setup activates a queued subagent through fresh preset routing', () =>
+    exerciseQueuedSetup('claim'));
+  test('native repair: pinned host Stop boundary uses synchronous admission', () =>
+    exerciseQueuedSetup('pinned host Stop boundary'));
+
+  test('G2: typed queue-off subscriptions preserve an exact move chain', () =>
+    exerciseQueuedSetup('G2: queue-off move chain'));
+
+  test('G2: typed queue-off destination observes the exact delivery', () =>
+    exerciseQueuedSetup('G2: queue-off destination delivery'));
+
+  test.each([
+    'H2: typed destination drains first',
+    'H2: typed departure drains first',
+  ] as const)('%s with the queue off at the destination', exerciseQueuedSetup);
+
+  test.each([
+    'H3: previously moved resume without destination',
+    'H3: previously moved resume with destination',
+    'K3: retained binding without destination',
+    'K3: retained binding with destination',
+    'K3: retained binding with a newer move',
+    'L2: retained resume moves into its prompt scope',
+    'M1: arrival pulled after capture',
+    'M2: departure pulled before capture',
+    'M2: departure pulled after capture',
+    'O2: a stale enqueue cannot prove a later preparation error',
+  ] as const)('%s observes the host-projected scope', exerciseQueuedSetup);
+
+  test.each([
+    'tracked preset steering',
+    'pinned steering resume',
+    'N4: explicit override uses its lane',
+    'N4: preset override uses its lane',
+    'N4: retained model changed lanes',
+    'N4: retained selection changes while queued',
+    'N4: unknown retained model is refused',
+    'N4: same provider holds',
+    'N4: same model variant holds',
+    'N4: agentless retains its model lane',
+    'S2: explicit pin survives permission and handoff',
+    'S2: preset pin clears on a newer selection after handoff',
+    'S2: explicit pin releases on native refusal',
+    'S2: retained selection migrates during permission',
+    'S2: delayed pre-handoff selection cannot clear the pin',
+    'S3: paused plain follow-up waits on ordinary capacity',
+    'N3: tracked retry runs once and retains admission',
+    'O1: retry terminal before synthetic returns',
+    'O1: retry terminal after synthetic returns',
+    'O1: a later failure with identical text is not recovered',
+    'O1: repeated no-route with a distinct execution is not recovered',
+    'O1: an exact earlier step refusal retains admission',
+    'O1: a repeated refusal cannot claim another execution',
+    'U4: a later subscriber cannot replace the step recovery owner',
+    'U4: the same refusal text from a different step is not credited',
+    'retire synchronous wait',
+    'retire claimed launch',
+    'retire claimed launch timeout',
+  ] as const)('admission integration review %s', exerciseQueuedSetup);
+
+  test.each([
+    'preset claim publication',
+    'preset claim publication timeout',
+    'authoritative agent changed',
+    'authoritative parent changed',
+    'nonobject output',
+  ] as const)('admission publication review %s', exerciseQueuedSetup);
+
+  test.each([
+    'observer lost with bound child',
+    'observer missing with bound child',
+    'observer quiet first terminal',
+    'observer initial rejection',
+    'observer initial close',
+    'N3: recovered admission failure clears sidebar status',
+    'P2: a directory census cannot prove sibling workspace coverage',
+    'R1: queue-off sibling start covers census',
+    'R1: queue-off terminal during moved census',
+    'R4: later no-route with a different inbox does not recover A',
+    'R4: later no-route with the same inbox does not recover A',
+    'R5: queued resume rejects microtask model drift',
+    'T1: settled resume rejects microtask model drift',
+    'T1: settled implicit resume rejects sibling agent drift',
+    'T1: settled implicit resume ignores unrelated selection',
+    'T2: distinct admitted retry retains its own dependency',
+    'Q1: census uses an exact live start',
+    'Q1: a stale census start cannot cover the child',
+    'Q1: a closed census observer cannot cover the child',
+    'Q1: a move invalidates the early start',
+    'Q1: a terminal during census does not resurrect the child',
+    'Q2: named switch uses its own pinned lane',
+    'Q2: named switch without a pin uses the retained lane',
+    'Q2: queued named switch rejects lane drift',
+    'Q2: queued named switch rejects owner drift',
+    'Q3: implicit before bounds parent KV',
+    'Q3: implicit before bounds the inherited parent lookup',
+    'Q3: implicit before never unlocks a pending writer',
+    'Q3: retirement cancels an implicit parent read',
+    'P1: same-lane idle nested resume borrows the live backing',
+    'P1: off-lane idle nested resume waits for its own capacity',
+    'pinned resume',
+  ] as const)('admission final review setup %s', exerciseQueuedSetup);
+
+  test.each([
+    'stream end',
+    'stream rejection',
+    'agentless resume',
+    'inconsistent resume',
+    'unverified resume',
+    'Council resume',
+    'changed resume',
+  ] as const)('admission re-review setup %s', exerciseQueuedSetup);
+
+  test.each(['before denial', 'after denial', 'disposal'] as const)(
+    'activation repair setup %s invalidates immediately',
+    exerciseQueuedSetup,
+  );
+
+  test.each([
+    'missing',
+    'throw',
+    'no disposer',
+    'after throw',
+    'no observer',
+    'subscribe throws',
+    'initial read rejects',
+    'initial stream ends',
+  ] as const)(
+    'admission re-review fallback settings %s retains synchronous admission',
+    async (scenario) => {
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          autoUpdate: false,
+          liveConfigRefresh: false,
+          companion: { enabled: false },
+          interview: { enabled: false },
+          marketplace: { enabled: false },
+          sidebar: false,
+          sessionPresetRouting: true,
+          preset: 'fallback',
+          presets: {
+            fallback: { explorer: { model: 'test/fallback', variant: 'low' } },
+          },
+          backgroundJobs: {
+            mode: 'native',
+            queue: { enabled: true },
+            concurrency: { defaultConcurrency: 1 },
+          },
+        }),
+      );
+      const { ctx, calls, events, nativeSubagent } =
+        makeMockV2Context(projectDir);
+      const native = Object.assign(nativeSubagent, {
+        input: Schema.Struct({
+          agent: Schema.String,
+          description: Schema.String,
+          prompt: Schema.String,
+          model: Schema.optionalKey(Schema.String),
+        }),
+        output: Schema.Struct({
+          sessionID: Schema.String,
+          status: Schema.Literal('running'),
+          output: Schema.String,
+        }),
+        execute: jest.fn(async () => ({
+          output: {
+            sessionID: 'ses_fallback_child',
+            status: 'running',
+            output: 'native',
+          },
+        })),
+      });
+      const executeNative = native.execute;
+      ctx.session.list = async () => ({ data: [], cursor: {} });
+      const synthetic = jest.fn(async () => {
+        throw new Error('Unexpected activation notice');
+      });
+      ctx.session.synthetic = synthetic;
+      if (scenario === 'no observer')
+        Object.defineProperty(ctx, 'event', { value: undefined });
+      if (scenario === 'subscribe throws')
+        ctx.event.subscribe = () => {
+          throw new Error('Observer rejected');
+        };
+      if (
+        scenario === 'initial read rejects' ||
+        scenario === 'initial stream ends'
+      ) {
+        ctx.event.subscribe = () => ({
+          [Symbol.asyncIterator]: () => ({
+            next: async () => {
+              if (scenario === 'initial read rejects')
+                throw new Error('Observer read rejected');
+              return { done: true, value: undefined };
+            },
+          }),
+        });
+      }
+      const hook = ctx.tool.hook.bind(ctx.tool);
+      if (scenario === 'missing')
+        Object.defineProperty(ctx.tool, 'hook', { value: undefined });
+      else
+        ctx.tool.hook = async (name, callback) => {
+          if (
+            (scenario === 'throw' && name === 'execute.before') ||
+            (scenario === 'after throw' && name === 'execute.after')
+          )
+            throw new Error('Optional hook unavailable');
+          const registration = await hook(name, callback);
+          return scenario === 'no disposer' && name === 'execute.before'
+            ? ({} as typeof registration)
+            : registration;
+        };
+      const cleanup = await createV2Setup()(ctx);
+      const lease = acquireNativeAdmissionRuntime(projectDir, {
+        defaultConcurrency: 1,
+      });
+      try {
+        if (
+          scenario === 'after throw' ||
+          scenario === 'missing' ||
+          scenario === 'throw' ||
+          scenario === 'no disposer'
+        ) {
+          events.push({
+            type: 'session.execution.started',
+            data: { sessionID: 'ses_fallback_parent' },
+          });
+          await events.drained();
+        }
+        await calls.activatePlugins();
+        const occupying = lease.scheduler.acquire({
+          parentSessionID: 'ses_other',
+        });
+        await occupying.ready;
+        const identity = {
+          id: 'call_fallback',
+          messageID: 'msg_fallback',
+          agent: 'orchestrator',
+          sessionID: 'ses_fallback_parent',
+        };
+        const args = {
+          agent: 'explorer',
+          description: 'Fallback probe',
+          prompt: 'Native work',
+        };
+        const event = { ...identity, tool: 'subagent', input: args };
+        await calls.toolBeforeCb?.(event);
+        const input = native.input as unknown as StandardSchemaV1;
+        const decoded = await input['~standard'].validate(event.input);
+        if (!('value' in decoded))
+          throw new Error(JSON.stringify(decoded.issues));
+        if (
+          scenario === 'missing' ||
+          scenario === 'throw' ||
+          scenario === 'no disposer' ||
+          scenario === 'after throw'
+        ) {
+          expect(native.description).not.toContain('activate_admission_id');
+        }
+        expect(decoded.value).toEqual(
+          scenario === 'missing' ||
+            scenario === 'throw' ||
+            scenario === 'no disposer'
+            ? args
+            : { ...args, model: 'test/fallback#low' },
+        );
+        const launched = nativeSubagent.execute(decoded.value, {
+          ...identity,
+          signal: new AbortController().signal,
+          progress: async () => {},
+        });
+        expect(
+          await Promise.race([launched, tick().then(() => 'waiting')]),
+        ).toBe('waiting');
+        expect(executeNative).not.toHaveBeenCalled();
+        occupying.release();
+        expect(await launched).toMatchObject({
+          output: { sessionID: 'ses_fallback_child', status: 'running' },
+        });
+        expect(executeNative).toHaveBeenCalledTimes(1);
+        expect(synthetic).not.toHaveBeenCalled();
+      } finally {
+        await lease.release();
+        await cleanup();
+      }
+    },
+  );
+
   test('session preset RPC and native execute bind one captured team before progress and first prompt', async () => {
     for (const [agentName, model, builtin] of [
       [
@@ -956,6 +5249,7 @@ describe('createV2Setup e2e', () => {
     );
     const validConfig = {
       companion: { enabled: false },
+      backgroundJobs: { mode: 'native' },
       preset: 'A',
       agents: {
         orchestrator: { displayName: 'lead-team' },
@@ -3592,7 +7886,7 @@ describe('createV2Setup e2e', () => {
         await cleanup();
       }
       await expect(sendLaunch()).rejects.toThrow(
-        council ? refusal : /disposed|retired/,
+        'Native tool admission retired',
       );
     },
     20_000,
@@ -3894,6 +8188,11 @@ describe('createV2Setup e2e', () => {
 
     for (const version of [
       '1.0.0',
+      'v2.2.7',
+      '2.2.9',
+      'v2.3.2',
+      '2.4.0',
+      '2.4.2',
       'v2.5.9',
       '2.6.0-dev',
       '2.6.0-rc.1+build',
@@ -3987,45 +8286,6 @@ describe('createV2Setup e2e', () => {
     expect(calls.disposed).toContain('skill.transform');
   }, 20_000);
 
-  test('removed disabled_skills still registers bundled skills and keeps customized legacy skills', async () => {
-    await Bun.write(
-      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-      JSON.stringify({ disabled_skills: ['reflect'] }),
-    );
-    const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
-    const skillDir = path.join(configDir, 'skills', 'reflect');
-    await mkdir(legacyDir, { recursive: true });
-    await mkdir(skillDir, { recursive: true });
-    await Bun.write(
-      path.join(skillDir, 'SKILL.md'),
-      'Customized reflect skill',
-    );
-    await Bun.write(
-      path.join(legacyDir, 'skills-manifest.json'),
-      JSON.stringify({
-        skills: {
-          reflect: { status: 'managed', lastManagedHash: '0'.repeat(64) },
-        },
-      }),
-    );
-    const { ctx, calls } = makeMockV2Context(projectDir);
-    const cleanup = await createV2Setup()(ctx);
-    try {
-      calls.rebuildSkills();
-      expect(calls.skillAdds.map((skill) => skill.id)).toContain('reflect');
-      expect(calls.skillAdds.map((skill) => skill.id)).toContain('deepwork');
-      expect(await Bun.file(path.join(skillDir, 'SKILL.md')).text()).toBe(
-        'Customized reflect skill',
-      );
-      expect(existsSync(legacyDir)).toBe(false);
-      expect(calls.commandAdds.map((command) => command.name)).toContain(
-        'reflect',
-      );
-    } finally {
-      await cleanup();
-    }
-  }, 20_000);
-
   test('reflect execution follows the native Skill inventory', async () => {
     const { ctx, calls } = makeMockV2Context(projectDir);
     let inventory: Array<{ id: string }> = [];
@@ -4088,14 +8348,27 @@ describe('createV2Setup e2e', () => {
     }
   }, 20_000);
 
-  test('bundled skills forward configured autoinvoke_skills to ctx.skill.transform', async () => {
+  test('bundled autoinvoke and supplemental project skills share the native draft', async () => {
     await Bun.write(
       path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
       JSON.stringify({
         autoinvoke_skills: ['*', '!deepwork'],
       }),
     );
+    const projectSkill = path.join(
+      projectDir,
+      '.local',
+      'skills',
+      'extra-skill',
+    );
+    await mkdir(projectSkill, { recursive: true });
+    await Bun.write(
+      path.join(projectSkill, 'SKILL.md'),
+      '---\nname: extra-skill\ndescription: Local fixture\n---\nLocal instructions.',
+    );
     const { ctx, calls } = makeMockV2Context(projectDir);
+    if (!ctx.skill) throw new Error('missing host skill domain');
+    ctx.skill.list = async () => ({ location: ctx.location, data: [] });
     const cleanup = await createV2Setup()(ctx);
     try {
       calls.rebuildSkills();
@@ -4103,10 +8376,259 @@ describe('createV2Setup e2e', () => {
       const reflect = calls.skillAdds.find((skill) => skill.id === 'reflect');
       expect(deepwork?.autoinvoke).toBe(false);
       expect(reflect?.autoinvoke).toBe(true);
+      expect(calls.skillAdds).toContainEqual(
+        expect.objectContaining({
+          id: 'extra-skill',
+          content: 'Local instructions.',
+        }),
+      );
     } finally {
       await cleanup();
     }
   }, 20_000);
+
+  test.each([
+    ['qualified', true],
+    ['unresolved', false],
+  ] as const)(
+    'migrates disabled legacy skills only for a qualified package (%s)',
+    async (_packageState, qualified) => {
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          companion: { enabled: false },
+          disabled_skills: CUSTOM_SKILLS.map(({ name }) => name),
+        }),
+      );
+      const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
+      const manifest = path.join(legacyDir, 'skills-manifest.json');
+      const oldDir = path.join(configDir, 'skills', 'deepwork');
+      const oldCopy = path.join(oldDir, 'SKILL.md');
+      const backup = path.join(
+        configDir,
+        '.oh-my-opencode-slim-skill-backups',
+        'deepwork',
+        'SKILL.md',
+      );
+      const customized = '---\nname: deepwork\n---\nUser edits.';
+      await Promise.all([
+        mkdir(legacyDir, { recursive: true }),
+        mkdir(oldDir, { recursive: true }),
+      ]);
+      await Bun.write(oldCopy, customized);
+      await Bun.write(
+        manifest,
+        JSON.stringify({
+          schemaVersion: 1,
+          skills: { deepwork: { status: 'customized' } },
+        }),
+      );
+      const projectSkill = path.join(
+        projectDir,
+        '.local',
+        'skills',
+        'extra-skill',
+      );
+      await mkdir(projectSkill, { recursive: true });
+      await Bun.write(
+        path.join(projectSkill, 'SKILL.md'),
+        '---\nname: extra-skill\ndescription: Local fixture\n---\nLocal instructions.',
+      );
+      const { ctx, calls } = makeMockV2Context(projectDir);
+      if (!ctx.skill) throw new Error('missing host skill domain');
+      ctx.skill.list = async () => ({ location: ctx.location, data: [] });
+      expect(runtimePackage.getCurrentRuntimePackageJsonPath()).toBeString();
+      const unresolved = qualified
+        ? undefined
+        : spyOn(
+            runtimePackage,
+            'getCurrentRuntimePackageJsonPath',
+          ).mockReturnValue(null);
+      const cleanup = await createV2Setup()(ctx).finally(() =>
+        unresolved?.mockRestore(),
+      );
+      try {
+        expect(await Bun.file(oldCopy).exists()).toBe(true);
+        calls.rebuildSkills();
+        expect(calls.skillAdds.map(({ id }) => id)).toEqual(['extra-skill']);
+        expect(await Bun.file(oldCopy).exists()).toBe(!qualified);
+        expect(await Bun.file(manifest).exists()).toBe(!qualified);
+        if (qualified) {
+          expect(await Bun.file(backup).text()).toBe(customized);
+        } else {
+          expect(await Bun.file(backup).exists()).toBe(false);
+          expect(await Bun.file(oldCopy).text()).toBe(customized);
+        }
+      } finally {
+        await cleanup();
+      }
+    },
+    20_000,
+  );
+
+  test.each([
+    'preceding native',
+    'bundled',
+    'accepted',
+    'accepted alongside virtual host skill',
+    'virtual display-name collision',
+    'same source',
+    'no transform',
+    'no list',
+    'failed inventory',
+    'existing host display name',
+  ] as const)(
+    'supplemental discovery does not grant skill access, including after refresh (%s)',
+    async (scenario) => {
+      const id = scenario === 'bundled' ? 'deepwork' : 'extra-skill';
+      await Bun.write(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        JSON.stringify({
+          companion: { enabled: false },
+          agents: {
+            explorer: { skills_include_local: true },
+            oracle: { skills: [id] },
+            designer: {
+              skills_include_local: true,
+              permission: { skill: { [id]: 'deny' } },
+            },
+          },
+        }),
+      );
+      const localDir = path.join(projectDir, '.local', 'skills', id);
+      const nativeDir = path.join(
+        projectDir,
+        '.opencode',
+        'skills',
+        'native-local',
+      );
+      await Promise.all([
+        mkdir(localDir, { recursive: true }),
+        mkdir(nativeDir, { recursive: true }),
+      ]);
+      const source = path.join(localDir, 'SKILL.md');
+      await Bun.write(source, `---\nname: ${id}\n---\nSupplemental source.`);
+      await Bun.write(
+        path.join(nativeDir, 'SKILL.md'),
+        '---\nname: native-local\n---\nNative project skill.',
+      );
+      const { ctx, calls } = makeMockV2Context(projectDir);
+      const skill = ctx.skill;
+      if (!skill) throw new Error('missing host skill domain');
+      const nativeWinner: V2ProjectSkillInfo = {
+        id,
+        name: id,
+        path: path.join(configDir, 'other', 'SKILL.md'),
+        content: 'Different source.',
+      };
+      const originalSource = {
+        ...nativeWinner,
+        path: source,
+        content: 'Supplemental source.',
+      };
+      const virtualEntry: V2ProjectSkillInfo = {
+        id: 'docs:getting-started',
+        name: 'docs:getting-started',
+        path: 'skill://docs/getting-started',
+        content: 'Host MCP skill.',
+      };
+      const alias = { ...virtualEntry, name: id };
+      const inventory: V2ProjectSkillInfo[] = [];
+      if (scenario === 'accepted alongside virtual host skill')
+        inventory.push(virtualEntry);
+      if (scenario === 'same source') inventory.push(originalSource);
+      if (scenario === 'existing host display name') inventory.push(alias);
+      let applyDraft: Parameters<typeof skill.transform>[0] | undefined;
+      let winners = new Map<string, V2ProjectSkillInfo>();
+      let refreshed = false;
+      const materialize = () => {
+        winners = new Map(inventory.map((entry) => [entry.id, entry]));
+        if (refreshed || scenario === 'preceding native')
+          winners.set(id, nativeWinner);
+        applyDraft?.({
+          add: (entry) => winners.set(entry.id, entry),
+          list: () => [...winners.values()],
+          get: (name) => winners.get(name),
+          update: () => {},
+          remove: () => {},
+        });
+        if (scenario === 'virtual display-name collision') {
+          winners.set(alias.id, alias);
+        }
+        return [...winners.values()];
+      };
+      if (scenario === 'no transform') {
+        Object.defineProperty(skill, 'transform', { value: undefined });
+      } else {
+        skill.transform = async (callback) => {
+          applyDraft = callback;
+          return {
+            dispose: () => {
+              applyDraft = undefined;
+            },
+          };
+        };
+      }
+      if (scenario === 'no list') {
+        skill.list = undefined;
+      } else {
+        skill.list = async () => {
+          if (scenario === 'failed inventory')
+            throw new Error('inventory unavailable');
+          return {
+            location: ctx.location,
+            data: applyDraft ? materialize() : inventory,
+          };
+        };
+      }
+      const cleanup = await createV2Setup()(ctx);
+      try {
+        materialize();
+        const effect = (agent: string, target: string) =>
+          compilePermissionPolicy({
+            baselineRules: [],
+            hostRules: (calls.agentDrafts.get(agent)?.permissions ??
+              []) as V2PermissionRule[],
+          }).decide('skill', target);
+        if (scenario === 'accepted alongside virtual host skill') {
+          expect(winners.get(virtualEntry.id)).toEqual(virtualEntry);
+          expect(effect('explorer', virtualEntry.id)).toBe('deny');
+        }
+        if (scenario === 'preceding native') {
+          expect(winners.get(id)).toEqual(nativeWinner);
+        } else if (scenario === 'bundled') {
+          expect(winners.get(id)?.path).not.toBe(source);
+          expect(winners.get(id)?.path).toEndWith(`/src/skills/${id}/SKILL.md`);
+        } else if (
+          scenario === 'existing host display name' ||
+          scenario === 'failed inventory' ||
+          scenario === 'no transform'
+        ) {
+          expect(winners.has(id)).toBe(false);
+          if (scenario === 'existing host display name')
+            expect(winners.get(alias.id)).toEqual(alias);
+        } else {
+          expect(winners.get(id)?.path).toBe(source);
+        }
+        const assertPolicy = () => {
+          expect(effect('explorer', id)).toBe('deny');
+          expect(effect('explorer', 'native-local')).toBe('allow');
+          expect(effect('oracle', id)).toBe('allow');
+          expect(effect('designer', id)).toBe('deny');
+        };
+        assertPolicy();
+        if (scenario === 'accepted') {
+          refreshed = true;
+          materialize();
+          expect(winners.get(id)).toEqual(nativeWinner);
+          assertPolicy();
+        }
+      } finally {
+        await cleanup();
+      }
+    },
+    20_000,
+  );
 
   test('retries a throwing legacy skill cleanup on a later rebuild', async () => {
     const legacyDir = path.join(configDir, '.oh-my-opencode-slim');
@@ -4654,7 +9176,447 @@ describe('createV2Setup e2e', () => {
     expect(calls.disposed).toContain('malformed-agent-transform');
   }, 20_000);
 
-  test('native role overrides and inherited permissions stay authoritative without child writes', async () => {
+  async function configureNativePermissionTest(
+    observer = false,
+    disableBeforeConsumers = false,
+    queue = false,
+  ) {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        backgroundJobs: queue
+          ? { mode: 'native', queue: { enabled: true } }
+          : { mode: 'off' },
+        marketplace: { enabled: false },
+        replaceBuiltinSubagents: false,
+        ...(observer ? { disabled_agents: [], image_routing: 'direct' } : {}),
+        ...(disableBeforeConsumers
+          ? {
+              disabled_hooks: [
+                'apply-patch',
+                'search-path-guard',
+                'absolute-path-rescue',
+                'tool-loop-guard',
+              ],
+            }
+          : {}),
+        agents: {
+          explorer: {
+            displayName: 'Wayfinder',
+            permission: {
+              edit: 'deny',
+              read: {
+                'C:/Protected/*': 'deny',
+                'paired:/Protected/*': 'deny',
+                'wrk_case:/Protected/*': 'deny',
+              },
+              write: 'deny',
+              apply_patch: 'deny',
+              task: 'deny',
+              fixture_tools_probe_tool: 'deny',
+            },
+          },
+        },
+      }),
+    );
+  }
+
+  test('native repair delta: forbidden caller does not read an implicit resume target', async () => {
+    await configureNativePermissionTest(true, false, true);
+    const { ctx, calls, nativeSubagent } = makeMockV2Context(projectDir);
+    Object.assign(nativeSubagent, {
+      input: Schema.Struct({
+        agent: Schema.String,
+        description: Schema.String,
+        prompt: Schema.String,
+        sessionID: Schema.optionalKey(Schema.String),
+      }),
+    });
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'orchestrator' });
+    host.child('reader', 'root', 'Wayfinder');
+    host.child('ses_denied_target', 'reader', 'foreign');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const get = ctx.session.get;
+      const before = calls.toolBeforeCb;
+      if (!get || !before) throw new Error('Missing native permission hooks');
+      const lookup = jest.fn(get);
+      ctx.session.get = lookup;
+      await expect(
+        before({
+          tool: 'subagent',
+          sessionID: 'reader',
+          agent: 'Wayfinder',
+          id: 'call_denied_resume',
+          input: {
+            sessionID: 'ses_denied_target',
+            description: 'Resume',
+            prompt: 'Continue',
+          },
+        }),
+      ).rejects.toThrow('Slim child permission denies');
+      expect(lookup.mock.calls.map(([request]) => request.sessionID)).toEqual([
+        'reader',
+      ]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('whole-action child ceiling stops tool dispatch without a permission ask', async () => {
+    await configureNativePermissionTest(true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'observer' });
+    host.child('reader', 'root', 'observer');
+    host.child('writer', 'root', 'fixer');
+    host.child('native', 'root', 'explore');
+    host.child('reviewer', 'root', 'oracle');
+    host.child('namespaced-reader', 'root', 'explorer');
+    const namespaced = {
+      id: 'fixture_tools_ast_grep_replace',
+      name: 'ast_grep_replace',
+      options: { namespace: 'fixture.tools' },
+    };
+    const explicit = {
+      id: 'fixture_read',
+      name: 'read',
+      options: { namespace: 'fixture', permission: 'ast_grep_replace' },
+    };
+    const scoped = {
+      id: 'fixture_tools_probe_tool',
+      name: 'probe tool',
+      options: { namespace: 'fixture.tools' },
+    };
+    ctx.tool.list = async () => [namespaced, explicit, scoped];
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const registered = calls.toolAdds.find(
+        ({ name }) => name === 'ast_grep_replace',
+      );
+      expect(registered?.options?.codemode).toBe(false);
+      const before = calls.toolBeforeCb;
+      if (!before) throw new Error('Missing native execute.before');
+      const executor = jest.fn();
+      const dispatch = async (
+        sessionID: string,
+        agent: string,
+        call: { tool: string; info?: unknown; codemode?: boolean },
+      ) => {
+        await before({ sessionID, agent, id: 'stub_call', input: {}, ...call });
+        executor(); // No assertion or file mutation in the stub executor.
+      };
+      const write = { tool: 'ast_grep_replace', info: registered };
+      await expect(dispatch('reader', 'observer', write)).rejects.toThrow(
+        'Slim child permission',
+      );
+      await expect(
+        dispatch('reader', 'observer', {
+          tool: 'fixture.read',
+          codemode: true,
+        }),
+      ).rejects.toThrow('Slim child permission');
+      await expect(
+        dispatch('reader', 'observer', { tool: explicit.id, info: explicit }),
+      ).rejects.toThrow('Slim child permission');
+      expect(executor).not.toHaveBeenCalled();
+      await dispatch('root', 'observer', write);
+      const readSession = ctx.session.get;
+      if (!readSession) throw new Error('Missing session lookup');
+      const lookup = jest.fn(readSession);
+      ctx.session.get = lookup;
+      await dispatch('reader', 'observer', {
+        tool: namespaced.id,
+        info: namespaced,
+      });
+      await dispatch('reader', 'observer', {
+        tool: 'fixture.tools.ast_grep_replace',
+        codemode: true,
+      });
+      await dispatch('writer', 'fixer', write);
+      await dispatch('native', 'explore', write);
+      await dispatch('reader', 'observer', {
+        ...write,
+        info: { name: write.tool, options: { permission: 'read' } },
+      });
+      await dispatch('reviewer', 'oracle', { tool: 'subagent' });
+      expect(lookup).not.toHaveBeenCalled();
+      for (const call of [
+        {
+          tool: 'provider_alias',
+          info: { ...scoped, options: { namespace: 'edited' } },
+        },
+        {
+          tool: 'provider_alias',
+          info: { name: scoped.name, options: scoped.options },
+        },
+        { tool: 'fixture.tools.probe_tool', codemode: true },
+      ]) {
+        await expect(
+          dispatch('namespaced-reader', 'explorer', call),
+        ).rejects.toThrow(
+          "Slim child permission denies 'fixture_tools_probe_tool'",
+        );
+      }
+      expect(executor).toHaveBeenCalledTimes(7);
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('whole-action child ceiling registers without optional tool consumers', async () => {
+    await configureNativePermissionTest(true, true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'orchestrator' });
+    host.child('reader', 'root', 'observer');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const before = calls.toolBeforeCb;
+      if (!before) throw new Error('Missing native execute.before');
+      await expect(
+        before({
+          sessionID: 'reader',
+          agent: 'observer',
+          tool: 'ast_grep_replace',
+          id: 'stub_call',
+          input: {},
+        }),
+      ).rejects.toThrow('Slim child permission');
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('whole-action child ceiling rejects an unavailable required tool hook', async () => {
+    await configureNativePermissionTest(true, true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    ctx.tool.hook = async () => {
+      throw new Error('native tool hook unavailable');
+    };
+    await expect(createV2Setup()(ctx)).rejects.toThrow(
+      'native tool hook unavailable',
+    );
+    expect(host.hasHook()).toBe(false);
+  });
+
+  test('child permission file resources follow native path case semantics', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'orchestrator' });
+    host.child('child', 'root', 'explorer');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      const verdict = (resource: string) =>
+        host.effect({
+          sessionID: 'child',
+          agent: 'explorer',
+          action: 'read',
+          resources: [resource],
+        });
+      expect(await verdict('C:/Protected/file')).toBe('deny');
+      expect(await verdict('c:/protected/file')).toBe('deny');
+      expect(await verdict('paired:/Protected/file')).toBe('deny');
+      expect(await verdict('paired:/protected/file')).toBe('deny');
+      expect(await verdict('wrk_case:/Protected/file')).toBe('deny');
+      expect(await verdict('wrk_case:/protected/file')).toBe('allow');
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('a protected oracle does not pass copied policy to a nested observer', async () => {
+    await configureNativePermissionTest(true);
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    const inherited: V2PermissionRule[] = [
+      { action: 'read', resource: 'private/*', effect: 'deny' },
+    ];
+    host.sessions.set('root', {
+      id: 'root',
+      agent: 'orchestrator',
+      permissions: inherited,
+    });
+    host.child('parent', 'root', 'oracle');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(calls.agentDrafts.has('observer')).toBe(true);
+      await host.prompt('parent');
+      await expect(
+        host.assert({
+          sessionID: 'parent',
+          action: 'subagent',
+          resources: ['observer'],
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        host.assert({
+          sessionID: 'parent',
+          action: 'subagent',
+          resources: ['observer', 'explore'],
+        }),
+      ).rejects.toThrow('Native permission: deny');
+      const child = host.child('child', 'parent', 'observer');
+      await host.prompt('child');
+      for (const [resource, expected] of [
+        ['blocked/file', 'deny'],
+        ['confirm/file', 'ask'],
+        ['normal/file', 'allow'],
+        ['private/file', 'deny'],
+      ]) {
+        expect(
+          await host.effect({
+            sessionID: 'child',
+            action: 'read',
+            resources: [resource],
+          }),
+        ).toBe(expected);
+      }
+      expect(child.permissions).toEqual(inherited);
+      expect(child.metadata).toBeUndefined();
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('native explore is not the registered explorer or its display alias', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'explorer' });
+    host.child('native', 'root', 'explore');
+    host.child('foreign', 'root', 'foreign');
+    host.child('plugin', 'root', 'explorer');
+    host.child('display', 'root', 'Wayfinder');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(calls.agentRemoves).not.toContain('explore');
+      await host.prompt('native');
+      expect(
+        await host.effect({
+          sessionID: 'native',
+          agent: 'explore',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      await host.prompt('foreign');
+      expect(
+        await host.effect({
+          sessionID: 'foreign',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      expect(
+        await host.effect({
+          sessionID: 'root',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      for (const [sessionID, agent] of [
+        ['plugin', 'explorer'],
+        ['display', 'Wayfinder'],
+      ] as const) {
+        await host.prompt(sessionID);
+        for (const action of ['edit', 'write', 'apply_patch', 'subagent']) {
+          await expect(
+            host.assert({ sessionID, agent, action, resources: ['target'] }),
+          ).rejects.toThrow('Native permission: deny');
+        }
+      }
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('a native display name is untouched if Slim could not register it', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls, 'Wayfinder');
+    host.sessions.set('root', { id: 'root', agent: 'orchestrator' });
+    host.child('foreign-alias', 'root', 'Wayfinder');
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(calls.agentDrafts.has('explorer')).toBe(true);
+      expect(calls.agentDrafts.has('Wayfinder')).toBe(false);
+      await host.prompt('foreign-alias');
+      expect(
+        await host.effect({
+          sessionID: 'foreign-alias',
+          agent: 'Wayfinder',
+          action: 'edit',
+          resources: ['file'],
+        }),
+      ).toBe('allow');
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('a native restart and agent switch use current child policy without replay', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    host.sessions.set('root', { id: 'root', agent: 'explorer' });
+    const child = host.child('child', 'root', 'explorer');
+    const edit = { sessionID: 'child', action: 'edit', resources: ['file'] };
+    const firstCleanup = await createV2Setup()(ctx);
+    try {
+      await host.prompt('child');
+      expect(await host.effect(edit)).toBe('deny');
+    } finally {
+      await firstCleanup();
+    }
+    expect(host.hasHook()).toBe(false);
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(await host.effect(edit)).toBe('deny');
+      child.agent = 'explore';
+      expect(await host.effect(edit)).toBe('allow');
+      child.agent = 'Wayfinder';
+      expect(await host.effect(edit)).toBe('deny');
+      expect(await host.effect({ ...edit, resources: [] })).toBe('allow');
+      delete child.agent;
+      expect(await host.effect(edit)).toBe('deny');
+      ctx.session.get = async () => undefined;
+      expect(await host.effect(edit)).toBe('deny');
+      expect(host.writes).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
+  test('an execution-capable permission domain without evaluate fails setup', async () => {
+    await configureNativePermissionTest();
+    const { ctx } = makeMockV2Context(projectDir);
+    ctx.permission = { assert: async () => {}, reply: async () => {} };
+    await expect(createV2Setup()(ctx)).rejects.toThrow(
+      'Native child ceilings require ctx.permission.hook and ctx.session.get',
+    );
+  });
+
+  test('an execution-capable permission domain without session lookup fails setup', async () => {
+    await configureNativePermissionTest();
+    const { ctx, calls } = makeMockV2Context(projectDir);
+    const host = nativePermissionFixture(ctx, calls);
+    delete ctx.session.get;
+    await expect(createV2Setup()(ctx)).rejects.toThrow(
+      'Native child ceilings require ctx.permission.hook and ctx.session.get',
+    );
+    expect(host.hasHook()).toBe(false);
+  });
+
+  test('native root role overrides and session restrictions stay authoritative without replay', async () => {
     await Bun.write(
       path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
       JSON.stringify({
@@ -4673,7 +9635,6 @@ describe('createV2Setup e2e', () => {
     ] as const;
     ctx.session.get = async ({ sessionID }) => ({
       id: sessionID,
-      parentID: 'parent',
       agent: sessionID,
       permissions: inherited,
       directory: projectDir,
@@ -4694,7 +9655,7 @@ describe('createV2Setup e2e', () => {
         );
         events.push({
           type: 'session.created',
-          data: { sessionID: name, parentID: 'parent', agent: name },
+          data: { sessionID: name, agent: name },
         });
         await calls.promptHookCb?.({
           sessionID: name,
@@ -5732,7 +10693,9 @@ describe('createV2Setup e2e', () => {
 
     const cleanup = await createV2Setup()(ctx);
     try {
-      expect(skillReads).toBe(0);
+      // No supplemental skills need a collision scan in this fixture.
+      const startupSkillReads = skillReads;
+      expect(startupSkillReads).toBe(1); // initial isolated command inventory
       calls.rebuildSkills();
       expect(calls.skillAdds.map(({ id }) => id)).toContain('deepwork');
       await calls.activatePlugins();
@@ -5756,9 +10719,9 @@ describe('createV2Setup e2e', () => {
         agent: 'orchestrator',
       };
       await calls.modelRequestHookCb?.(unrelated);
-      expect(skillReads).toBe(0);
+      expect(skillReads).toBe(startupSkillReads);
       await calls.modelRequestHookCb?.(request);
-      expect(skillReads).toBe(1);
+      expect(skillReads).toBe(startupSkillReads + 1);
       expect(mcpReads).toBe(0);
       inventory = [];
       includeBundled = false;
@@ -5766,7 +10729,7 @@ describe('createV2Setup e2e', () => {
         'team/skills',
       );
       await calls.modelRequestHookCb?.(unrelated);
-      expect(skillReads).toBe(2);
+      expect(skillReads).toBe(startupSkillReads + 2);
       expect(mcpReads).toBe(0);
       inventory = undefined;
       await expect(calls.modelRequestHookCb?.(request)).rejects.toThrow(
@@ -5870,6 +10833,8 @@ describe('createV2Setup e2e', () => {
     const cleanup = await createV2Setup()(ctx);
     try {
       await calls.activatePlugins();
+      // The independent generated-command inventory can read Skills at setup.
+      const startupSkillReads = skillList.mock.calls.length;
       const request = (agent: string) => ({
         sessionID: `ses_${agent}`,
         agent,
@@ -5902,7 +10867,7 @@ describe('createV2Setup e2e', () => {
         await calls.modelRequestHookCb?.(request(agent));
       }
       const initialMcpReads = mcpReads;
-      expect(skillList).not.toHaveBeenCalled();
+      expect(skillList).toHaveBeenCalledTimes(startupSkillReads);
 
       for (const unavailable of [
         [{ name: 'package-mcp', status: { status: 'disabled' } }],
@@ -5938,7 +10903,7 @@ describe('createV2Setup e2e', () => {
       nativeInventory = [{ name: 'package-mcp' }, { name: 'healthy-mcp' }];
       await calls.modelRequestHookCb?.(request('mcp-dependency-user'));
       expect(initialMcpReads).toBe(4);
-      expect(skillList).not.toHaveBeenCalled();
+      expect(skillList).toHaveBeenCalledTimes(startupSkillReads);
     } finally {
       await cleanup();
     }
@@ -6615,7 +11580,9 @@ describe('createV2Setup e2e', () => {
         expect.objectContaining({ action: 'host-only_*', effect: 'deny' }),
       );
       await flushLoggerForTesting();
-      expect(readPluginLog()).toContain('[v2] agents registered {"count":5}');
+      expect(readPluginLog()).toContain(
+        '[v2] agent draft applied {"count":5,"names":[',
+      );
       expect(await earlyPrompt).toMatchObject({
         message: 'transient inference refresh',
       });
@@ -6973,6 +11940,39 @@ describe('createV2Setup e2e', () => {
     }
   }, 20_000);
 
+  test('fresh delegation applies through an object-only tool draft without touching the executor', async () => {
+    await Bun.write(
+      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+      JSON.stringify({
+        companion: { enabled: false },
+        backgroundJobs: { mode: 'off' },
+        freshForIndependentWork: true,
+      }),
+    );
+    const { ctx, nativeSubagent } = makeMockV2Context(projectDir);
+    const originalExecute = nativeSubagent.execute;
+    ctx.tool.transform = async (transform) => {
+      transform({
+        add: () => {},
+        get: (id) => (id === 'subagent' ? nativeSubagent : undefined),
+        update: (id, patch) => {
+          if (typeof patch === 'function') return;
+          if (id === 'subagent') Object.assign(nativeSubagent, patch);
+        },
+      });
+      return { dispose: () => {} };
+    };
+    const cleanup = await createV2Setup()(ctx);
+    try {
+      expect(nativeSubagent.description).toBe(
+        `Native subagent\n\n${FRESH_DELEGATION_POLICY}`,
+      );
+      expect(nativeSubagent.execute).toBe(originalExecute);
+    } finally {
+      await cleanup();
+    }
+  }, 20_000);
+
   test.each(['off', 'native'] as const)(
     'unknown and unrelated continuation targets in lifecycle %s reach native refusal without binding',
     async (mode) => {
@@ -7103,6 +12103,14 @@ describe('createV2Setup e2e', () => {
             ...selection,
           };
           const otherEvent = { ...event, id, input };
+          if (mode === 'native' && !('agent' in selection)) {
+            await expect(beforeHook(otherEvent)).rejects.toThrow(
+              'Subagent resume identity changed',
+            );
+            expect(nativeCalls).toBe(1);
+            expect(setKeys).not.toContain('session-preset/v1/ses_other_root');
+            continue;
+          }
           await beforeHook(otherEvent);
           await expect(
             native.execute(otherEvent.input, {
@@ -7135,7 +12143,10 @@ describe('createV2Setup e2e', () => {
       path.join(configDir, 'oh-my-opencode-slim.json'),
       JSON.stringify({
         companion: { enabled: false },
-        backgroundJobs: { sameProviderPolicy: { openai: 'foreground' } },
+        backgroundJobs: {
+          mode: 'native',
+          sameProviderPolicy: { openai: 'foreground' },
+        },
       }),
     );
     const { ctx, calls } = makeMockV2Context(projectDir);

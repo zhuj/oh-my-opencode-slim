@@ -114,9 +114,22 @@ export async function admitInternalSynthetic(
   session: Pick<V2Session, 'synthetic'>,
   input: SyntheticInput,
   onInvalid?: () => never,
+  attributionSignal?: AbortSignal,
 ): Promise<unknown> {
   const { sessionID } = input;
+  attributionSignal?.throwIfAborted();
   pending.set(sessionID, (pending.get(sessionID) ?? 0) + 1);
+  let attributed = true;
+  const releaseAttribution = () => {
+    if (!attributed) return;
+    attributed = false;
+    const remaining = (pending.get(sessionID) ?? 1) - 1;
+    if (remaining) pending.set(sessionID, remaining);
+    else pending.delete(sessionID);
+  };
+  attributionSignal?.addEventListener('abort', releaseAttribution, {
+    once: true,
+  });
   try {
     const result = await session.synthetic({
       ...input,
@@ -142,9 +155,8 @@ export async function admitInternalSynthetic(
     }
     return result;
   } finally {
-    const remaining = (pending.get(sessionID) ?? 1) - 1;
-    if (remaining) pending.set(sessionID, remaining);
-    else pending.delete(sessionID);
+    attributionSignal?.removeEventListener('abort', releaseAttribution);
+    releaseAttribution();
   }
 }
 

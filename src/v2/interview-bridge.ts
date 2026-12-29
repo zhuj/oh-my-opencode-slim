@@ -84,7 +84,7 @@ export function createV2InterviewBridge(
     implementEnabled?: boolean;
     /** Already-listening server for the dashboard role to adopt. */
     server?: Server;
-    refusalOutcome?: ForegroundFallbackManager['pendingRefusalOutcome'];
+    refusalOutcome?: ForegroundFallbackManager['pendingExecutionOutcome'];
   } = {},
 ): V2InterviewBridge {
   const transcripts = new Map<string, InterviewMessage[]>();
@@ -379,7 +379,7 @@ export function createV2InterviewBridge(
       };
       const outcome =
         type === 'session.execution.failed' && messageID
-          ? options.refusalOutcome?.(sessionID, messageID)
+          ? options.refusalOutcome?.(event)
           : undefined;
       if (outcome) {
         void outcome

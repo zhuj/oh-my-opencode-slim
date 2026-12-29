@@ -26,15 +26,13 @@ function councilConfig() {
   });
 }
 
-function orchestratorPromptFor(): string {
-  const agents = createAgents(
+function configuredAgents() {
+  return createAgents(
     runtimeFor({
       council: councilConfig(),
       disabled_agents: [],
     }),
   );
-  const orchestrator = agents.find((a) => a.name === 'orchestrator');
-  return orchestrator?.config.prompt as string;
 }
 
 describe('delegationWording', () => {
@@ -69,8 +67,19 @@ describe('buildOrchestratorPrompt delegation vocabulary', () => {
 });
 
 describe('createAgents native delegation vocabulary', () => {
+  test('does not disclose hidden Council seat identities in the registered prompt', () => {
+    const agents = configuredAgents();
+    expect(agents.map(({ name }) => name)).toContain('councillor-alpha');
+    const prompt = agents.find(({ name }) => name === 'orchestrator')?.config
+      .prompt;
+    expect(prompt).toBeString();
+    expect(prompt).not.toContain('councillor-alpha');
+  });
+
   test('v2 does not adopt the v1 task_revive-first rule', () => {
-    const v2 = orchestratorPromptFor();
+    const v2 = configuredAgents().find(({ name }) => name === 'orchestrator')
+      ?.config.prompt;
+    expect(v2).toBeString();
 
     expect(v2).not.toContain('task_result');
     expect(v2).not.toContain('task_revive');

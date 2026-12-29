@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { describe, expect } from 'bun:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { scratchFixtureTest } from '../scratch-fixture-test';
 import {
   CONFIG_REFRESH_DEBOUNCE_MS,
   type ConfigWatchListener,
@@ -10,21 +11,21 @@ import {
   watchPluginConfigFiles,
 } from './config-watch';
 import {
-  makeTestEnv,
   type TestEnv,
+  testEnvAt,
   wait,
   waitFor as waitForImpl,
 } from './test-fixtures';
 
 let env: TestEnv;
 
-beforeEach(() => {
-  env = makeTestEnv('omos-v2cw');
-});
-
-afterEach(() => {
-  env.restore();
-});
+const test = scratchFixtureTest(
+  'v2-config-watch-',
+  (root) => {
+    env = testEnvAt(root);
+  },
+  () => env?.restore(),
+);
 
 /** Polling waits are shared; this file's scheduling tests use a 3s bound. */
 const waitFor = (predicate: () => boolean) => waitForImpl(predicate, 3000);
@@ -100,7 +101,13 @@ async function withWatch(
 
 describe('getPluginConfigCandidates', () => {
   test('includes ancestor configs above a nested worktree location', () => {
-    const nested = path.join(env.projectDir, '.slim', 'worktrees', 'feature');
+    const nested = path.join(
+      env.projectDir,
+      '.local',
+      '.slim',
+      'worktrees',
+      'feature',
+    );
     const candidates = getPluginConfigCandidates(nested);
     expect(candidates).toContain(
       path.join(env.projectDir, '.opencode', 'oh-my-opencode-slim.json'),
@@ -153,7 +160,13 @@ describe('watchPluginConfigFiles scheduling', () => {
     fs.mkdirSync(configDir);
     const configPath = path.join(configDir, 'oh-my-opencode-slim.json');
     fs.writeFileSync(configPath, '{}');
-    const nested = path.join(env.projectDir, '.slim', 'worktrees', 'feature');
+    const nested = path.join(
+      env.projectDir,
+      '.local',
+      '.slim',
+      'worktrees',
+      'feature',
+    );
     fs.mkdirSync(nested, { recursive: true });
     const seam = makeWatchSeam();
     let calls = 0;

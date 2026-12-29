@@ -18,15 +18,35 @@ export interface TestEnv {
   readonly userConfigPath: string;
   writeUserConfig(content: Record<string, unknown>): void;
   writeProjectConfig(content: Record<string, unknown>): void;
-  /** Restore the pre-test env and remove both temp dirs. */
+  /** Restore the pre-test environment and release legacy fixture leases. */
   restore(): void;
 }
 
 /** Fresh temp dirs + isolated env for one test (call from `beforeEach`). */
 export function makeTestEnv(prefix: string): TestEnv {
-  const originalEnv = { ...process.env };
   const configHome = createTmpDir(`${prefix}-cfg-`);
   const projectDir = createTmpDir(`${prefix}-proj-`);
+  return configureTestEnv(configHome, projectDir, () => {
+    removeTmpDir(configHome);
+    removeTmpDir(projectDir);
+  });
+}
+
+/** Configure isolated folders beneath the caller's test-body lease. */
+export function testEnvAt(root: string): TestEnv {
+  const configHome = path.join(root, 'config');
+  const projectDir = path.join(root, 'project');
+  fs.mkdirSync(configHome);
+  fs.mkdirSync(projectDir);
+  return configureTestEnv(configHome, projectDir);
+}
+
+function configureTestEnv(
+  configHome: string,
+  projectDir: string,
+  release?: () => void,
+): TestEnv {
+  const originalEnv = { ...process.env };
   process.env.OPENCODE_CONFIG_DIR = configHome;
   const projectConfigDir = path.join(projectDir, '.opencode');
   const writeJson = (file: string, content: Record<string, unknown>) =>
@@ -55,8 +75,7 @@ export function makeTestEnv(prefix: string): TestEnv {
         if (!(key in originalEnv)) delete process.env[key];
       }
       Object.assign(process.env, originalEnv);
-      removeTmpDir(configHome);
-      removeTmpDir(projectDir);
+      release?.();
     },
   };
 }

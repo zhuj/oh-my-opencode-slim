@@ -13,8 +13,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import * as os from 'node:os';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import * as promiseTimers from 'node:timers/promises';
 import type { RegistryFactoryBridge } from './agents/registry-bridge';
@@ -37,6 +36,7 @@ import { OhMyOpenCodeLite as plugin } from './index';
 import * as marketplaceServiceModule from './marketplace/service';
 import { MarketplaceStore } from './marketplace/store';
 import { createBuiltinMcps } from './mcp';
+import { scratchFixtureTest } from './scratch-fixture-test';
 import {
   getTuiStatePath,
   readTuiSnapshot,
@@ -82,8 +82,7 @@ function trackMarketplaceConstruction(failures = 0) {
   return { constructorSpy, instances };
 }
 
-async function createEmptyMarketplaceProject(prefix: string) {
-  const projectDir = await mkdtemp(path.join(os.tmpdir(), prefix));
+async function createEmptyMarketplaceProject(projectDir: string) {
   const configDir = path.join(projectDir, 'config');
   await mkdir(configDir, { recursive: true });
   await Bun.write(
@@ -172,35 +171,40 @@ describe('plugin tool registration', () => {
     Record<(typeof ENV_KEYS)[number], string | undefined>
   > = {};
 
-  beforeEach(() => {
-    for (const key of ENV_KEYS) {
-      originalEnv[key] = process.env[key];
-    }
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-    const base = path.join(os.tmpdir(), 'oh-my-opencode-slim-hitl-empty');
-    process.env.OPENCODE_CONFIG_DIR = `${base}-config`;
-    process.env.XDG_CONFIG_HOME = `${base}-xdg`;
-    process.env.XDG_DATA_HOME = `${base}-data`;
-    process.env.XDG_CACHE_HOME = `${base}-cache`;
-    process.env.OPENCODE_LOG_DIR = `${base}-logs`;
-  });
+  let hitlRoot: string;
 
-  afterEach(() => {
-    for (const key of ENV_KEYS) {
-      const orig = originalEnv[key];
-      if (orig === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = orig;
+  const test = scratchFixtureTest(
+    'plugin-tools-',
+    (root) => {
+      for (const key of ENV_KEYS) {
+        originalEnv[key] = process.env[key];
       }
-    }
-  });
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+      hitlRoot = root;
+      const base = path.join(hitlRoot, 'env');
+      process.env.OPENCODE_CONFIG_DIR = `${base}-config`;
+      process.env.XDG_CONFIG_HOME = `${base}-xdg`;
+      process.env.XDG_DATA_HOME = `${base}-data`;
+      process.env.XDG_CACHE_HOME = `${base}-cache`;
+      process.env.OPENCODE_LOG_DIR = `${base}-logs`;
+    },
+    () => {
+      for (const key of ENV_KEYS) {
+        const orig = originalEnv[key];
+        if (orig === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = orig;
+        }
+      }
+    },
+  );
 
   test('constructs an empty Marketplace manager only on first authorized use', async () => {
     const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
     const originalDataHome = process.env.XDG_DATA_HOME;
     const { projectDir, configDir } = await createEmptyMarketplaceProject(
-      'oh-my-opencode-slim-marketplace-lazy-',
+      path.join(hitlRoot, 'marketplace-lazy'),
     );
     process.env.OPENCODE_CONFIG_DIR = configDir;
     process.env.XDG_DATA_HOME = path.join(projectDir, 'data');
@@ -280,7 +284,6 @@ describe('plugin tool registration', () => {
         else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
         if (originalDataHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = originalDataHome;
-        await rm(projectDir, { recursive: true, force: true });
       }
     }
   });
@@ -289,7 +292,7 @@ describe('plugin tool registration', () => {
     const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
     const originalDataHome = process.env.XDG_DATA_HOME;
     const { projectDir, configDir } = await createEmptyMarketplaceProject(
-      'oh-my-opencode-slim-marketplace-retry-',
+      path.join(hitlRoot, 'marketplace-retry'),
     );
     process.env.OPENCODE_CONFIG_DIR = configDir;
     process.env.XDG_DATA_HOME = path.join(projectDir, 'data');
@@ -326,7 +329,6 @@ describe('plugin tool registration', () => {
         else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
         if (originalDataHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = originalDataHome;
-        await rm(projectDir, { recursive: true, force: true });
       }
     }
   });
@@ -335,7 +337,7 @@ describe('plugin tool registration', () => {
     const originalConfigDir = process.env.OPENCODE_CONFIG_DIR;
     const originalDataHome = process.env.XDG_DATA_HOME;
     const { projectDir, configDir } = await createEmptyMarketplaceProject(
-      'oh-my-opencode-slim-marketplace-dispose-',
+      path.join(hitlRoot, 'marketplace-dispose'),
     );
     process.env.OPENCODE_CONFIG_DIR = configDir;
     process.env.XDG_DATA_HOME = path.join(projectDir, 'data');
@@ -390,13 +392,12 @@ describe('plugin tool registration', () => {
         else process.env.OPENCODE_CONFIG_DIR = originalConfigDir;
         if (originalDataHome === undefined) delete process.env.XDG_DATA_HOME;
         else process.env.XDG_DATA_HOME = originalDataHome;
-        await rm(projectDir, { recursive: true, force: true });
       }
     }
   });
 
   test('v2 host leaves wait_for_user unregistered', async () => {
-    const projectDir = await mkdtemp('/tmp/oh-my-opencode-slim-wfu-gate-');
+    const projectDir = hitlRoot;
     const noop = async () => ({});
     const session = new Proxy({}, { get: () => noop }) as Record<
       string,
@@ -420,23 +421,20 @@ describe('plugin tool registration', () => {
       serverUrl: new URL('http://127.0.0.1:4096'),
     } as never;
 
+    // The v2 native question and subagent cover these former plugin tools.
+    const hooks = await plugin(baseInput);
     try {
-      // v2 never registers wait_for_user (the native `question` tool covers
-      // the blocking boundary) nor the v1-only amendment/resume tools that
-      // native subagent(sessionID, prompt) replaces. The rest is intact.
-      const hooks = await plugin(baseInput);
       expect(hooks.tool?.task_status).toBeDefined();
       expect(hooks.tool?.wait_for_user).toBeUndefined();
       expect(hooks.tool?.task_message).toBeUndefined();
       expect(hooks.tool?.task_revive).toBeUndefined();
-      await hooks.dispose?.();
     } finally {
-      await rm(projectDir, { recursive: true, force: true });
+      await hooks.dispose?.();
     }
   });
 
   test('does not retain loop-guard state when search-path validation rejects', async () => {
-    const projectDir = await mkdtemp('/tmp/oh-my-opencode-slim-search-hook-');
+    const projectDir = hitlRoot;
     const client = createPluginClient(async () => ({}));
     let hooks: Awaited<ReturnType<typeof plugin>> | undefined;
 
@@ -484,7 +482,6 @@ describe('plugin tool registration', () => {
       ).resolves.toBeUndefined();
     } finally {
       await hooks?.dispose?.();
-      await rm(projectDir, { recursive: true, force: true });
     }
   });
 
@@ -520,9 +517,7 @@ describe('plugin tool registration', () => {
 
   test('status and reload report a disabled marketplace against the live registry', async () => {
     const originalEnv = { ...process.env };
-    const root = await mkdtemp(
-      path.join(os.tmpdir(), 'marketplace-disabled-live-'),
-    );
+    const root = path.join(hitlRoot, 'marketplace-disabled-live');
     const configDir = path.join(root, 'config');
     await mkdir(configDir, { recursive: true });
     process.env = {
@@ -585,15 +580,12 @@ describe('plugin tool registration', () => {
     } finally {
       await hooks.dispose?.();
       process.env = originalEnv;
-      await rm(root, { recursive: true, force: true });
     }
   });
 
   test('activates only marketplace packages selected by the resolved preset at first host finalization', async () => {
     const originalEnv = { ...process.env };
-    const root = await mkdtemp(
-      path.join(os.tmpdir(), 'oh-my-opencode-slim-marketplace-finalize-'),
-    );
+    const root = path.join(hitlRoot, 'marketplace-finalize');
     const configDir = path.join(root, 'config');
     const dataDir = path.join(root, 'data');
     await mkdir(configDir, { recursive: true });
@@ -804,15 +796,12 @@ describe('plugin tool registration', () => {
     } finally {
       await hooks.dispose?.();
       process.env = originalEnv;
-      await rm(root, { recursive: true, force: true });
     }
   });
 
   test('fresh desired projection uses newly enabled builtin MCPs', async () => {
     const originalEnv = { ...process.env };
-    const root = await mkdtemp(
-      '/tmp/oh-my-opencode-slim-marketplace-fresh-mcp-',
-    );
+    const root = path.join(hitlRoot, 'marketplace-fresh-mcp');
     const configDir = path.join(root, 'config');
     await mkdir(configDir, { recursive: true });
     process.env = {
@@ -895,13 +884,12 @@ describe('plugin tool registration', () => {
     } finally {
       await hooks.dispose?.();
       process.env = originalEnv;
-      await rm(root, { recursive: true, force: true });
     }
   });
 
   test('user-defined MCP override wins and reconciles back when removed', async () => {
     const originalEnv = { ...process.env };
-    const root = await mkdtemp('/tmp/oh-my-opencode-slim-mcp-override-');
+    const root = path.join(hitlRoot, 'mcp-override');
     const configDir = path.join(root, 'config');
     await mkdir(configDir, { recursive: true });
     process.env = {
@@ -957,13 +945,12 @@ describe('plugin tool registration', () => {
     } finally {
       await hooks.dispose?.();
       process.env = originalEnv;
-      await rm(root, { recursive: true, force: true });
     }
   });
 
   test('config re-invocation with the same mutated object keeps built-ins', async () => {
     const originalEnv = { ...process.env };
-    const root = await mkdtemp('/tmp/oh-my-opencode-slim-mcp-reinvoke-');
+    const root = path.join(hitlRoot, 'mcp-reinvoke');
     const configDir = path.join(root, 'config');
     await mkdir(configDir, { recursive: true });
     process.env = {
@@ -1015,15 +1002,12 @@ describe('plugin tool registration', () => {
     } finally {
       await hooks.dispose?.();
       process.env = originalEnv;
-      await rm(root, { recursive: true, force: true });
     }
   });
 
   test('marketplace status follows the active runtime preset over disk and environment selection', async () => {
     const originalEnv = { ...process.env };
-    const root = await mkdtemp(
-      '/tmp/oh-my-opencode-slim-marketplace-runtime-preset-',
-    );
+    const root = path.join(hitlRoot, 'marketplace-runtime-preset');
     const configDir = path.join(root, 'config');
     const dataDir = path.join(root, 'data');
     await mkdir(configDir, { recursive: true });
@@ -1121,7 +1105,6 @@ describe('plugin tool registration', () => {
       await hooks.dispose?.();
       RuntimeConfig.reset(root);
       process.env = originalEnv;
-      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -1171,10 +1154,8 @@ describe('plugin tool registration', () => {
       },
     };
     try {
-      for (const invalidPreset of invalidPresetCases) {
-        const root = await mkdtemp(
-          '/tmp/oh-my-opencode-slim-invalid-marketplace-preset-',
-        );
+      for (const [index, invalidPreset] of invalidPresetCases.entries()) {
+        const root = path.join(hitlRoot, `invalid-marketplace-preset-${index}`);
         const configDir = path.join(root, 'config');
         await mkdir(configDir, { recursive: true });
         process.env = {
@@ -1205,7 +1186,6 @@ describe('plugin tool registration', () => {
           expect(hostConfig.agent).not.toHaveProperty('selected-agent');
         } finally {
           await hooks.dispose?.();
-          await rm(root, { recursive: true, force: true });
         }
       }
     } finally {
@@ -1218,27 +1198,28 @@ describe('plugin built-in agent disabling', () => {
   let originalEnv: typeof process.env;
   let projectDir: string;
 
-  beforeEach(async () => {
-    originalEnv = { ...process.env };
-    projectDir = await mkdtemp('/tmp/oh-my-opencode-slim-builtin-agents-');
-    process.env = {
-      ...originalEnv,
-      OPENCODE_CONFIG_DIR: projectDir,
-      XDG_DATA_HOME: `${projectDir}/data`,
-      XDG_CACHE_HOME: `${projectDir}/cache`,
-      OPENCODE_LOG_DIR: `${projectDir}/logs`,
-    };
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-    await Bun.write(
-      `${projectDir}/oh-my-opencode-slim.json`,
-      JSON.stringify({ companion: { enabled: false } }),
-    );
-  });
-
-  afterEach(async () => {
-    process.env = originalEnv;
-    await rm(projectDir, { recursive: true, force: true });
-  });
+  const test = scratchFixtureTest(
+    'plugin-builtin-agents-',
+    async (root) => {
+      originalEnv = { ...process.env };
+      projectDir = root;
+      process.env = {
+        ...originalEnv,
+        OPENCODE_CONFIG_DIR: projectDir,
+        XDG_DATA_HOME: `${projectDir}/data`,
+        XDG_CACHE_HOME: `${projectDir}/cache`,
+        OPENCODE_LOG_DIR: `${projectDir}/logs`,
+      };
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+      await Bun.write(
+        `${projectDir}/oh-my-opencode-slim.json`,
+        JSON.stringify({ companion: { enabled: false } }),
+      );
+    },
+    () => {
+      process.env = originalEnv;
+    },
+  );
 
   const createHooks = () =>
     plugin({
@@ -1465,27 +1446,28 @@ describe('plugin reload generation cleanup', () => {
     );
   const reminderParts = (messages: MessageWithParts[]) =>
     taggedParts(messages, PHASE_REMINDER_METADATA_KEY);
-  beforeEach(async () => {
-    originalEnv = { ...process.env };
-    projectDir = await mkdtemp('/tmp/oh-my-opencode-slim-gens-');
-    process.env = {
-      ...originalEnv,
-      OPENCODE_CONFIG_DIR: projectDir,
-      XDG_DATA_HOME: `${projectDir}/data`,
-      XDG_CACHE_HOME: `${projectDir}/cache`,
-      OPENCODE_LOG_DIR: `${projectDir}/logs`,
-    };
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-    await Bun.write(
-      `${projectDir}/oh-my-opencode-slim.json`,
-      JSON.stringify({ companion: { enabled: false } }),
-    );
-  });
-
-  afterEach(async () => {
-    process.env = originalEnv;
-    await rm(projectDir, { recursive: true, force: true });
-  });
+  const test = scratchFixtureTest(
+    'plugin-reload-generation-',
+    async (root) => {
+      originalEnv = { ...process.env };
+      projectDir = root;
+      process.env = {
+        ...originalEnv,
+        OPENCODE_CONFIG_DIR: projectDir,
+        XDG_DATA_HOME: `${projectDir}/data`,
+        XDG_CACHE_HOME: `${projectDir}/cache`,
+        OPENCODE_LOG_DIR: `${projectDir}/logs`,
+      };
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+      await Bun.write(
+        `${projectDir}/oh-my-opencode-slim.json`,
+        JSON.stringify({ companion: { enabled: false } }),
+      );
+    },
+    () => {
+      process.env = originalEnv;
+    },
+  );
 
   test('file read leaves the composed reminder payload byte-identical', async () => {
     const hooks = await createHooks();
@@ -2127,30 +2109,31 @@ describe('plugin TUI agent activity', () => {
       serverUrl: new URL('http://127.0.0.1:4096'),
     } as never);
 
-  beforeEach(async () => {
-    originalEnv = { ...process.env };
-    projectDir = await mkdtemp('/tmp/oh-my-opencode-slim-tui-activity-');
-    process.env = {
-      ...originalEnv,
-      OPENCODE_CONFIG_DIR: projectDir,
-      XDG_DATA_HOME: `${projectDir}/data`,
-      XDG_CACHE_HOME: `${projectDir}/cache`,
-      OPENCODE_LOG_DIR: `${projectDir}/logs`,
-    };
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-    await Bun.write(
-      `${projectDir}/oh-my-opencode-slim.json`,
-      JSON.stringify({ companion: { enabled: false } }),
-    );
+  const test = scratchFixtureTest(
+    'plugin-sidebar-activity-',
+    async (root) => {
+      originalEnv = { ...process.env };
+      projectDir = root;
+      process.env = {
+        ...originalEnv,
+        OPENCODE_CONFIG_DIR: projectDir,
+        XDG_DATA_HOME: `${projectDir}/data`,
+        XDG_CACHE_HOME: `${projectDir}/cache`,
+        OPENCODE_LOG_DIR: `${projectDir}/logs`,
+      };
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+      await Bun.write(
+        `${projectDir}/oh-my-opencode-slim.json`,
+        JSON.stringify({ companion: { enabled: false } }),
+      );
 
-    hooks = await createActivityPlugin();
-  });
-
-  afterEach(async () => {
-    await hooks?.dispose?.();
-    process.env = originalEnv;
-    await rm(projectDir, { recursive: true, force: true });
-  });
+      hooks = await createActivityPlugin();
+    },
+    async () => {
+      await hooks?.dispose?.();
+      process.env = originalEnv;
+    },
+  );
 
   const busy = (sessionID: string) =>
     hooks?.event?.({
@@ -2753,33 +2736,31 @@ describe('plugin TUI agent activity', () => {
 
 describe('plugin config model inheritance', () => {
   let originalEnv: typeof process.env;
-  const configDirs: string[] = [];
+  let configRoot: string;
+  let configSequence = 0;
   // Directory of the most recent loadConfiguredPlugin() call, for tests
   // that need the RuntimeConfig singleton the plugin initialized.
   let lastConfigDir: string | undefined;
-  beforeEach(() => {
-    originalEnv = { ...process.env };
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-  });
-
-  afterEach(async () => {
-    process.env = originalEnv;
-    while (configDirs.length > 0) {
-      const configDir = configDirs.pop();
-      if (configDir) {
-        await rm(configDir, { recursive: true, force: true });
-      }
-    }
-  });
+  const test = scratchFixtureTest(
+    'plugin-model-inheritance-',
+    (root) => {
+      originalEnv = { ...process.env };
+      configRoot = root;
+      configSequence = 0;
+      lastConfigDir = undefined;
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+    },
+    () => {
+      process.env = originalEnv;
+    },
+  );
 
   async function loadConfiguredPlugin(
     config: Record<string, unknown>,
     existingDirectory?: string,
   ) {
     const configDir =
-      existingDirectory ??
-      (await mkdtemp(path.join(os.tmpdir(), 'oh-my-opencode-inheritance-')));
-    if (!existingDirectory) configDirs.push(configDir);
+      existingDirectory ?? path.join(configRoot, `config-${++configSequence}`);
     lastConfigDir = configDir;
     await Bun.write(
       `${configDir}/oh-my-opencode-slim.json`,
@@ -2824,6 +2805,16 @@ describe('plugin config model inheritance', () => {
           primary: true,
           model: 'test/coworker',
         },
+        orchestrator: {
+          permission: {
+            task: {
+              '*': 'deny',
+              coworker: 'allow',
+              reviewer: 'allow',
+              writer: 'allow',
+            },
+          },
+        },
       },
       presets: {
         base: { reviewer: { primary: true, model: 'test/reviewer' } },
@@ -2840,7 +2831,17 @@ describe('plugin config model inheritance', () => {
       const hostConfig: { agent?: Record<string, unknown> } = {};
       await hooks.config?.(hostConfig);
       expect(hostConfig.agent).toMatchObject({
-        orchestrator: { mode: 'primary' },
+        orchestrator: {
+          mode: 'primary',
+          permission: {
+            task: {
+              '*': 'deny',
+              coworker: 'allow',
+              reviewer: 'allow',
+              writer: 'allow',
+            },
+          },
+        },
         coworker: {
           mode: 'subagent',
           model: 'test/coworker',
@@ -3288,6 +3289,7 @@ describe('plugin config model inheritance', () => {
         ],
       };
       try {
+        await hooks.config?.({});
         const transform = hooks['experimental.chat.messages.transform'] as
           | ((
               input: object,
@@ -3648,37 +3650,36 @@ describe('plugin foreground fallback host gating', () => {
       serverUrl: new URL('http://127.0.0.1:4096'),
     } as never);
 
-  beforeEach(async () => {
-    originalEnv = { ...process.env };
-    projectDir = await mkdtemp(
-      path.join(os.tmpdir(), 'oh-my-opencode-slim-fallback-gate-'),
-    );
-    process.env = {
-      ...originalEnv,
-      OPENCODE_CONFIG_DIR: projectDir,
-      XDG_CONFIG_HOME: projectDir,
-      XDG_DATA_HOME: `${projectDir}/data`,
-      XDG_CACHE_HOME: `${projectDir}/cache`,
-      OPENCODE_LOG_DIR: `${projectDir}/logs`,
-    };
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-    await Bun.write(
-      `${projectDir}/oh-my-opencode-slim.json`,
-      JSON.stringify({
-        companion: { enabled: false },
-        fallback: { enabled: true, maxRetries: 0 },
-        agents: {
-          orchestrator: { model: ['openai/gpt-b', 'openai/gpt-c'] },
-        },
-      }),
-    );
-  });
-
-  afterEach(async () => {
-    jest.useRealTimers();
-    process.env = originalEnv;
-    await rm(projectDir, { recursive: true, force: true });
-  });
+  const test = scratchFixtureTest(
+    'plugin-fallback-gate-',
+    async (root) => {
+      originalEnv = { ...process.env };
+      projectDir = root;
+      process.env = {
+        ...originalEnv,
+        OPENCODE_CONFIG_DIR: projectDir,
+        XDG_CONFIG_HOME: projectDir,
+        XDG_DATA_HOME: `${projectDir}/data`,
+        XDG_CACHE_HOME: `${projectDir}/cache`,
+        OPENCODE_LOG_DIR: `${projectDir}/logs`,
+      };
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+      await Bun.write(
+        `${projectDir}/oh-my-opencode-slim.json`,
+        JSON.stringify({
+          companion: { enabled: false },
+          fallback: { enabled: true, maxRetries: 0 },
+          agents: {
+            orchestrator: { model: ['openai/gpt-b', 'openai/gpt-c'] },
+          },
+        }),
+      );
+    },
+    () => {
+      jest.useRealTimers();
+      process.env = originalEnv;
+    },
+  );
 
   test('v2 external admission preserves the host retry budget', async () => {
     await Bun.write(
@@ -4406,26 +4407,25 @@ describe('plugin command registration gating', () => {
       serverUrl: new URL('http://127.0.0.1:4096'),
     } as never);
 
-  beforeEach(async () => {
-    originalEnv = { ...process.env };
-    projectDir = await mkdtemp(
-      path.join(os.tmpdir(), 'oh-my-opencode-slim-command-gate-'),
-    );
-    process.env = {
-      ...originalEnv,
-      OPENCODE_CONFIG_DIR: projectDir,
-      XDG_CONFIG_HOME: projectDir,
-      XDG_DATA_HOME: `${projectDir}/data`,
-      XDG_CACHE_HOME: `${projectDir}/cache`,
-      OPENCODE_LOG_DIR: `${projectDir}/logs`,
-    };
-    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-  });
-
-  afterEach(async () => {
-    process.env = originalEnv;
-    await rm(projectDir, { recursive: true, force: true });
-  });
+  const test = scratchFixtureTest(
+    'plugin-command-gate-',
+    async (root) => {
+      originalEnv = { ...process.env };
+      projectDir = root;
+      process.env = {
+        ...originalEnv,
+        OPENCODE_CONFIG_DIR: projectDir,
+        XDG_CONFIG_HOME: projectDir,
+        XDG_DATA_HOME: `${projectDir}/data`,
+        XDG_CACHE_HOME: `${projectDir}/cache`,
+        OPENCODE_LOG_DIR: `${projectDir}/logs`,
+      };
+      delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+    },
+    () => {
+      process.env = originalEnv;
+    },
+  );
 
   test('disabled commands stay execution-inert while enabled ones intercept', async () => {
     await writeConfig({ disabled_commands: ['deepwork'] });

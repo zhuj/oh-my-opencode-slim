@@ -4,13 +4,14 @@
  * reloading the host registry (AGENTS.md: system prompts and tool sets stay
  * frozen for a session's lifetime).
  */
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { describe, expect } from 'bun:test';
 import * as path from 'node:path';
 import { MarketplaceStore } from '../marketplace/store';
+import { scratchFixtureTest } from '../scratch-fixture-test';
 import { readTuiSnapshot } from '../tui-state';
 import { createV2Setup } from './setup';
-import { makeTestEnv, type TestEnv } from './test-fixtures';
-import type { V2Context, V2SessionContextEvent } from './types';
+import { type TestEnv, testEnvAt } from './test-fixtures';
+import type { V2AgentDraft, V2Context, V2SessionContextEvent } from './types';
 
 const CHEAP_PLAIN = { explorer: { model: 'openai/gpt-5-mini' } };
 const CHEAP_TEMP = {
@@ -35,18 +36,18 @@ const plain = (preset: string) => ({
 
 let env: TestEnv;
 
-beforeEach(() => {
-  env = makeTestEnv('omos-v2-hot');
-  process.env.XDG_DATA_HOME = path.join(env.configHome, 'data');
-  process.env.XDG_CONFIG_HOME = path.join(env.configHome, 'xdg-config');
-  process.env.XDG_CACHE_HOME = path.join(env.configHome, 'xdg-cache');
-  process.env.OPENCODE_LOG_DIR = path.join(env.configHome, 'logs');
-  delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
-});
-
-afterEach(() => {
-  env.restore();
-});
+const test = scratchFixtureTest(
+  'v2-hot-refresh-',
+  (root) => {
+    env = testEnvAt(root);
+    process.env.XDG_DATA_HOME = path.join(env.configHome, 'data');
+    process.env.XDG_CONFIG_HOME = path.join(env.configHome, 'xdg-config');
+    process.env.XDG_CACHE_HOME = path.join(env.configHome, 'xdg-cache');
+    process.env.OPENCODE_LOG_DIR = path.join(env.configHome, 'logs');
+    delete process.env.OH_MY_OPENCODE_SLIM_DISABLE;
+  },
+  () => env?.restore(),
+);
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -160,7 +161,7 @@ async function bootHarness(deferAgentTransform = false): Promise<Harness> {
   }> = [];
   let agentTransformCalls = 0;
   let agentReloadCalls = 0;
-  let deferredAgentTransform: ((draft: unknown) => void) | undefined;
+  let deferredAgentTransform: ((draft: V2AgentDraft) => void) | undefined;
   let contextHandler:
     | ((event: V2SessionContextEvent) => Promise<void>)
     | undefined;
@@ -168,12 +169,34 @@ async function bootHarness(deferAgentTransform = false): Promise<Harness> {
     (event: Record<string, unknown>) => Promise<void>
   > = [];
 
+  const agents = new Map<string, Record<string, unknown>>();
+  const agentDraft: V2AgentDraft = {
+    list: () => [...agents.values()],
+    get: (id) => agents.get(id),
+    default: () => {},
+    update(id, apply) {
+      const agent = agents.get(id) ?? { id };
+      apply(agent);
+      agents.set(id, agent);
+    },
+    remove(id) {
+      agents.delete(id);
+    },
+  };
+  const sessionUpdates = new Map<string, Record<string, unknown>>();
+  const storage = new Map<string, unknown>();
+
   const ctx = {
     app: { name: 'opencode', version: 'v2-hot-refresh-test' },
     rpc: { register: async () => reg() },
     storage: {
-      get: async () => undefined,
-      remove: async () => {},
+      get: async (key: string) => structuredClone(storage.get(key)),
+      set: async (key: string, value: unknown) => {
+        storage.set(key, structuredClone(value));
+      },
+      remove: async (key: string) => {
+        storage.delete(key);
+      },
     },
     options: {},
     location: {
@@ -185,26 +208,19 @@ async function bootHarness(deferAgentTransform = false): Promise<Harness> {
       },
     },
     agent: {
-      transform: async (cb: (draft: unknown) => void) => {
+      transform: async (cb: (draft: V2AgentDraft) => void) => {
         agentTransformCalls += 1;
-        const draft = {
-          list: () => [],
-          get: () => undefined,
-          default: () => {},
-          update: () => {},
-          remove: () => {},
-        };
         if (deferAgentTransform) {
           deferredAgentTransform = cb;
         } else {
-          cb(draft);
+          cb(agentDraft);
         }
         return reg();
       },
       reload: async () => {
         agentReloadCalls += 1;
       },
-      list: async () => [],
+      list: async () => agentDraft.list(),
     },
     tool: {
       transform: transformWith({ add: () => {} }),
@@ -237,6 +253,7 @@ async function bootHarness(deferAgentTransform = false): Promise<Harness> {
         ...(sessionID === 'per-call-child' && {
           model: { providerID: 'other', id: 'per-call', variant: 'low' },
         }),
+        ...structuredClone(sessionUpdates.get(sessionID)),
       }),
       switchModel: async (input: {
         sessionID: string;
@@ -244,7 +261,15 @@ async function bootHarness(deferAgentTransform = false): Promise<Harness> {
       }) => {
         switchCalls.push(input);
       },
-      update: async () => ({}),
+      update: async ({
+        sessionID,
+        ...fields
+      }: Parameters<NonNullable<V2Context['session']['update']>>[0]) => {
+        sessionUpdates.set(sessionID, {
+          ...sessionUpdates.get(sessionID),
+          ...structuredClone(fields),
+        });
+      },
     },
     mcp: {
       transform: transformWith({
@@ -283,13 +308,9 @@ async function bootHarness(deferAgentTransform = false): Promise<Harness> {
     agentTransformCalls: () => agentTransformCalls,
     agentReloadCalls: () => agentReloadCalls,
     flushAgentTransform: () => {
-      deferredAgentTransform?.({
-        list: () => [],
-        get: () => undefined,
-        default: () => {},
-        update: () => {},
-        remove: () => {},
-      });
+      const transform = deferredAgentTransform;
+      deferredAgentTransform = undefined;
+      transform?.(agentDraft);
     },
   };
 }

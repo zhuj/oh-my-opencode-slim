@@ -113,6 +113,8 @@ export function resolveV2EventPayload(
 }
 
 export interface SessionProfileBridgeOptions {
+  /** Throw when the owning generation may no longer publish a profile. */
+  checkActive?: () => void;
   /** Live profile table used to replace a provably retired pin. */
   profiles: () => V2AgentRuntimeProfiles;
   preserveSessionModel?: (sessionID: string) => boolean;
@@ -216,11 +218,13 @@ export function createSessionProfileBridge(
     identity: SessionProfileIdentity,
     capture: SessionProfileCapture,
   ): Promise<void> {
+    options.checkActive?.();
     if (!sessionID || deleted.has(sessionID)) return;
     const frozen = captured.get(sessionID);
     const inFlight = pending.get(sessionID);
     if (inFlight) {
       await inFlight;
+      options.checkActive?.();
       if (identity.agent && captured.get(sessionID)?.agent !== identity.agent)
         await ensure(sessionID, identity, capture);
       return;
@@ -232,6 +236,7 @@ export function createSessionProfileBridge(
       return;
     }
     const task = (async () => {
+      options.checkActive?.();
       const profile = capture.profiles[agent];
       if (!profile) {
         // Plugin-managed but absent from the profile table (e.g. a
@@ -274,6 +279,7 @@ export function createSessionProfileBridge(
           });
           live = undefined;
         }
+        options.checkActive?.();
         if (deleted.has(sessionID)) return;
         keepPerCallModel = live !== false;
       }
@@ -322,6 +328,7 @@ export function createSessionProfileBridge(
           'session profile model switch timed out',
           options.switchTimeoutMs ?? PROFILE_SWITCH_TIMEOUT_MS,
         );
+        options.checkActive?.();
       } catch (err) {
         // Aborted admission: no request ran, so releasing the capture-time
         // pin lets the retry pair a fresh capture with the generation
@@ -356,6 +363,7 @@ export function createSessionProfileBridge(
 
     async replaceSessionProfile(sessionID, identity, capture, binding) {
       await pending.get(sessionID);
+      options.checkActive?.();
       if (
         deleted.has(sessionID) ||
         !identity.parentID ||

@@ -90,6 +90,8 @@ const matchesConfiguredEntry = (
 type V2RetrySwitchModel = ExperimentalV2['switchModel'];
 export type ForegroundFallbackService = Pick<
   ForegroundFallbackManager,
+  | 'expectTrackedExecutionStep'
+  | 'pendingExecutionOutcome'
   | 'pendingRefusalOutcome'
   | 'refusalRecovery'
   | 'setPolicyLoader'
@@ -144,6 +146,7 @@ type PendingContinue = {
   attempt: number;
   previous?: string;
   terminal?: string;
+  applied?: true;
 };
 const CONTINUE_KEY = 'content-filter-continue/v1/';
 const continueWrites = new Map<string, Promise<unknown>>();
@@ -1008,10 +1011,11 @@ export class ForegroundFallbackManager {
     { sessionID, messages }: V2SessionContextEvent,
     primary: PrimaryAttempt,
     messageID: string,
-    attempt: number,
+    pending: PendingContinue,
   ) {
     const native = this.nativeContinue;
     if (!native) return;
+    const { attempt } = pending;
     const live = () =>
       this.isCurrentTurn(sessionID, primary.epoch) &&
       this.primaryAttempts.get(sessionID) === primary &&
@@ -1035,6 +1039,7 @@ export class ForegroundFallbackManager {
       });
       if (live()) {
         appendRetryContinuation(messages);
+        pending.applied = true;
         return true;
       }
       if (previous) await native.storage.set(key, previous);
@@ -1110,12 +1115,7 @@ export class ForegroundFallbackManager {
         )
       )
         return;
-      return await this.useContinueSlot(
-        event,
-        primary,
-        messageID,
-        pending.attempt,
-      );
+      return await this.useContinueSlot(event, primary, messageID, pending);
     } catch (error) {
       log(
         '[foreground-fallback] could not confirm content-filter retry',
@@ -1156,6 +1156,7 @@ export class ForegroundFallbackManager {
       this.isCurrentTurn(sessionID, epoch) &&
       !primary.selectionChanged &&
       this.primaryAttempts.get(sessionID) === primary;
+    let pending: PendingContinue | undefined;
     try {
       const [previous, history] = await Promise.all([
         filtered ? this.continueBalance(sessionID) : undefined,
@@ -1205,7 +1206,7 @@ export class ForegroundFallbackManager {
         !this.canContinue(sessionID, primary)
       )
         return 'leave';
-      const pending = {
+      pending = {
         primary,
         attempt,
         terminal,
@@ -1231,6 +1232,9 @@ export class ForegroundFallbackManager {
             throw new Error('Invalid content-filter continuation admission');
           },
         );
+        // The matching request may have consumed the wake before the RPC
+        // returns. Its applied continuation is stronger than this old epoch.
+        if (pending.applied) return 'retry';
         if (!live()) {
           if (this.pendingContinues.get(sessionID) === pending)
             this.pendingContinues.delete(sessionID);
@@ -1239,6 +1243,7 @@ export class ForegroundFallbackManager {
       }
       return 'retry';
     } catch (error) {
+      if (pending?.applied) return 'retry';
       if (
         terminal &&
         (!live() ||
@@ -1389,6 +1394,11 @@ export class ForegroundFallbackManager {
   private readonly startedAt: number;
   private readonly v2Steps = new Map<string, V2RefusalStep>();
   private readonly childOutcomes = new Map<string, ChildOutcome>();
+  private readonly trackedRefusalSteps = new WeakMap<
+    object,
+    string | undefined
+  >();
+  private readonly executionOutcomes = new WeakMap<object, ChildOutcome>();
   private readonly refusalRecoveries = new Map<
     string,
     { outcome: ChildOutcome; message: string }
@@ -1594,6 +1604,7 @@ export class ForegroundFallbackManager {
     step: V2RefusalStep,
     failure: Failure,
     probe?: FallbackDescent,
+    execution?: object,
   ): Promise<string | undefined> {
     const key = `${sessionID}\0${step.assistantMessageID}`;
     const existing = this.childOutcomes.get(key);
@@ -1604,6 +1615,9 @@ export class ForegroundFallbackManager {
         ? this.continueAfterProbeRollback(sessionID, step, probe)
         : this.handleV2Refusal(sessionID, step, failure),
     );
+    // The transcript anchor still owns retry dedupe. Only the raw failure
+    // that actually claimed it may project this outcome onto an admission.
+    if (execution) this.executionOutcomes.set(execution, outcome);
     const { message } = failure;
     if (typeof message === 'string' && message)
       this.refusalRecoveries.set(sessionID, { outcome, message });
@@ -1626,6 +1640,14 @@ export class ForegroundFallbackManager {
 
   pendingRefusalOutcome(sessionID: string, assistantMessageID: string) {
     return this.childOutcomes.get(`${sessionID}\0${assistantMessageID}`);
+  }
+
+  expectTrackedExecutionStep(event: object, assistantMessageID?: string) {
+    this.trackedRefusalSteps.set(event, assistantMessageID);
+  }
+
+  pendingExecutionOutcome(event: object) {
+    return this.executionOutcomes.get(event);
   }
 
   /** Model switches persist across external turns. */
@@ -2559,6 +2581,13 @@ export class ForegroundFallbackManager {
     const { sessionID, error } = props;
     const failure = classifyFailure(error);
     const step = this.v2Steps.get(sessionID);
+    if (
+      failure.type === 'provider.content-filter' &&
+      this.trackedRefusalSteps.has(rawEvent) &&
+      (!step ||
+        this.trackedRefusalSteps.get(rawEvent) !== step.assistantMessageID)
+    )
+      return;
     this.pendingContinues.delete(sessionID);
     if (
       step?.refusal &&
@@ -2567,7 +2596,7 @@ export class ForegroundFallbackManager {
         props.assistantMessageID === step.assistantMessageID)
     ) {
       this.v2Steps.delete(sessionID);
-      void this.refusalOutcome(sessionID, step, failure);
+      void this.refusalOutcome(sessionID, step, failure, undefined, rawEvent);
       return;
     }
     const primary =
@@ -2587,7 +2616,7 @@ export class ForegroundFallbackManager {
     ) {
       // The failed step identifies the request when no retry decision ran.
       this.v2Steps.delete(sessionID);
-      await this.refusalOutcome(sessionID, step, failure);
+      await this.refusalOutcome(sessionID, step, failure, undefined, rawEvent);
       return;
     }
     const epoch = this.epochFor(sessionID);
@@ -2617,6 +2646,7 @@ export class ForegroundFallbackManager {
         failure,
         rawEvent.id,
         rawEvent.created,
+        rawEvent,
         probe,
       );
       if (outcome === 'obsolete') return;
@@ -3370,6 +3400,7 @@ export class ForegroundFallbackManager {
     reason: Failure,
     executionID: unknown,
     failedAt: number,
+    execution: object,
     probe?: FallbackDescent,
   ): Promise<'obsolete' | undefined> {
     if (
@@ -3477,7 +3508,7 @@ export class ForegroundFallbackManager {
       const failure =
         failedModel ?? current?.id ?? this.sessionModel.get(sessionID)?.id;
       const model =
-        failure && parseModelReference(failure)
+        failure && parseModelReference(failure)?.providerID
           ? {
               id: failure,
               variant:
@@ -3495,6 +3526,7 @@ export class ForegroundFallbackManager {
         },
         reason,
         probe,
+        execution,
       );
     } catch (error) {
       log('[foreground-fallback] v2 no-route lookup failed', {
@@ -3565,9 +3597,9 @@ export class ForegroundFallbackManager {
         (primary.attempt ?? 0) + 1,
         step.assistantMessageID,
       );
+      if (continuation === 'retry') return primary.model.id;
       if (!this.isCurrentTurn(sessionID, epoch) || continuation === 'leave')
         return;
-      if (continuation === 'retry') return primary.model.id;
     }
     const mode = this.interventionMode(sessionID);
     if (!mode) return;

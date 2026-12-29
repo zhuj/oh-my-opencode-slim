@@ -35,29 +35,21 @@ export interface V2ToolDefinition {
   name: string;
   description: string;
   input: unknown;
+  output?: unknown;
   options?: V2ToolOptions;
   execute: (input: unknown, context: unknown) => Promise<unknown>;
 }
-interface V2ToolDraft {
+export interface V2ToolDraft {
   add(tool: V2ToolDefinition): void;
-  /** Update a registered tool by id; missing ids are ignored (host
-   * `tool.transform` editor semantics). The callback receives the fields it
-   * may rewrite: description and, for the executor-wrapper seam, the
-   * execution closure (host `editor.update` replaces `execute`). */
-  update(
+  /** Native editors accept callbacks; reduced adapters may expose patches. */
+  update?(
     id: string,
-    update: (tool: {
-      description: string;
-      execute?: (input: unknown, context: unknown) => Promise<unknown>;
-    }) => void,
+    update:
+      | ((tool: Partial<V2ToolDefinition>) => void)
+      | Partial<V2ToolDefinition>,
   ): void;
-  /** Read back a registered tool by id; undefined when absent. */
-  get(id: string):
-    | {
-        description?: string;
-        execute?: (input: unknown, context: unknown) => Promise<unknown>;
-      }
-    | undefined;
+  /** Read a registered tool when the host supports draft inspection. */
+  get?(id: string): Partial<V2ToolDefinition> | undefined;
 }
 /** A v2 command definition passed to `command.transform` drafts. The command
  * body runs `execute` directly (no template field). */
@@ -68,11 +60,11 @@ export interface V2CommandDefinition {
     sessionID: string;
     prompt: {
       text: string;
-      files?: Array<{ uri: string; name?: string }>;
-      agents?: unknown[];
-      skills?: unknown[];
+      files?: ReadonlyArray<{ uri: string; name?: string }>;
+      agents?: readonly unknown[];
+      skills?: readonly unknown[];
     };
-    delivery?: unknown;
+    delivery?: 'steer' | 'queue';
   }) => Promise<void>;
 }
 /** Command transform draft. v2 command drafts are add-only;
@@ -90,7 +82,11 @@ export interface V2SessionContextEvent {
    * never touches `system`, `messages`, or `tools`. Optional: reduced hosts
    * may omit the record. */
   options?: Record<string, unknown>;
-  system: Array<{ type: 'text'; text: string }>;
+  /** Native agent instructions and their host-owned metadata are never rewritten. */
+  readonly system: ReadonlyArray<{
+    readonly type: 'text';
+    readonly text: string;
+  }>;
   messages: Array<{
     id?: string;
     role: string;
@@ -176,9 +172,15 @@ export interface V2ToolBeforeEvent {
   readonly tool: string;
   readonly sessionID: string;
   readonly agent: string;
+  readonly info?: V2ToolActionInfo;
+  readonly codemode?: boolean;
   readonly messageID: string;
   readonly id: string;
   input: unknown;
+}
+interface V2ToolActionInfo {
+  readonly name: string;
+  readonly options?: Readonly<Pick<V2ToolOptions, 'permission' | 'namespace'>>;
 }
 export interface V2ToolAfterEvent {
   readonly tool: string;
@@ -191,7 +193,7 @@ export interface V2ToolAfterEvent {
   result?: unknown;
   error?: unknown;
 }
-interface V2Registration {
+export interface V2Registration {
   dispose(): Promise<void> | void;
 }
 /** v2 permission Rule (OpenCode core's `Permission.Rule`). The host
@@ -204,6 +206,16 @@ export interface V2PermissionRule {
   readonly resource: string;
   readonly effect: 'allow' | 'deny' | 'ask';
 }
+/** Fields consumed by the deny-only native permission evaluation hook. */
+export interface V2PermissionEvaluationEvent {
+  readonly sessionID: string;
+  readonly agent?: string;
+  readonly action: string;
+  readonly resources: readonly string[];
+  effect: V2PermissionRule['effect'];
+  message?: string;
+}
+
 /** Pending native permission request fields consumed by the thin controls. */
 interface V2PermissionRequest {
   readonly id: string;
@@ -250,9 +262,72 @@ export type V2SessionPresetRpcHandlers = {
   ) => Promise<z.input<PresetRpcMethods['apply']['output']>>;
 };
 
+/** v2.0.10+ model/provider domain record subset (fields this plugin
+ * consumes). Both `ctx.model.transform` (`ModelEditor.provider.list()`)
+ * and `ctx.provider.transform` (`ProviderEditor.list()`) deliver the same
+ * provider→model records: `Provider.Info` (id + `activation`, NOT a
+ * `disabled` boolean — providers are off when `activation === 'disabled'`)
+ * with models keyed by literal executable id (Model.Info; `enabled` is
+ * always present). Structural subset only — never imported from the
+ * package. */
+interface V2ModelProviderRecord {
+  readonly provider: {
+    readonly id: string;
+    readonly activation?: 'auto' | 'enabled' | 'disabled' | string;
+  };
+  readonly models:
+    | ReadonlyMap<string, { readonly enabled?: boolean }>
+    | Record<string, unknown>;
+}
+/** `ModelEditor` draft delivered to `ctx.model.transform` callbacks; the
+ * immutable provider inputs (`ProviderRecord[]`) live under `provider`. */
+interface V2ModelEditorDraft {
+  readonly provider: {
+    list(): readonly V2ModelProviderRecord[];
+  };
+}
+/** `ProviderEditor` draft delivered to `ctx.provider.transform` callbacks;
+ * same records, returned by the flat `list()`. */
+interface V2ProviderEditorDraft {
+  list(): readonly V2ModelProviderRecord[];
+}
+interface V2ModelDomain {
+  transform?(cb: (draft: V2ModelEditorDraft) => void): Promise<V2Registration>;
+  /** Live catalog and capability view; reduced hosts may omit it. */
+  list?(input?: unknown): Promise<unknown>;
+  reload?(): Promise<unknown>;
+}
+
+/** Native Skill.Info; path identifies the skill Markdown file on OpenCode 2.4+. */
+export interface V2ProjectSkillInfo {
+  id: string;
+  name: string;
+  description?: string;
+  autoinvoke?: boolean;
+  path: string;
+  content: string;
+}
+export interface V2SkillDraft {
+  add(info: V2ProjectSkillInfo): void;
+  list(): readonly V2ProjectSkillInfo[];
+  get(id: string): V2ProjectSkillInfo | undefined;
+  update(id: string, update: (skill: V2ProjectSkillInfo) => void): void;
+  remove(id: string): void;
+}
+export interface V2SkillDomain {
+  transform(callback: (draft: V2SkillDraft) => void): Promise<V2Registration>;
+  list?(): Promise<{ location: unknown; data: readonly V2ProjectSkillInfo[] }>;
+}
+interface V2ProviderDomain {
+  transform(
+    cb: (draft: V2ProviderEditorDraft) => void,
+  ): Promise<V2Registration>;
+  reload?(): Promise<unknown>;
+}
+
 /** Native v2 event subscribe options (host `shared-events.SubscribeOptions`
- * subset): filter by event type names; `server.connected` always passes and
- * must not be listed. The mirror uses `string` element types — the pinned
+ * subset): filter the live in-process stream by type. There is no
+ * server.connected handshake. The mirror uses string element types; the pinned
  * name union is enforced against the host surface in `mirror-conformance.ts`. */
 interface V2EventSubscribeOptions {
   readonly types?: ReadonlyArray<string>;
@@ -265,13 +340,17 @@ export interface V2Context {
       handlers: V2SessionPresetRpcHandlers,
     ) => Promise<V2Registration>;
   };
+  /** Model catalog, capability probe, and optional transform snapshot. */
+  readonly model?: V2ModelDomain;
+  readonly skill?: V2SkillDomain;
+  readonly provider?: V2ProviderDomain;
   readonly app: { readonly name: string; readonly version: string };
   readonly options: Record<string, unknown>;
   /** Host location (probe before use; fall back to process.cwd()). */
   readonly location?: {
-    directory: string;
+    directory?: string;
     workspaceID?: string;
-    project: { id: string; directory: string; canonical: string };
+    project?: { id: string; directory?: string; canonical?: string };
   };
   agent: {
     transform(cb: (draft: V2AgentDraft) => void): Promise<V2Registration>;
@@ -280,7 +359,7 @@ export interface V2Context {
     list(): Promise<unknown>;
   };
   tool: {
-    list?(): Promise<readonly { id: string }[]>;
+    list?(): Promise<readonly ({ id: string } & Partial<V2ToolActionInfo>)[]>;
     transform(cb: (draft: V2ToolDraft) => void): Promise<V2Registration>;
     hook(
       name: 'execute.before' | 'execute.after',
@@ -290,30 +369,6 @@ export interface V2Context {
   command: {
     transform(cb: (draft: V2CommandDraft) => void): Promise<V2Registration>;
     list(): Promise<unknown>;
-  };
-  readonly model: {
-    readonly list: (input?: unknown) => Promise<unknown>;
-    readonly transform?: (
-      cb: (draft: unknown) => void,
-    ) => Promise<V2Registration>;
-  };
-  readonly provider?: {
-    readonly transform?: (
-      cb: (draft: unknown) => void,
-    ) => Promise<V2Registration>;
-  };
-  skill?: {
-    list?: () => Promise<unknown>;
-    transform(
-      cb: (draft: {
-        add(skill: unknown): void;
-        update(
-          id: string,
-          update: (skill: Record<string, unknown>) => void,
-        ): void;
-        remove(id: string): void;
-      }) => void,
-    ): Promise<V2Registration>;
   };
   session: {
     hook(
@@ -366,6 +421,7 @@ export interface V2Context {
       parentID?: string | null;
       archived?: boolean;
       search?: string;
+      order?: 'asc' | 'desc';
       limit?: number;
       cursor?: string;
     }): Promise<unknown>;
@@ -398,7 +454,9 @@ export interface V2Context {
       sessionID: string;
       id?: string;
       text: string;
-      files?: Array<{ uri: string; name?: string }>;
+      files?: ReadonlyArray<{ uri: string; name?: string }>;
+      agents?: readonly unknown[];
+      skills?: readonly unknown[];
       metadata?: Record<string, unknown>;
       delivery?: 'steer' | 'queue';
       resume?: boolean;
@@ -406,15 +464,18 @@ export interface V2Context {
     /** v2 session.synthetic — like prompt but not persisted as user
      * input. `delivery` routes the inbox entry ("steer" | "queue");
      * `resume: false` admits the input WITHOUT waking the session. */
-    synthetic(input: {
-      sessionID: string;
-      id?: string;
-      text: string;
-      description?: string;
-      metadata?: Record<string, boolean | string>;
-      delivery?: 'steer' | 'queue';
-      resume?: boolean;
-    }): Promise<unknown>;
+    synthetic(
+      input: {
+        sessionID: string;
+        id?: string;
+        text: string;
+        description?: string;
+        metadata?: Record<string, boolean | string>;
+        delivery?: 'steer' | 'queue';
+        resume?: boolean;
+      },
+      options?: { signal?: AbortSignal },
+    ): Promise<unknown>;
     /** v2 session.switchAgent ({sessionID, agent}). */
     switchAgent?(input: Record<string, unknown>): Promise<unknown>;
   };
@@ -429,6 +490,10 @@ export interface V2Context {
     ): AsyncIterable<Record<string, unknown>>;
   };
   permission?: {
+    hook?(
+      name: 'evaluate',
+      cb: (event: V2PermissionEvaluationEvent) => void | Promise<void>,
+    ): Promise<V2Registration>;
     list?(input: {
       sessionID: string;
     }): Promise<readonly V2PermissionRequest[]>;

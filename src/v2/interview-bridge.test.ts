@@ -1,18 +1,40 @@
 import { describe, expect, mock, spyOn, test } from 'bun:test';
+import { mkdirSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import * as interviewManagerFactories from '../interview/manager';
 import { bindFreePort } from '../interview/test-port';
+import { scratchFixtureTest } from '../scratch-fixture-test';
+import { withTmpDir } from '../test-utils';
 import { isInternalAdmission } from './internal-admissions';
-import { createV2InterviewBridge, markerText } from './interview-bridge';
+import {
+  createV2InterviewBridge as createV2InterviewBridgeImpl,
+  markerText,
+} from './interview-bridge';
+
+let fixtureRoot: string;
+let nextProject = 0;
+const bridges = new Set<ReturnType<typeof createV2InterviewBridgeImpl>>();
+
+function createV2InterviewBridge(
+  ...args: Parameters<typeof createV2InterviewBridgeImpl>
+): ReturnType<typeof createV2InterviewBridgeImpl> {
+  const bridge = createV2InterviewBridgeImpl(...args);
+  bridges.add(bridge);
+  return bridge;
+}
 
 function createContext(overrides?: {
+  directory?: string;
   synthetic?: (input: Record<string, unknown>) => Promise<unknown>;
   update?: (input: Record<string, unknown>) => Promise<unknown>;
   prompt?: (input: Record<string, unknown>) => Promise<unknown>;
 }): any {
+  const directory =
+    overrides?.directory ?? path.join(fixtureRoot, `project-${++nextProject}`);
+  if (!overrides?.directory) mkdirSync(directory);
   return {
+    location: { directory },
     session: {
       hook: mock(async () => ({ dispose() {} })),
       synthetic: overrides?.synthetic,
@@ -49,6 +71,24 @@ describe('markerText', () => {
 });
 
 describe('v2 interview bridge', () => {
+  const test = scratchFixtureTest(
+    'v2-interview-bridge-',
+    (root) => {
+      fixtureRoot = root;
+      nextProject = 0;
+    },
+    async () => {
+      try {
+        const results = await Promise.allSettled(
+          [...bridges].map((bridge) => bridge.dispose()),
+        );
+        const failure = results.find((result) => result.status === 'rejected');
+        if (failure?.status === 'rejected') throw failure.reason;
+      } finally {
+        bridges.clear();
+      }
+    },
+  );
   test('replays a command across retries and tool steps without repeating its handler', async () => {
     const bridge = createV2InterviewBridge(createContext());
     const handler = mock(async (_input: any, output: any) => {
@@ -116,7 +156,7 @@ describe('v2 interview bridge', () => {
       throw new Error('synthetic rejected');
     });
     const bridge = createV2InterviewBridge(createContext({ synthetic }), {
-      outputFolder: `.tmp-v2-prompt-error-${Date.now()}`,
+      outputFolder: 'prompt-error-specs',
     } as never);
 
     await expect(
@@ -126,15 +166,13 @@ describe('v2 interview bridge', () => {
   });
 
   test('registers an add-only marker command and rewrites only the tail', async () => {
-    const directory = `.tmp-v2-interview-${Date.now()}`;
+    const directory = 'interview-specs';
     const synthetic = mock(async () => ({}));
     const update = mock(async () => ({}));
-    const bridge = createV2InterviewBridge(
-      createContext({ synthetic, update }),
-      {
-        outputFolder: directory,
-      } as never,
-    );
+    const context = createContext({ synthetic, update });
+    const bridge = createV2InterviewBridge(context, {
+      outputFolder: directory,
+    } as never);
     const added: Array<{ name: string; description?: string }> = [];
     bridge.registerCommand({
       add: (def) =>
@@ -194,15 +232,22 @@ describe('v2 interview bridge', () => {
       title: 'Interview: build a notes app',
     });
 
+    const localOutputDirectory = path.join(
+      context.location.directory,
+      '.local',
+      '.slim',
+      directory,
+    );
+    const localFiles = await fs
+      .readdir(localOutputDirectory)
+      .catch((): string[] => []);
     bridge.dispose();
-    await fs.rm(`${process.cwd()}/${directory}`, {
-      recursive: true,
-      force: true,
-    });
+    expect(localFiles).toHaveLength(1);
+    expect(localFiles[0]).toMatch(/^build-a-notes-app-[0-9a-f-]+\.md$/);
   });
 
   test('does not intercept markers when the command is disabled', async () => {
-    const directory = `.tmp-v2-interview-disabled-${Date.now()}`;
+    const directory = 'interview-disabled-specs';
     const synthetic = mock(async () => ({}));
     const update = mock(async () => ({}));
     const bridge = createV2InterviewBridge(
@@ -234,26 +279,21 @@ describe('v2 interview bridge', () => {
     expect(synthetic).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
     bridge.dispose();
-    await fs.rm(`${process.cwd()}/${directory}`, {
-      recursive: true,
-      force: true,
-    });
   });
 
   test('uses the v2 project directory for interview files', async () => {
-    const projectDir = await fs.mkdtemp(
-      path.join(tmpdir(), 'v2-interview-project-'),
-    );
-    try {
+    await withTmpDir('v2-interview-disabled-spec-', async (projectDir) => {
       const outputFolder = 'specs';
-      await fs.mkdir(path.join(projectDir, outputFolder));
+      await fs.mkdir(path.join(projectDir, '.local', '.slim', outputFolder), {
+        recursive: true,
+      });
       await fs.writeFile(
-        path.join(projectDir, outputFolder, 'feature.md'),
+        path.join(projectDir, '.local', '.slim', outputFolder, 'feature.md'),
         '# Feature\n\n## Summary\nA feature',
       );
 
       const bridge = createV2InterviewBridge(
-        { ...createContext(), location: { directory: projectDir } },
+        createContext({ directory: projectDir }),
         { outputFolder } as never,
       );
       try {
@@ -263,13 +303,11 @@ describe('v2 interview bridge', () => {
       } finally {
         bridge.dispose();
       }
-    } finally {
-      await fs.rm(projectDir, { recursive: true, force: true });
-    }
+    });
   });
 
   test('intercepts markers when the command is enabled', async () => {
-    const directory = `.tmp-v2-interview-enabled-${Date.now()}`;
+    const directory = 'interview-enabled-specs';
     const synthetic = mock(async () => ({}));
     const update = mock(async () => ({}));
     const bridge = createV2InterviewBridge(
@@ -305,10 +343,6 @@ describe('v2 interview bridge', () => {
       synthetic: true,
     });
     bridge.dispose();
-    await fs.rm(`${process.cwd()}/${directory}`, {
-      recursive: true,
-      force: true,
-    });
   });
 
   test('registerCommand is a no-op when the draft has no add', () => {
@@ -357,7 +391,7 @@ describe('v2 interview bridge', () => {
   test('embedded interview markers are not dispatched (whole-text anchor)', async () => {
     const synthetic = mock(async () => ({}));
     const bridge = createV2InterviewBridge(createContext({ synthetic }), {
-      outputFolder: `.tmp-v2-embedded-${Date.now()}`,
+      outputFolder: 'embedded-specs',
     } as never);
     const trailing = {
       id: 't',
@@ -423,6 +457,45 @@ describe('v2 interview bridge', () => {
     expect(isInternalAdmission('ses_c', 'msg_interview')).toBe(true);
     bridge.dispose();
   });
+
+  test.each([
+    { providerID: 'openai', id: 'gpt-6-luna' },
+    { providerID: 'ollama', id: 'qwen:latest' },
+  ])(
+    'native interview follow-ups retain the host-selected %j',
+    async (model) => {
+      const current = { ...model };
+      const seen: Array<typeof current> = [];
+      const get = mock(async () => ({ model: current }));
+      const switchModel = mock(async () => {
+        throw new Error('Only OpenCode can select the continuation model');
+      });
+      const synthetic = mock(async (_input: Record<string, unknown>) => {
+        seen.push({ ...current });
+        return {};
+      });
+      const bridge = createV2InterviewBridge({
+        session: { get, synthetic, switchModel },
+      } as never);
+
+      await bridge.runtime.continue('ses_native_model', 'Ask more questions.');
+      expect(synthetic.mock.calls).toEqual([
+        [
+          {
+            sessionID: 'ses_native_model',
+            metadata: { 'oh-my-opencode-slim.internalInitiator': true },
+            text: 'Ask more questions.',
+            description: 'Interview update',
+            resume: true,
+          },
+        ],
+      ]);
+      expect(get).not.toHaveBeenCalled();
+      expect(switchModel).not.toHaveBeenCalled();
+      expect(seen).toEqual([model]);
+      await bridge.dispose();
+    },
+  );
 
   test('runtime methods probe the v2 session domain with flat inputs', async () => {
     const calls: Array<{ method: string; input: Record<string, unknown> }> = [];
@@ -490,7 +563,7 @@ describe('v2 interview bridge', () => {
   });
 
   test('snapshots transcript before downstream part injection', async () => {
-    const directory = `.tmp-v2-interview-snap-${Date.now()}`;
+    const directory = 'interview-snap-specs';
     const bridge = createV2InterviewBridge(createContext(), {
       outputFolder: directory,
     } as never);
@@ -525,14 +598,10 @@ describe('v2 interview bridge', () => {
       ),
     ).toBe(false);
     bridge.dispose();
-    await fs.rm(`${process.cwd()}/${directory}`, {
-      recursive: true,
-      force: true,
-    });
   });
 
   test('maps v2 session.execution lifecycle into a turn notice', async () => {
-    const directory = `.tmp-v2-interview-exec-${Date.now()}`;
+    const directory = 'interview-exec-specs';
     const synthetic = mock(async () => ({}));
     const bridge = createV2InterviewBridge(createContext({ synthetic }), {
       outputFolder: directory,
@@ -586,14 +655,10 @@ describe('v2 interview bridge', () => {
     const notices = calls.map((call) => String(call[0]?.text ?? ''));
     expect(notices.some((text) => text.includes('⎔ Spec updated'))).toBe(true);
     bridge.dispose();
-    await fs.rm(`${process.cwd()}/${directory}`, {
-      recursive: true,
-      force: true,
-    });
   });
 
   test('projects text events and removes a deleted session', async () => {
-    const directory = `.tmp-v2-interview-text-${Date.now()}`;
+    const directory = 'interview-text-specs';
     const bridge = createV2InterviewBridge(createContext(), {
       outputFolder: directory,
     } as never);
@@ -657,16 +722,12 @@ describe('v2 interview bridge', () => {
     });
     expect(bridge.getTranscript('ses_text')).toEqual([]);
     bridge.dispose();
-    await fs.rm(`${process.cwd()}/${directory}`, {
-      recursive: true,
-      force: true,
-    });
   });
 
   test('resolves sessionID from live `data`-keyed events (text + deletion)', async () => {
     // Live v2 hosts key the event payload under `data`; reading only
     // `event.properties` left handleEvent dead on live v2 for ALL events.
-    const directory = `.tmp-v2-interview-live-${Date.now()}`;
+    const directory = 'interview-live-specs';
     const bridge = createV2InterviewBridge(createContext(), {
       outputFolder: directory,
     } as never);
@@ -703,10 +764,6 @@ describe('v2 interview bridge', () => {
     });
     expect(bridge.getTranscript('ses_live')).toEqual([]);
     bridge.dispose();
-    await fs.rm(`${process.cwd()}/${directory}`, {
-      recursive: true,
-      force: true,
-    });
   });
 
   test('ignores text streams for sessions that are not interviews', async () => {
@@ -739,7 +796,7 @@ describe('v2 interview bridge', () => {
   });
 
   test('shares one configured dashboard across multiple v2 sessions', async () => {
-    const directory = `.tmp-v2-dashboard-${Date.now()}`;
+    const directory = 'dashboard-specs';
     const { port, server } = await bindFreePort();
     const config = {
       outputFolder: directory,
@@ -753,7 +810,10 @@ describe('v2 interview bridge', () => {
       config,
       { server },
     );
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await bridge1.handleEvent({
+      type: 'session.status',
+      properties: { sessionID: 'v2-session-1', status: { type: 'idle' } },
+    });
     const bridge2 = createV2InterviewBridge(
       createContext({ synthetic: synthetic2 }),
       config,
@@ -811,10 +871,6 @@ describe('v2 interview bridge', () => {
         server.closeAllConnections();
         server.close();
       }
-      await fs.rm(`${process.cwd()}/${directory}`, {
-        recursive: true,
-        force: true,
-      });
     }
   });
 
@@ -857,7 +913,7 @@ describe('v2 interview bridge', () => {
   });
 
   test('owned lifecycle events still reach the service and post one notice', async () => {
-    const directory = `.tmp-v2-interview-owned-${Date.now()}`;
+    const directory = 'interview-owned-specs';
     const synthetic = mock(async () => ({}));
     const bridge = createV2InterviewBridge(createContext({ synthetic }), {
       outputFolder: directory,
@@ -915,10 +971,6 @@ describe('v2 interview bridge', () => {
       ).toHaveLength(1);
     } finally {
       await bridge.dispose();
-      await fs.rm(`${process.cwd()}/${directory}`, {
-        recursive: true,
-        force: true,
-      });
     }
   });
 
@@ -941,7 +993,7 @@ describe('v2 interview bridge', () => {
   });
 
   test('a pre-marker execution event still seeds the command turn busy state', async () => {
-    const directory = `.tmp-v2-interview-preturn-${Date.now()}`;
+    const directory = 'interview-preturn-specs';
     const synthetic = mock(async () => ({}));
     const bridge = createV2InterviewBridge(createContext({ synthetic }), {
       outputFolder: directory,
@@ -998,10 +1050,6 @@ describe('v2 interview bridge', () => {
       ).toHaveLength(1);
     } finally {
       await bridge.dispose();
-      await fs.rm(`${process.cwd()}/${directory}`, {
-        recursive: true,
-        force: true,
-      });
     }
   });
 
