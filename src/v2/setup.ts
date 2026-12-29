@@ -118,6 +118,7 @@ import {
   type V2Admission,
 } from './internal-admissions';
 import type { V2InterviewBridge } from './interview-bridge';
+import { createModelListSnapshot } from './model-list-shim';
 import { createPresetCommand, PRESET_COMMAND_NAME } from './preset-command';
 import { registerSessionPresetRpc } from './preset-rpc';
 import {
@@ -1905,6 +1906,7 @@ export function createV2Setup(): (ctx: V2Context) => Promise<V2Cleanup> {
       typeof buildPluginInput
     >['experimental_v2']['switchModel'];
     let registryBridge: RegistryFactoryBridge | undefined;
+    const modelListSnapshot = createModelListSnapshot();
 
     const boundedPermissionStop = (
       stop: () => Promise<void> | void,
@@ -1927,7 +1929,7 @@ export function createV2Setup(): (ctx: V2Context) => Promise<V2Cleanup> {
     try {
       log('[v2] importing v1 factory...');
       const pluginInput = {
-        ...buildPluginInput(ctx, defaultAgent),
+        ...buildPluginInput(ctx, defaultAgent, modelListSnapshot),
         pluginConfigSnapshot: startupConfigSnapshot,
       };
       switchModel = pluginInput.experimental_v2.switchModel;
@@ -1967,6 +1969,13 @@ export function createV2Setup(): (ctx: V2Context) => Promise<V2Cleanup> {
     // own semantics.
     try {
       const pluginConfig = startupConfigSnapshot.config;
+      if (typeof ctx.model?.transform === 'function') {
+        const reg = await ctx.model.transform(modelListSnapshot.capture);
+        disposers.push(() => reg.dispose());
+      } else if (typeof ctx.provider?.transform === 'function') {
+        const reg = await ctx.provider.transform(modelListSnapshot.capture);
+        disposers.push(() => reg.dispose());
+      }
       const interviewConfig = InterviewConfigSchema.parse(
         pluginConfig.interview ?? {},
       );

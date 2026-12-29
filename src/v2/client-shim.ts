@@ -16,6 +16,12 @@ import {
 import { log } from '../utils/logger';
 import { withTimeout } from '../utils/session';
 import { admitInternalSynthetic } from './internal-admissions';
+import {
+  createLiveModelListShim,
+  createModelListShim,
+  createModelListSnapshot,
+  type V2ModelListSnapshot,
+} from './model-list-shim';
 import type { V2Context } from './types';
 
 /** v2 model reference translated from a v1 prompt body. */
@@ -364,10 +370,21 @@ export function createSessionListShim(
 export function buildPluginInput(
   ctx: V2Context,
   resolveDefaultAgent?: ExperimentalV2['resolveDefaultAgent'],
+  modelSnapshot?: V2ModelListSnapshot,
 ): Record<string, unknown> & { experimental_v2: ExperimentalV2 } {
   const s = ctx.session;
   const permission = ctx.permission;
+  const modelDomain = ctx.model;
+  const listModels = modelDomain?.list
+    ? createLiveModelListShim(
+        modelDomain.list.bind(modelDomain),
+        modelSnapshot ?? createModelListSnapshot(),
+      )
+    : modelSnapshot
+      ? createModelListShim(modelSnapshot)
+      : undefined;
   const client = {
+    ...(listModels ? { model: { list: listModels } } : {}),
     session: {
       get: async (
         args: Record<string, unknown> & { signal?: AbortSignal },

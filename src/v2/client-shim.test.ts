@@ -1,9 +1,8 @@
 import { describe, expect, spyOn, test } from 'bun:test';
-import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isUserMessageWithParts } from '../hooks/types';
+import { withTmpDir } from '../test-utils';
 import { readUntrackedEvidence } from '../tools/untracked-task-observation';
 import { createInternalAgentTextPart } from '../utils/internal-initiator';
 import { buildPluginInput } from './client-shim';
@@ -52,6 +51,50 @@ function makeCtxWithPermission(options: {
     permission: options.permission,
   } as never;
 }
+
+describe('v2 client shim model discovery', () => {
+  test('keeps native selectable aliases distinct from their shared API ID', async () => {
+    const shared = { providerID: 'router', modelID: 'vendor-api' };
+    const nativeCatalog = [
+      { ...shared, id: 'alias' },
+      { ...shared, id: 'router/alias:free', limit: { context: 65536 } },
+      { ...shared, id: 'disabled', enabled: false },
+    ];
+    const modelDomain = { list: async () => ({ data: nativeCatalog }) };
+    const { client, experimental_v2 } = buildPluginInput({
+      ...makeCtx(),
+      model: modelDomain,
+    });
+    const list = (client as { model: { list(): Promise<unknown> } }).model.list;
+    expect(experimental_v2.modelDomain).toBe(modelDomain);
+    expect(await list()).toEqual({
+      data: [
+        { provider: 'router', id: 'alias' },
+        {
+          provider: 'router',
+          id: 'router/alias:free',
+          limit: { context: 65536 },
+        },
+      ],
+    });
+  });
+
+  test.each([
+    [{ data: [] }, { data: [] }],
+    [{ data: 'malformed' }, undefined],
+  ])(
+    'distinguishes authoritative empty catalogs from unavailable data (%j)',
+    async (response, expected) => {
+      const { client } = buildPluginInput({
+        ...makeCtx(),
+        model: { list: async () => response },
+      });
+      const list = (client as { model: { list(): Promise<unknown> } }).model
+        .list;
+      expect(await list()).toEqual(expected);
+    },
+  );
+});
 
 describe('v2 client shim delegation', () => {
   test('delegates switchModel with the selected variant', async () => {
@@ -1553,73 +1596,71 @@ describe('v2 client shim degradation notices (one-time per process)', () => {
     // reconciliation disable-notice test). The subprocess also gives the
     // shim's module-level one-time guards a fresh process — exactly the
     // "per plugin process" contract under test.
-    const logDir = await fs.mkdtemp(
-      path.join(os.tmpdir(), 'omos-client-shim-log-'),
-    );
-    const workerSource = `
-      const { buildPluginInput } = await import(
-        process.env.SHIM_MODULE_URL
-      );
-      const { initLogger, flushLoggerForTesting } = await import(
-        process.env.LOGGER_MODULE_URL
-      );
-      const { readdirSync, readFileSync } = await import('node:fs');
-      initLogger();
-      const input = buildPluginInput({ session: {} });
-      const session = input.client.session;
-      for (let index = 0; index < 3; index += 1) {
-        await session.list({ query: {} });
-      }
-      await flushLoggerForTesting();
-      const contents = readFileSync(
-        process.env.OPENCODE_LOG_DIR +
-          '/' +
-          readdirSync(process.env.OPENCODE_LOG_DIR).find(
-            (entry) =>
-              entry.startsWith('oh-my-opencode-slim.') &&
-              entry.endsWith('-' + process.pid + '.log'),
+    await withTmpDir('client-shim-log-', async (logDir) => {
+      const workerSource = `
+        const { buildPluginInput } = await import(
+          process.env.SHIM_MODULE_URL
+        );
+        const { initLogger, flushLoggerForTesting } = await import(
+          process.env.LOGGER_MODULE_URL
+        );
+        const { readdirSync, readFileSync } = await import('node:fs');
+        initLogger();
+        const input = buildPluginInput({ session: {} });
+        const session = input.client.session;
+        for (let index = 0; index < 3; index += 1) {
+          await session.list({ query: {} });
+        }
+        await flushLoggerForTesting();
+        const contents = readFileSync(
+          process.env.OPENCODE_LOG_DIR +
+            '/' +
+            readdirSync(process.env.OPENCODE_LOG_DIR).find(
+              (entry) =>
+                entry.startsWith('oh-my-opencode-slim.') &&
+                entry.endsWith('-' + process.pid + '.log'),
+            ),
+          'utf8',
+        );
+        const lines = contents.split('\\n');
+        console.log(
+          JSON.stringify({
+            listWarnings: lines.filter((line) =>
+              line.includes('session.list unavailable'),
+            ).length,
+          }),
+        );
+      `;
+      const proc = Bun.spawn([process.execPath, '-e', workerSource], {
+        cwd: import.meta.dir,
+        env: {
+          ...process.env,
+          OPENCODE_LOG_DIR: logDir,
+          SHIM_MODULE_URL: pathToFileURL(
+            path.join(import.meta.dir, 'client-shim.ts'),
+          ).href,
+          LOGGER_MODULE_URL: pathToFileURL(
+            path.join(import.meta.dir, '../utils/logger.ts'),
+          ).href,
+          LOG_FILE_PATH: path.join(
+            logDir,
+            'oh-my-opencode-slim.client-shim-degradation.log',
           ),
-        'utf8',
-      );
-      const lines = contents.split('\\n');
-      console.log(
-        JSON.stringify({
-          listWarnings: lines.filter((line) =>
-            line.includes('session.list unavailable'),
-          ).length,
-        }),
-      );
-    `;
-    const proc = Bun.spawn([process.execPath, '-e', workerSource], {
-      cwd: import.meta.dir,
-      env: {
-        ...process.env,
-        OPENCODE_LOG_DIR: logDir,
-        SHIM_MODULE_URL: pathToFileURL(
-          path.join(import.meta.dir, 'client-shim.ts'),
-        ).href,
-        LOGGER_MODULE_URL: pathToFileURL(
-          path.join(import.meta.dir, '../utils/logger.ts'),
-        ).href,
-        LOG_FILE_PATH: path.join(
-          logDir,
-          'oh-my-opencode-slim.client-shim-degradation.log',
-        ),
-      },
-      stdout: 'pipe',
-      stderr: 'pipe',
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (exitCode !== 0) {
+        console.error(stderr);
+        expect(exitCode).toBe(0);
+      }
+      expect(JSON.parse(stdout.trim()).listWarnings).toBe(1);
     });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    await fs.rm(logDir, { recursive: true, force: true });
-    if (exitCode !== 0) {
-      console.error(stderr);
-      expect(exitCode).toBe(0);
-    }
-    expect(JSON.parse(stdout.trim()).listWarnings).toBe(1);
   });
 });
 

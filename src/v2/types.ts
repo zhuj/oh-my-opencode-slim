@@ -293,6 +293,14 @@ export interface V2Context {
   };
   readonly model: {
     readonly list: (input?: unknown) => Promise<unknown>;
+    readonly transform?: (
+      cb: (draft: unknown) => void,
+    ) => Promise<V2Registration>;
+  };
+  readonly provider?: {
+    readonly transform?: (
+      cb: (draft: unknown) => void,
+    ) => Promise<V2Registration>;
   };
   skill?: {
     list?: () => Promise<unknown>;

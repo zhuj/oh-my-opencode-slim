@@ -30,6 +30,7 @@
 import type { AgentOverrideConfig, Preset, PresetDefinition } from '../config';
 import { resolvePreset } from '../config';
 import { loadPluginConfig } from '../config/loader';
+import { firstModelId } from '../config/model-sentinel';
 import {
   applyInheritModelChoice,
   applyModelChoice,
@@ -1274,8 +1275,7 @@ function inheritedModelRef(
   agentName: string,
 ): string {
   const model = ownPresetValue(resolveBaseAgents(run, base), agentName)?.model;
-  const first = Array.isArray(model) ? model[0] : model;
-  return typeof first === 'string' ? first : (first?.id ?? '');
+  return firstModelId(model) ?? '';
 }
 
 async function pickModel(
