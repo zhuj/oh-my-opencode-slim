@@ -27,6 +27,7 @@ import type {
 } from './config';
 import { normalizePreset, resolvePreset } from './config';
 import { ALL_AGENT_NAMES } from './config/constants';
+import { firstModelId, usesSelectedModel } from './config/model-sentinel';
 
 // --- action sentinels (embedded in select option values) ---
 
@@ -156,11 +157,11 @@ export function ownPresetValue<T>(
 /** Format one override for list descriptions (shared by both editors). */
 export function describeOverride(override: AgentOverrideConfig): string {
   const bits: string[] = [];
-  if (typeof override.model === 'string') {
-    bits.push(override.model);
-  } else if (Array.isArray(override.model) && override.model.length > 0) {
-    const first = override.model[0];
-    bits.push(typeof first === 'string' ? first : first.id);
+  if (usesSelectedModel(override.model)) {
+    bits.push('dynamic: selected model');
+  } else {
+    const model = firstModelId(override.model);
+    if (model !== undefined) bits.push(model);
   }
   if (typeof override.inheritModelFrom === 'string') {
     bits.push(`inherit=${override.inheritModelFrom}`);

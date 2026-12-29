@@ -25,7 +25,13 @@ export function deepMerge<T extends Record<string, unknown>>(
     const overrideVal = override[key];
 
     if (isRecord(baseVal) && isRecord(overrideVal)) {
-      defineOwn(result, key as string, deepMerge(baseVal, overrideVal));
+      defineOwn(
+        result,
+        key as string,
+        key === 'permission'
+          ? mergePermission(baseVal, overrideVal)
+          : deepMerge(baseVal, overrideVal),
+      );
     } else {
       defineOwn(result, key as string, overrideVal);
     }
@@ -36,6 +42,68 @@ export function deepMerge<T extends Record<string, unknown>>(
     }
   }
   return result;
+}
+
+/** A later wildcard can tighten earlier rules, but does not drop an
+ * unmentioned earlier restriction. Explicit keys retain authored order. */
+const STRICTNESS: Readonly<Record<string, number>> = {
+  allow: 0,
+  ask: 1,
+  deny: 2,
+};
+const ACTION_BY_STRICTNESS = ['allow', 'ask', 'deny'];
+
+function mergePermission(
+  base: Record<string, unknown>,
+  override: Record<string, unknown>,
+): Record<string, unknown> {
+  const wildcard = ownValue(override, '*');
+  const hasWildcard =
+    typeof wildcard === 'string' && Object.hasOwn(STRICTNESS, wildcard);
+  const threshold = STRICTNESS[hasWildcard ? wildcard : 'deny'];
+  const before: Record<string, unknown> = {};
+  const after: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (Object.hasOwn(override, key)) continue;
+    const strict = key === '*' ? undefined : strictPart(value, threshold);
+    if (strict === undefined) defineOwn(before, key, value);
+    else defineOwn(after, key, hasWildcard ? strict : value);
+  }
+  for (const [key, overrideValue] of Object.entries(override)) {
+    const baseValue = ownValue(base, key);
+    defineOwn(
+      before,
+      key,
+      isRecord(baseValue) && isRecord(overrideValue)
+        ? mergePermission(baseValue, overrideValue)
+        : overrideValue,
+    );
+  }
+  for (const [key, value] of Object.entries(after))
+    defineOwn(before, key, value);
+  return before;
+}
+
+/** Raise weaker entries if a whole pattern map moves after the wildcard. */
+function strictPart(value: unknown, threshold: number): unknown {
+  const strictness = (action: unknown) =>
+    typeof action === 'string' ? (ownValue(STRICTNESS, action) ?? -1) : -1;
+  if (typeof value === 'string') {
+    return strictness(value) >= threshold ? value : undefined;
+  }
+  if (!isRecord(value)) return undefined;
+  const entries = Object.entries(value);
+  if (!entries.some(([, action]) => strictness(action) >= threshold))
+    return undefined;
+  const floor = ACTION_BY_STRICTNESS[threshold];
+  return Object.fromEntries(
+    entries.map(([pattern, action]) => [
+      pattern,
+      typeof action === 'string' && strictness(action) < threshold
+        ? floor
+        : action,
+    ]),
+  );
 }
 
 /**

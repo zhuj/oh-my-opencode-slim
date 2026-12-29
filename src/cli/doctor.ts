@@ -25,6 +25,10 @@ import {
   type PluginConfig,
   PluginConfigSchema,
 } from '../config/schema';
+import {
+  assertSkillPolicyConfig,
+  InvalidSkillPolicyError,
+} from '../utils/skill-policy-validation';
 
 export type DoctorArgs = {
   json?: boolean;
@@ -141,6 +145,7 @@ function checkConfigFile(
     const rawConfig = parseJsonConfigText(
       interpolateJsonEnvironmentVariables(stripComments(content)),
     );
+    assertSkillPolicyConfig(rawConfig, configPath);
     validateExplicitHostConfig(rawConfig);
     // Normalize disabled_* keys exactly like the loader does before schema
     // validation, so a string value (e.g. "explorer") is not diagnosed as a
@@ -228,7 +233,9 @@ function checkConfigFile(
         kind:
           err instanceof UnsupportedHostConfigError
             ? 'unsupported-host'
-            : 'read-error',
+            : err instanceof InvalidSkillPolicyError
+              ? 'invalid-schema'
+              : 'read-error',
         message: err instanceof Error ? err.message : String(err),
       },
     };

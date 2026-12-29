@@ -1,21 +1,32 @@
 import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { CouncilConfigSchema } from '../config';
+import { type AgentOverrideConfig, CouncilConfigSchema } from '../config';
+import { loadPluginConfigFromPath } from '../config/loader';
+import {
+  isolateFixtureSkillAncestors,
+  primeNativeSkillNames,
+} from '../config/project-skills-test-fixtures';
 import { RuntimeConfig } from '../config/runtime';
 import type { MarketplaceActivationStore } from '../marketplace/activation';
 import * as marketplaceImplementation from '../marketplace/registry-runtime';
 import { MarketplacePackageManifestSchema } from '../marketplace/schemas';
 import { MarketplaceStore } from '../marketplace/store';
+import { createTmpDir, removeTmpDir, withTmpDirSync } from '../test-utils';
 import {
   adaptPermissions,
   snapshotNativeAgentForRegistry,
 } from '../v2/adapters';
 import { compilePermissionPolicy } from '../v2/permissions';
 import type { V2PermissionRule } from '../v2/types';
+import { deniesChildResource, deniesWholeAction } from './child-resource-veto';
 import { createAgents, getAgentConfigsFromDefinitions } from './index';
+import { BASE_AGENT_PROMPT } from './prompt-layers';
 import { buildResolvedAgentRegistry } from './registry';
+import encodedPermissionGolden from './registry-permission-golden.json';
+
+isolateFixtureSkillAncestors();
 
 const DIR = 'runtime-test-final-agent-registry';
 
@@ -37,8 +48,105 @@ function build(
     hostSnapshot,
     definitions,
     ...options,
+    ...(options.marketplace && typeof options.marketplace === 'object'
+      ? {
+          marketplace: {
+            implementation: marketplaceImplementation,
+            ...options.marketplace,
+          },
+        }
+      : {}),
   } as Parameters<typeof buildResolvedAgentRegistry>[1]);
 }
+
+test('legacy primary scopes become native rules for canonical and visible delegates', () => {
+  const runtime = runtimeFor({
+    agents: {
+      coordinator: {
+        primary: true,
+        model: 'test/model',
+        displayName: 'Lead',
+        subagents: ['@Scout', 'explorer', 'observer', 'coordinator'],
+      },
+      explorer: { displayName: 'Scout' },
+    },
+  });
+  const registry = build(runtime, {});
+
+  const sdk = registry.getSdkAgentProjection();
+  expect(sdk.coordinator).toMatchObject({ mode: 'primary', hidden: true });
+  expect(sdk.Lead.mode).toBe('primary');
+  for (const agent of ['coordinator', 'Lead']) {
+    const decide = registry.nativePolicies[agent].decide;
+    expect(decide('subagent', 'explorer')).toBe('allow');
+    expect(decide('subagent', 'Scout')).toBe('allow');
+    expect(decide('subagent', 'fixer')).toBe('deny');
+    expect(decide('subagent', 'observer')).toBe('deny');
+    expect(decide('subagent', 'coordinator')).toBe('deny');
+  }
+});
+
+test('explicit native delegation permission supersedes a legacy scope', () => {
+  const runtime = runtimeFor({
+    agents: {
+      orchestrator: {
+        subagents: ['explorer'],
+        permission: { subagent: { '*': 'deny', fixer: 'allow' } },
+      },
+    },
+  });
+  const registry = build(runtime, {});
+  const policy = registry.nativePolicies.orchestrator;
+  expect(policy.decide('subagent', 'explorer')).toBe('deny');
+  expect(policy.decide('subagent', 'fixer')).toBe('allow');
+});
+
+test('R3: removal-only prototype-sensitive names stay denied in SDK, native, and child rules', () => {
+  const removed = ['constructor', 'toString', 'hasOwnProperty', '__proto__'];
+  const runtime = runtimeFor({
+    agents: {
+      oracle: { permission: { skill: 'allow' }, skills_remove: removed },
+    },
+  });
+  const registry = build(runtime, {});
+  const sdkPermissions = registry.getSdkAgentProjection().oracle.permission;
+  const sdkSkill = Object.entries(sdkPermissions ?? {}).find(
+    ([key]) => key === 'skill',
+  )?.[1];
+  if (
+    sdkSkill === null ||
+    typeof sdkSkill !== 'object' ||
+    Array.isArray(sdkSkill)
+  )
+    throw new Error('SDK projection is missing its skill map');
+  const sdk = compilePermissionPolicy({
+    baselineRules: [],
+    hostRules: adaptPermissions(sdkPermissions).filter(
+      (rule): rule is V2PermissionRule =>
+        rule.effect === 'allow' ||
+        rule.effect === 'ask' ||
+        rule.effect === 'deny',
+    ),
+  });
+  const native = registry.nativePolicies.oracle;
+  const child = compilePermissionPolicy({
+    baselineRules: [],
+    hostRules: registry.compileChildPermissions('oracle', native.rules),
+  });
+  for (const policy of [sdk, native, child]) {
+    for (const name of removed) {
+      expect(policy.decide('skill', name)).toBe('deny');
+    }
+  }
+  for (const name of removed) {
+    expect(Object.entries(sdkSkill).find(([key]) => key === name)?.[1]).toBe(
+      'deny',
+    );
+  }
+  expect(sdk.decide('skill', 'ordinary-skill')).toBe('allow');
+  expect(native.decide('skill', 'ordinary-skill')).toBe('allow');
+  expect(child.decide('skill', 'ordinary-skill')).toBe('allow');
+});
 
 function marketplacePackage(
   id: string,
@@ -107,7 +215,485 @@ function marketplaceOptions(
   };
 }
 
+test.each(['!123'])(
+  'R1 literal: SDK native child and alias retain %s',
+  (id) => {
+    const runtime = runtimeFor({
+      agents: {
+        'market-agent': {
+          displayName: 'LiteralVisible',
+          skills_include_local: true,
+        },
+      },
+    });
+    primeNativeSkillNames(runtime, ['!local', '!discovered']);
+    const registry = build(
+      runtime,
+      { mcp: { 'host-mcp': { type: 'local' } } },
+      {
+        marketplace: {
+          selectedPackageIds: ['team/literal'],
+          store: marketplaceStore({
+            'team/literal': marketplacePackage('team/literal', {
+              skills: [id],
+            }),
+          }),
+          pluginVersion: '3.2.0',
+          availableSkillNames: [id, '!local', '!discovered'],
+        },
+      },
+    );
+    for (const name of ['market-agent', 'LiteralVisible']) {
+      const native = registry.nativePolicies[name];
+      const sdk = compilePermissionPolicy({
+        baselineRules: [],
+        hostRules: adaptPermissions(
+          registry.getSdkAgentProjection()[name].permission,
+        ).filter(
+          (rule): rule is V2PermissionRule =>
+            rule.effect === 'allow' ||
+            rule.effect === 'ask' ||
+            rule.effect === 'deny',
+        ),
+      });
+      const child = compilePermissionPolicy({
+        baselineRules: [],
+        hostRules: registry.compileChildPermissions(name, native.rules),
+      });
+      for (const policy of [native, sdk, child]) {
+        for (const resource of [id, '!local', '!discovered'])
+          expect(policy.decide('skill', resource)).toBe('allow');
+        expect(policy.decide('skill', '123')).toBe('deny');
+        expect(policy.decide('skill', 'local')).toBe('deny');
+        expect(policy.decide('skill', 'outside')).toBe('deny');
+      }
+    }
+  },
+);
+
+test('R3: marketplace __proto__ exclusion survives SDK, native, alias, and child projections', () => {
+  const runtime = runtimeFor({
+    agents: {
+      'market-agent': {
+        displayName: 'ProtoVisible',
+        skills: ['*', '!__proto__'],
+      },
+    },
+  });
+  const registry = build(
+    runtime,
+    { mcp: { 'host-mcp': { type: 'local' } } },
+    {
+      marketplace: {
+        selectedPackageIds: ['team/proto'],
+        store: marketplaceStore({
+          'team/proto': marketplacePackage('team/proto', {
+            skills: ['__proto__', 'ordinary-skill'],
+          }),
+        }),
+        pluginVersion: '3.2.0',
+        availableSkillNames: ['__proto__', 'ordinary-skill'],
+      },
+    },
+  );
+  for (const name of ['market-agent', 'ProtoVisible']) {
+    const sdkPermissions = registry.getSdkAgentProjection()[name].permission;
+    const sdkSkill = Object.entries(sdkPermissions ?? {}).find(
+      ([key]) => key === 'skill',
+    )?.[1];
+    if (
+      sdkSkill === null ||
+      typeof sdkSkill !== 'object' ||
+      Array.isArray(sdkSkill)
+    )
+      throw new Error('SDK projection is missing its skill map');
+    expect(Object.hasOwn(sdkSkill, '__proto__')).toBe(true);
+    expect(
+      Object.entries(sdkSkill).find(([key]) => key === '__proto__')?.[1],
+    ).toBe('deny');
+    const sdk = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: adaptPermissions(sdkPermissions).filter(
+        (rule): rule is V2PermissionRule =>
+          rule.effect === 'allow' ||
+          rule.effect === 'ask' ||
+          rule.effect === 'deny',
+      ),
+    });
+    const native = registry.nativePolicies[name];
+    const child = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions(name, native.rules),
+    });
+    for (const policy of [native, sdk, child]) {
+      expect(policy.decide('skill', '__proto__')).toBe('deny');
+      expect(policy.decide('skill', 'ordinary-skill')).toBe('allow');
+    }
+  }
+});
+
+test('R3: disabled __proto__ survives SDK, native, aliases, and child rules', () => {
+  const runtime = runtimeFor({
+    disabled_skills: ['__proto__'],
+    agents: {
+      oracle: { displayName: 'DisabledProtoVisible', skills: ['*'] },
+    },
+  });
+  const registry = build(runtime, {});
+  for (const name of ['oracle', 'DisabledProtoVisible']) {
+    const sdkPermissions = registry.getSdkAgentProjection()[name].permission;
+    const sdkSkill = Object.entries(sdkPermissions ?? {}).find(
+      ([key]) => key === 'skill',
+    )?.[1];
+    if (
+      sdkSkill === null ||
+      typeof sdkSkill !== 'object' ||
+      Array.isArray(sdkSkill)
+    )
+      throw new Error('SDK projection is missing its skill map');
+    expect(Object.hasOwn(sdkSkill, '__proto__')).toBe(true);
+    expect(
+      Object.entries(sdkSkill).find(([key]) => key === '__proto__')?.[1],
+    ).toBe('deny');
+    const sdk = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: adaptPermissions(sdkPermissions).filter(
+        (rule): rule is V2PermissionRule =>
+          rule.effect === 'allow' ||
+          rule.effect === 'ask' ||
+          rule.effect === 'deny',
+      ),
+    });
+    const native = registry.nativePolicies[name];
+    const child = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions(name, native.rules),
+    });
+    for (const policy of [native, sdk, child]) {
+      expect(policy.decide('skill', '__proto__')).toBe('deny');
+      expect(policy.decide('skill', 'ordinary-skill')).toBe('allow');
+    }
+  }
+});
+
+describe('S2 admission versus authorization', () => {
+  function skillRegistry(
+    owner: AgentOverrideConfig,
+    hostRules: readonly V2PermissionRule[] = [],
+    hostAgents: Record<string, unknown> = {},
+  ) {
+    const runtime = runtimeFor({
+      agents: { 'market-agent': { displayName: 'MarketVisible', ...owner } },
+    });
+    primeNativeSkillNames(runtime, ['local-selected']);
+    return build(
+      runtime,
+      { mcp: { 'host-mcp': { type: 'local' } }, agent: hostAgents },
+      {
+        ...marketplaceOptions(
+          ['team/s2'],
+          marketplaceStore({
+            'team/s2': marketplacePackage('team/s2', {
+              skills: ['skill-a', 'review-a'],
+            }),
+          }),
+        ),
+        nativePermissionsByAgent: { 'market-agent': hostRules },
+      },
+    );
+  }
+
+  function expectDecisions(
+    registry: ReturnType<typeof skillRegistry>,
+    expected: Record<string, 'allow' | 'ask' | 'deny'>,
+    sdkExpected = expected,
+  ) {
+    for (const name of ['market-agent', 'MarketVisible']) {
+      const config = registry.getSdkAgentProjection()[name];
+      const sdk = compilePermissionPolicy({
+        baselineRules: [],
+        hostRules: adaptPermissions(config.permission),
+      });
+      const native = registry.nativePolicies[name];
+      const emitted = registry.compileChildPermissions(name, native.rules);
+      const child = compilePermissionPolicy({
+        baselineRules: [],
+        hostRules: emitted,
+      });
+      for (const [resource, effect] of Object.entries(expected)) {
+        expect(
+          `${name}/${resource}/native: ${native.decide('skill', resource)}`,
+        ).toBe(`${name}/${resource}/native: ${effect}`);
+        expect(
+          `${name}/${resource}/child: ${child.decide('skill', resource)}`,
+        ).toBe(`${name}/${resource}/child: ${effect}`);
+        expect(
+          `${name}/${resource}/sdk: ${sdk.decide('skill', resource)}`,
+        ).toBe(`${name}/${resource}/sdk: ${sdkExpected[resource]}`);
+      }
+    }
+  }
+
+  test('a broad host allow cannot admit an unselected skill', () => {
+    const registry = skillRegistry({ permission: { skill: 'ask' } }, [
+      { action: '*', resource: '*', effect: 'allow' },
+    ]);
+    expectDecisions(
+      registry,
+      { 'skill-a': 'allow', 'review-a': 'allow', unadmitted: 'deny' },
+      { 'skill-a': 'ask', 'review-a': 'ask', unadmitted: 'deny' },
+    );
+  });
+
+  test('host allow inside admission wins and a later host deny still wins', () => {
+    const registry = skillRegistry(
+      { permission: { skill: 'deny' }, skills_include_local: true },
+      [
+        { action: 'skill', resource: '*', effect: 'allow' },
+        { action: 'skill', resource: 'review-a', effect: 'deny' },
+      ],
+    );
+    expectDecisions(
+      registry,
+      {
+        'skill-a': 'allow',
+        'review-a': 'deny',
+        'local-selected': 'allow',
+        unadmitted: 'deny',
+      },
+      {
+        'skill-a': 'deny',
+        'review-a': 'deny',
+        'local-selected': 'deny',
+        unadmitted: 'deny',
+      },
+    );
+  });
+
+  test('local selected-but-ask remains admitted without exposing unknown names', () => {
+    const registry = skillRegistry({
+      permission: { skill: { '*': 'ask' } },
+      skills_include_local: true,
+    });
+    expectDecisions(registry, {
+      'skill-a': 'ask',
+      'review-a': 'ask',
+      'local-selected': 'ask',
+      unadmitted: 'deny',
+    });
+  });
+
+  test('an explicit empty base removes the package default admission', () => {
+    const registry = skillRegistry(
+      { permission: { skill: 'ask' }, skills: [] },
+      [{ action: '*', resource: '*', effect: 'allow' }],
+    );
+    expectDecisions(registry, {
+      'skill-a': 'deny',
+      'review-a': 'deny',
+      unadmitted: 'deny',
+    });
+  });
+
+  test('an empty base can select local names without auto-allowing them', () => {
+    const registry = skillRegistry({
+      skills: [],
+      skills_include_local: true,
+      permission: { skill: 'ask' },
+    });
+    expectDecisions(registry, {
+      'skill-a': 'deny',
+      'review-a': 'deny',
+      'local-selected': 'ask',
+      unadmitted: 'deny',
+    });
+  });
+
+  test('ordered host config rules preserve exceptions inside admission only', () => {
+    const registry = skillRegistry({ permission: { skill: 'ask' } }, [], {
+      'market-agent': {
+        permission: { skill: { '*': 'allow', 'review-a': 'deny' } },
+      },
+    });
+    expectDecisions(registry, {
+      'skill-a': 'allow',
+      'review-a': 'deny',
+      unadmitted: 'deny',
+    });
+  });
+
+  test('ask tokens select capabilities but remain consent-gated', () => {
+    const registry = skillRegistry({ skills: ['?skill-a'] });
+    expectDecisions(registry, {
+      'skill-a': 'ask',
+      'review-a': 'deny',
+      unadmitted: 'deny',
+    });
+  });
+
+  test('a deliberate wildcard remains open-ended with exclusions', () => {
+    const registry = skillRegistry({ skills: ['?*', '!blocked'] });
+    expectDecisions(registry, {
+      future: 'ask',
+      blocked: 'deny',
+      'skill-a': 'ask',
+    });
+  });
+});
+
 describe('finalized existing-agent registry', () => {
+  test.each(['ask', 'deny'] as const)(
+    'S2: marketplace defaults use the same bounded %s projection',
+    (effect) => {
+      const runtime = runtimeFor({
+        agents: {
+          'market-agent': {
+            displayName: 'MarketVisible',
+            permission: { skill: effect },
+            skills_include_local: true,
+          },
+        },
+      });
+      primeNativeSkillNames(runtime, ['review-a']);
+      const registry = build(
+        runtime,
+        { mcp: { 'host-mcp': { type: 'local' } } },
+        {
+          ...marketplaceOptions(
+            ['team/s2'],
+            marketplaceStore({
+              'team/s2': marketplacePackage('team/s2', {
+                skills: ['skill-a', 'review-a'],
+              }),
+            }),
+          ),
+        },
+      );
+      for (const name of ['market-agent', 'MarketVisible']) {
+        expect(registry.nativePolicies[name].decide('skill', 'skill-a')).toBe(
+          effect,
+        );
+        expect(registry.nativePolicies[name].decide('skill', 'review-a')).toBe(
+          effect,
+        );
+      }
+    },
+  );
+
+  test.each(['ask', 'deny'] as const)(
+    'S2: repeated marketplace defaults are deliberate but other defaults stay %s',
+    (effect) => {
+      const runtime = runtimeFor({
+        agents: {
+          'market-agent': {
+            displayName: 'MarketVisible',
+            permission: { skill: effect },
+            skills_add: ['skill-a'],
+            skills_include_local: true,
+          },
+        },
+      });
+      primeNativeSkillNames(runtime, ['local-selected']);
+      const registry = build(
+        runtime,
+        { mcp: { 'host-mcp': { type: 'local' } } },
+        {
+          ...marketplaceOptions(
+            ['team/s2'],
+            marketplaceStore({
+              'team/s2': marketplacePackage('team/s2', {
+                skills: ['skill-a', 'review-a'],
+              }),
+            }),
+          ),
+        },
+      );
+      for (const name of ['market-agent', 'MarketVisible']) {
+        expect(registry.nativePolicies[name].decide('skill', 'skill-a')).toBe(
+          'allow',
+        );
+        expect(registry.nativePolicies[name].decide('skill', 'review-a')).toBe(
+          effect,
+        );
+        expect(
+          registry.nativePolicies[name].decide('skill', 'local-selected'),
+        ).toBe(effect);
+        expect(
+          registry.nativePolicies[name].decide('skill', 'unadmitted'),
+        ).toBe('deny');
+        const config = registry.finalAgentConfig[name] as {
+          permission: Record<string, unknown>;
+        };
+        const sdk = compilePermissionPolicy({
+          baselineRules: [],
+          hostRules: adaptPermissions(config.permission),
+        });
+        expect(sdk.decide('skill', 'skill-a')).toBe('allow');
+        expect(sdk.decide('skill', 'review-a')).toBe(effect);
+        expect(sdk.decide('skill', 'local-selected')).toBe(effect);
+        expect(sdk.decide('skill', 'unadmitted')).toBe('deny');
+      }
+    },
+  );
+
+  test('S2: alias reconciliation preserves explicit authority and host narrowing', () => {
+    const runtime = runtimeFor({
+      agents: {
+        librarian: { permission: { skill: 'ask' }, skills_include_local: true },
+        explorer: { displayName: 'Scout', skills_add: ['deliberate'] },
+      },
+    });
+    primeNativeSkillNames(runtime, ['local']);
+    const registry = build(runtime, {});
+    for (const name of ['explorer', 'librarian', 'explore', 'Scout']) {
+      expect(registry.nativePolicies[name].decide('skill', 'local')).toBe(
+        'ask',
+      );
+      expect(registry.nativePolicies[name].decide('skill', 'deliberate')).toBe(
+        'allow',
+      );
+    }
+    const narrowed = build(runtime, {
+      agent: { explorer: { permission: { skill: 'deny' } } },
+    });
+    expect(narrowed.nativePolicies.explorer.decide('skill', 'deliberate')).toBe(
+      'deny',
+    );
+  });
+
+  test.each(['ask', 'deny'] as const)(
+    'S2: automatic skills retain scalar %s across canonical and visible native policies',
+    (effect) => {
+      const runtime = runtimeFor({
+        agents: {
+          oracle: {
+            displayName: 'Reviewer',
+            permission: { skill: effect },
+            skills_include_local: true,
+          },
+          specialist: {
+            model: 'provider/model',
+            permission: { skill: effect },
+            skills_include_local: true,
+          },
+        },
+      });
+      primeNativeSkillNames(runtime, ['discovered']);
+      const registry = build(runtime, {});
+      for (const name of ['oracle', 'Reviewer', 'specialist']) {
+        expect(
+          registry.nativePolicies[name].decide('skill', 'discovered'),
+        ).toBe(effect);
+        expect(
+          registry.nativePolicies[name].decide(
+            'skill',
+            'requesting-code-review',
+          ),
+        ).toBe(effect);
+      }
+    },
+  );
+
   test('owns host inputs and exposes isolated projections', () => {
     const runtime = runtimeFor({
       agents: { explorer: { model: 'plugin/model' } },
@@ -402,8 +988,7 @@ describe('finalized existing-agent registry', () => {
   });
 
   test('a Council prompt file keeps its custom report format', () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-council-'));
-    try {
+    withTmpDirSync((directory) => {
       const prompts = path.join(directory, '.opencode', 'oh-my-opencode-slim');
       fs.mkdirSync(prompts, { recursive: true });
       fs.writeFileSync(
@@ -420,7 +1005,9 @@ describe('finalized existing-agent registry', () => {
         { projectDirectory: directory },
       );
       const prompt = registry.finalAgentConfig.council?.prompt as string;
-      expect(prompt).toStartWith('Return one line: verdict and dissent.\n\n');
+      expect(prompt).toStartWith(
+        `${BASE_AGENT_PROMPT}\n\nReturn one line: verdict and dissent.\n\n`,
+      );
       expect(prompt).toContain('session checkpoint or compaction summary');
       for (const heading of [
         '## Council Response',
@@ -431,9 +1018,7 @@ describe('finalized existing-agent registry', () => {
       }
       expect(prompt.split('Exception:')).toHaveLength(2);
       expect(registry.getSdkAgentProjection().council?.prompt).toBe(prompt);
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true });
-    }
+    });
   });
 
   test('host native explore entry does not leak into plugin explorer (#1383)', () => {
@@ -1511,7 +2096,7 @@ describe('finalized existing-agent registry', () => {
   });
 
   test('write and apply_patch capabilities use the native edit permission', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-edit-'));
+    const root = createTmpDir();
     try {
       const store = new MarketplaceStore({
         rootDir: root,
@@ -1604,7 +2189,7 @@ describe('finalized existing-agent registry', () => {
         expect(widened.decide(action, '*')).toBe('deny');
       }
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      removeTmpDir(root);
     }
   });
 
@@ -2393,33 +2978,783 @@ describe('finalized existing-agent registry', () => {
   });
 });
 
+test.each([
+  [false, 'src/*'],
+  [false, '*'],
+  [true, 'src/*'],
+  [true, '*'],
+] as const)(
+  'native child rules retain narrow edit asks (public rule: %s, host deny: %s)',
+  (publicRule, deniedResource) => {
+    const edit = {
+      'src/private/*': 'deny' as const,
+      'src/*': 'allow' as const,
+      ...(publicRule ? { 'src/public/*': 'allow' as const } : {}),
+    };
+    const registry = build(
+      runtimeFor({ agents: { explorer: { permission: { edit } } } }),
+      {},
+    );
+    const hostRules: V2PermissionRule[] = [
+      ...registry.nativePolicies.explorer.rules,
+      { action: 'edit', resource: '*', effect: 'allow' },
+      { action: 'edit', resource: deniedResource, effect: 'deny' },
+      { action: 'edit', resource: 'src/private/*', effect: 'ask' },
+    ];
+    const childRules = registry.compileChildPermissions('explorer', hostRules);
+    const decoded: V2PermissionRule[] = JSON.parse(JSON.stringify(childRules));
+    for (const rules of [
+      childRules,
+      registry.compileChildPermissions('explorer', decoded),
+    ]) {
+      const policy = compilePermissionPolicy({
+        baselineRules: [],
+        hostRules: rules,
+      });
+      expect(policy.decide('edit', 'src/private/a')).toBe('ask');
+      expect(policy.decide('edit', 'src/private/a.ts')).toBe('ask');
+      expect(policy.decide('edit', 'src/public/a')).toBe('deny');
+      expect(policy.decide('edit', 'src/a.ts')).toBe('deny');
+    }
+  },
+);
+
+test('declared edit and delegation denies survive a trailing native global allow', () => {
+  const registry = build(
+    runtimeFor({
+      agents: {
+        explorer: {
+          displayName: 'Scout',
+          permission: {
+            edit: 'deny',
+            write: 'deny',
+            apply_patch: 'deny',
+            task: 'deny',
+          },
+        },
+      },
+    }),
+    {},
+  );
+  for (const agent of ['explorer', 'Scout', 'librarian']) {
+    const native = [
+      ...registry.nativePolicies[agent].rules,
+      { action: '*', resource: '*', effect: 'allow' as const },
+    ];
+    const before = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: native,
+    });
+    expect(before.decide('edit', 'src/index.ts')).toBe('allow');
+    const child = registry.compileChildPermissions(agent, native);
+    const policy = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: child,
+    });
+    for (const action of ['edit', 'write', 'apply_patch']) {
+      expect(policy.decide(action, 'src/index.ts')).toBe('deny');
+    }
+    expect(policy.decide('subagent', 'explorer')).toBe('deny');
+    expect(policy.decide('read', 'src/index.ts')).toBe('allow');
+    expect(registry.hasChildDenyCeiling(agent)).toBe(true);
+  }
+  expect(registry.hasChildDenyCeiling('unknown')).toBe(false);
+});
+
+test('factory nesting stance survives a native global allow without widening host asks', () => {
+  const registry = build(runtimeFor({ disabled_agents: [] }), {});
+  const hostRules: V2PermissionRule[] = [
+    { action: '*', resource: '*', effect: 'allow' },
+    { action: 'subagent', resource: 'observer', effect: 'ask' },
+  ];
+  for (const [agent, observer] of [
+    ['fixer', 'deny'],
+    ['oracle', 'ask'],
+  ] as const) {
+    const child = registry.compileChildPermissions(agent, hostRules);
+    const policy = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: child,
+    });
+    expect(policy.decide('subagent', 'explorer')).toBe('deny');
+    expect(policy.decide('subagent', 'observer')).toBe(observer);
+  }
+});
+
+test.each([
+  ['win32', 'allow'],
+  ['win32', 'ask'],
+  ['linux', 'allow'],
+  ['linux', 'ask'],
+] as const)(
+  'ordinary child action mask preserves mixed-case exceptions on %s (%s)',
+  (platform, exception) => {
+    const upper = 'FIXTURE_TOOLS_PROBE_TOOL';
+    const lower = 'fixture_tools_probe_tool';
+    const adjacent = 'FIXTURE_TOOLS_ADJACENT_TOOL';
+    const options = { hostSnapshot: {}, platform };
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            permission: {
+              [upper]: 'deny',
+              [lower]: exception,
+              [adjacent]: 'deny',
+            },
+          },
+        },
+      }),
+      options,
+    );
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions('explorer', 'deny-mask'),
+    });
+
+    for (const [action, denied] of [
+      [adjacent, true],
+      [adjacent.toLowerCase(), platform === 'win32'],
+      [lower, false],
+      [upper, platform === 'linux'],
+    ] as const) {
+      expect([
+        deniesWholeAction(mask, action, platform),
+        deniesChildResource(mask, action, 'Fixture/Path', { platform }),
+      ]).toEqual([denied, denied]);
+    }
+    expect(
+      registry.nativePolicies.explorer.rules.filter((rule) =>
+        [upper, lower, adjacent].includes(rule.action),
+      ),
+    ).toEqual([
+      { action: upper, resource: '*', effect: 'deny' },
+      { action: lower, resource: '*', effect: exception },
+      { action: adjacent, resource: '*', effect: 'deny' },
+    ]);
+  },
+);
+
+test.each([
+  ['win32', 'ask'],
+  ['win32', 'allow'],
+  ['linux', 'ask'],
+  ['linux', 'allow'],
+] as const)(
+  'ordinary Windows namespace mask preserves scoped %s %s exceptions',
+  (platform, exception) => {
+    const namespace = 'FIXTURE_TOOLS_*';
+    const probe = 'fixture_tools_probe_tool';
+    const later = 'FIXTURE_TOOLS_PROBE_TOOL';
+    const adjacent = 'ADJACENT_TOOL';
+    const revoked = 'fixture_tools_revoked_tool';
+    const laterRevocation = 'FIXTURE_TOOLS_REVOKED_TOOL';
+    const nativeDeny: V2PermissionRule = {
+      action: probe,
+      resource: 'Fixture/NativeDeny',
+      effect: 'deny',
+    };
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            permission: {
+              '*': 'deny',
+              [namespace]: 'deny',
+              [probe]: { 'Fixture/*': exception },
+              [later]: { 'Fixture/Blocked': 'deny' },
+              [revoked]: exception,
+              [laterRevocation]: 'deny',
+              [adjacent]: 'deny',
+            },
+          },
+        },
+      }),
+      {
+        hostSnapshot: {},
+        platform,
+        nativePermissionsByAgent: { explorer: [nativeDeny] },
+      },
+    );
+    expect(registry.hasChildDenyCeiling('explorer')).toBe(true);
+    const native = registry.nativePolicies.explorer;
+    const wildcardHost: V2PermissionRule[] = [
+      { action: '*', resource: '*', effect: 'allow' },
+    ];
+    const replayed = registry.compileChildPermissions('explorer', wildcardHost);
+    expect(
+      replayed.some((rule) => rule.action === probe && rule.effect === 'ask'),
+    ).toBe(false);
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions('explorer', 'deny-mask'),
+    });
+    const windows = platform === 'win32';
+    for (const [action, resource, whole, denied] of [
+      ['FIXTURE_TOOLS_SIBLING_TOOL', 'Fixture/Open', true, true],
+      ['fixture_tools_sibling_tool', 'Fixture/Open', windows, windows],
+      [probe, 'Fixture/Open', false, false],
+      [probe, 'Outside/Open', false, windows],
+      [probe, 'Fixture/Blocked', false, windows],
+      [revoked, 'Fixture/Open', windows, windows],
+      [adjacent, 'Fixture/Open', true, true],
+      ['UNDECLARED_TOOL', 'Fixture/Open', false, false],
+    ] as const) {
+      expect([
+        deniesWholeAction(mask, action, platform),
+        deniesChildResource(mask, action, resource, { platform }),
+      ]).toEqual([whole, denied]);
+    }
+    expect(
+      native.rules.filter((rule) =>
+        [namespace, probe, later, revoked, laterRevocation, adjacent].includes(
+          rule.action,
+        ),
+      ),
+    ).toEqual([
+      { action: namespace, resource: '*', effect: 'deny' },
+      { action: probe, resource: 'Fixture/*', effect: exception },
+      { action: later, resource: 'Fixture/Blocked', effect: 'deny' },
+      { action: revoked, resource: '*', effect: exception },
+      { action: laterRevocation, resource: '*', effect: 'deny' },
+      { action: adjacent, resource: '*', effect: 'deny' },
+      nativeDeny,
+    ]);
+    expect(
+      deniesChildResource(native, probe, nativeDeny.resource, { platform }),
+    ).toBe(true);
+    expect(
+      deniesChildResource(mask, probe, nativeDeny.resource, { platform }),
+    ).toBe(false);
+    const hostRules = registry.compileChildPermissions('explorer', [
+      { action: '*', resource: '*', effect: 'allow' },
+      nativeDeny,
+    ]);
+    expect(hostRules).toContainEqual(nativeDeny);
+    expect(hostRules.some((rule) => rule.effect === 'ask')).toBe(false);
+  },
+);
+
+test.each([
+  ['explorer', 'fixture_tools_*', 'fixture_tools_probe_*', false],
+  ['explorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', false],
+  ['FixtureExplorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', false],
+  ['explorer', 'fixture_tools_*', 'fixture_tools_probe_*', true],
+  ['explorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', true],
+  ['FixtureExplorer', 'FIXTURE_TOOLS_*', 'fIxTuRe_ToOlS_pRoBe_*', true],
+] as const)(
+  'ordinary Windows deny mask defers scoped wildcard consent for %s: %s → %s (MCP selected: %s)',
+  (agent, namespace, consent, selected) => {
+    const platform = 'win32';
+    const revoked = 'FIXTURE_TOOLS_PROBE_REVOKED';
+    const mcps = selected ? ['fixture_tools'] : [];
+    const permission = {
+      [namespace]: 'deny',
+      [consent]: { 'Fixture/*': 'ask' },
+      [revoked]: 'deny',
+    } as const;
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            permission,
+            displayName: 'FixtureExplorer',
+            mcps,
+          },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+          agent: { FixtureExplorer: { mcps, permission } },
+        },
+        platform,
+      },
+    );
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions(agent, 'deny-mask'),
+    });
+    for (const [action, resource, whole, denied] of [
+      ['fixture_tools_probe_tool', 'Fixture/Open', false, false],
+      ['fixture_tools_probe_tool', 'Adjacent/Open', false, true],
+      ['fixture_tools_sibling_tool', 'Fixture/Open', true, true],
+      [revoked.toLowerCase(), 'Fixture/Open', true, true],
+    ] as const) {
+      for (const policy of [mask, registry.nativePolicies[agent]]) {
+        expect([
+          deniesWholeAction(policy, action, platform),
+          deniesChildResource(policy, action, resource, { platform }),
+        ]).toEqual([whole, denied]);
+      }
+    }
+    expect(
+      registry.nativePolicies[agent].rules.filter(({ action }) =>
+        [namespace, consent, revoked, 'fixture_tools_*'].includes(action),
+      ),
+    ).toEqual([
+      { action: namespace, resource: '*', effect: 'deny' },
+      { action: consent, resource: 'Fixture/*', effect: 'ask' },
+      { action: revoked, resource: '*', effect: 'deny' },
+    ]);
+    expect(
+      registry
+        .compileChildPermissions(agent, [
+          { action: '*', resource: '*', effect: 'allow' },
+        ])
+        .some((rule) => rule.action === consent && rule.effect === 'ask'),
+    ).toBe(false);
+  },
+);
+
+test.each([
+  ['win32', 'explorer'],
+  ['win32', 'FixtureExplorer'],
+  ['linux', 'explorer'],
+] as const)(
+  'ordinary omitted MCP selection still generates a namespace deny on %s for %s',
+  (platform, agent) => {
+    const mcps: string[] = [];
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: { displayName: 'FixtureExplorer', mcps },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+          agent: { FixtureExplorer: { mcps } },
+        },
+        platform,
+      },
+    );
+    expect(
+      registry.nativePolicies[agent].rules.filter(
+        ({ action }) => action === 'fixture_tools_*',
+      ),
+    ).toEqual([{ action: 'fixture_tools_*', resource: '*', effect: 'deny' }]);
+    expect(
+      deniesWholeAction(
+        registry.nativePolicies[agent],
+        'fixture_tools_sibling_tool',
+        platform,
+      ),
+    ).toBe(true);
+  },
+);
+
+test.each(['explorer', 'FixtureExplorer'] as const)(
+  'ordinary omitted MCP selection keeps case-sensitive defaults on linux for %s',
+  (agent) => {
+    const mcps: string[] = [];
+    const permission = {
+      'FIXTURE_TOOLS_*': 'deny',
+      'fIxTuRe_ToOlS_pRoBe_*': { 'Fixture/*': 'ask' },
+      FIXTURE_TOOLS_PROBE_REVOKED: 'deny',
+    } as const;
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: { permission, displayName: 'FixtureExplorer', mcps },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+          agent: { FixtureExplorer: { mcps, permission } },
+        },
+        platform: 'linux',
+      },
+    );
+    expect(
+      registry.nativePolicies[agent].rules.filter(({ action }) =>
+        ['FIXTURE_TOOLS_*', 'fixture_tools_*'].includes(action),
+      ),
+    ).toEqual([
+      { action: 'FIXTURE_TOOLS_*', resource: '*', effect: 'deny' },
+      { action: 'fixture_tools_*', resource: '*', effect: 'deny' },
+    ]);
+  },
+);
+
+test.each([
+  ['linux', 'FIXTURE_TOOLS_*', 'allow'],
+  ['linux', 'fixture_tools_*', 'deny'],
+  ['linux', undefined, 'allow'],
+  ['win32', undefined, 'allow'],
+] as const)(
+  'ordinary MCP namespace default on %s with authored key %s',
+  (platform, namespace, effect) => {
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            mcps: ['fixture_tools'],
+            ...(namespace ? { permission: { [namespace]: 'deny' } } : {}),
+          },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+        },
+        platform,
+      },
+    );
+    const native = registry.nativePolicies.explorer;
+    expect(native.rules).toContainEqual({
+      action: 'fixture_tools_*',
+      resource: '*',
+      effect,
+    });
+    if (namespace === 'FIXTURE_TOOLS_*') {
+      expect(
+        deniesWholeAction(native, 'FIXTURE_TOOLS_PROBE_TOOL', platform),
+      ).toBe(true);
+      expect(
+        deniesWholeAction(native, 'fixture_tools_probe_tool', platform),
+      ).toBe(false);
+    }
+  },
+);
+
+test.each([
+  'fixture_tools_probe_tool',
+  'FIXTURE_TOOLS_PROBE_TOOL',
+  'Fixture_Tools_Probe_Tool',
+])(
+  'ordinary Windows deny mask keeps %s denied under a generated MCP grant',
+  (declaredAction) => {
+    const platform = 'win32';
+    const probe = 'fixture_tools_probe_tool';
+    const sibling = 'fixture_tools_sibling_tool';
+    const registry = buildResolvedAgentRegistry(
+      runtimeFor({
+        agents: {
+          explorer: {
+            mcps: ['fixture_tools'],
+            permission: { [declaredAction]: 'deny' },
+          },
+        },
+      }),
+      {
+        hostSnapshot: {
+          mcp: { fixture_tools: { type: 'local', enabled: true } },
+        },
+        platform,
+      },
+    );
+    const native = registry.nativePolicies.explorer;
+    const mask = compilePermissionPolicy({
+      baselineRules: [],
+      hostRules: registry.compileChildPermissions('explorer', 'deny-mask'),
+    });
+    expect(
+      native.rules.filter(({ action }) =>
+        [declaredAction, 'fixture_tools_*'].includes(action),
+      ),
+    ).toEqual([
+      { action: declaredAction, resource: '*', effect: 'deny' },
+      { action: 'fixture_tools_*', resource: '*', effect: 'allow' },
+    ]);
+    const veto = (policy: typeof native, action: string) => [
+      deniesWholeAction(policy, action, platform),
+      deniesChildResource(policy, action, 'Fixture/Path', { platform }),
+    ];
+    expect(veto(native, probe)).toEqual([false, false]);
+    expect(veto(mask, sibling)).toEqual([false, false]);
+    expect(veto(mask, probe)).toEqual([true, true]);
+  },
+);
+
+test('ordinary child action mask never reopens an explicit mixed-case Windows host deny', () => {
+  const upper = 'FIXTURE_TOOLS_PROBE_TOOL';
+  const lower = 'fixture_tools_probe_tool';
+  const options = { hostSnapshot: {}, platform: 'win32' as const };
+  const registry = buildResolvedAgentRegistry(
+    runtimeFor({
+      agents: {
+        explorer: { permission: { [upper]: 'deny', [lower]: 'allow' } },
+      },
+    }),
+    options,
+  );
+  const nativeDeny: V2PermissionRule = {
+    action: upper,
+    resource: 'Private/*',
+    effect: 'deny',
+  };
+  const rules = registry.compileChildPermissions('explorer', [
+    { action: '*', resource: '*', effect: 'allow' },
+    nativeDeny,
+  ]);
+  expect(rules).toContainEqual(nativeDeny);
+  const mask = compilePermissionPolicy({ baselineRules: [], hostRules: rules });
+  expect(
+    deniesChildResource(mask, lower, 'Private/File', { platform: 'win32' }),
+  ).toBe(true);
+  expect(
+    deniesChildResource(mask, lower, 'Public/File', { platform: 'win32' }),
+  ).toBe(false);
+});
+
+const decideOf = (rules: readonly V2PermissionRule[]) =>
+  compilePermissionPolicy({ baselineRules: [], hostRules: rules }).decide;
+
+test('a partial host action cover cannot grant the rest of a declared exception', () => {
+  const registry = build(
+    runtimeFor({
+      agents: {
+        oracle: { permission: { 'exec*': { '*': 'deny', 'git *': 'allow' } } },
+      },
+    }),
+    {},
+  );
+  const host: V2PermissionRule[] = [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'execute', resource: 'git', effect: 'allow' },
+    { action: 'exec?', resource: 'git *', effect: 'ask' },
+  ];
+  const child = registry.compileChildPermissions('oracle', host);
+  const decide = decideOf(child);
+  expect(decide('execution', 'git')).toBe('deny');
+  expect(decide('execute', 'git status')).toBe('deny');
+  expect(decide('execx', 'git status')).not.toBe('allow');
+  expect(registry.compileChildPermissions('oracle', child)).toEqual(child);
+});
+
+test('replayed grants retain narrow host exceptions without allowing undeclared paths', () => {
+  const registry = build(
+    runtimeFor({
+      agents: {
+        explorer: { permission: { edit: { '*': 'deny', 'src/*': 'allow' } } },
+      },
+    }),
+    {},
+  );
+  const host: V2PermissionRule[] = [
+    { action: '*', resource: '*', effect: 'allow' },
+    { action: 'edit', resource: 'src/private/*', effect: 'deny' },
+    { action: 'edit', resource: 'src/private/approved.ts', effect: 'allow' },
+    { action: 'edit', resource: 'lib/*', effect: 'allow' },
+  ];
+  const decide = decideOf(registry.compileChildPermissions('explorer', host));
+  expect(decide('edit', 'src/private/approved.ts')).toBe('allow');
+  expect(decide('edit', 'src/private/other.ts')).toBe('deny');
+  expect(decide('edit', 'src/index.ts')).toBe('allow');
+  expect(decide('edit', 'lib/file.ts')).toBe('deny');
+});
+
+test('repeat rules keep child output bounded by unique host and declarative rules', () => {
+  const grants = Object.fromEntries(
+    Array.from({ length: 100 }, (_, index) => [
+      `src/${index}/*`,
+      'allow' as const,
+    ]),
+  );
+  const registry = build(
+    runtimeFor({
+      disabled_agents: [],
+      agents: {
+        explorer: { permission: { edit: { '*': 'deny', ...grants } } },
+      },
+    }),
+    {},
+  );
+  const host: V2PermissionRule[] = [
+    { action: 'edit', resource: '*', effect: 'allow' },
+    ...Array.from({ length: 100 }, (_, index) => ({
+      action: 'edit',
+      resource: `private/${index}/*`,
+      effect: 'deny' as const,
+    })),
+  ];
+  const child = registry.compileChildPermissions('explorer', host);
+  expect(child.filter((rule) => rule.action === 'edit')).toHaveLength(202);
+  const inflated = [
+    ...Array.from({ length: 100 }, () => child).flat(),
+    ...child,
+  ];
+  expect(registry.compileChildPermissions('explorer', inflated)).toEqual(child);
+});
+
+test('default Council still inspects evidence while children cannot edit or delegate', () => {
+  const registry = build(
+    runtimeFor({
+      council: CouncilConfigSchema.parse({
+        presets: { default: { alpha: { model: 'provider/council' } } },
+      }),
+    }),
+    {},
+  );
+  const host: V2PermissionRule[] = [
+    ...registry.nativePolicies.council.rules,
+    { action: '*', resource: '*', effect: 'allow' },
+  ];
+  const decide = decideOf(registry.compileChildPermissions('council', host));
+  expect(decide('read', 'src/index.ts')).toBe('allow');
+  expect(decide('edit', 'src/index.ts')).toBe('deny');
+  expect(decide('write', 'src/index.ts')).toBe('deny');
+  expect(decide('apply_patch', 'src/index.ts')).toBe('deny');
+  expect(decide('subagent', 'explorer')).toBe('deny');
+});
+
+test('an explicit Council read deny survives a native global allow', () => {
+  const registry = build(
+    runtimeFor({
+      agents: { council: { permission: { read: 'deny' } } },
+      council: CouncilConfigSchema.parse({
+        presets: { default: { alpha: { model: 'provider/council' } } },
+      }),
+    }),
+    {},
+  );
+  const host: V2PermissionRule[] = [
+    ...registry.nativePolicies.council.rules,
+    { action: '*', resource: '*', effect: 'allow' },
+  ];
+  const decide = decideOf(registry.compileChildPermissions('council', host));
+  expect(decide('read', 'src/index.ts')).toBe('deny');
+});
+
+test('registry admission skips an empty deny ceiling and prototype names', () => {
+  const registry = build(
+    runtimeFor({
+      agents: {
+        'unrestricted-agent': { model: 'provider/model', permission: 'allow' },
+      },
+    }),
+    {},
+  );
+  const host: V2PermissionRule[] = [
+    { action: '*', resource: '*', effect: 'allow' },
+  ];
+  expect(registry.hasChildDenyCeiling('unrestricted-agent')).toBe(false);
+  expect(registry.hasChildDenyCeiling('constructor')).toBe(false);
+  expect(registry.compileChildPermissions('unrestricted-agent', host)).toBe(
+    host,
+  );
+});
+
+// The port preserves eight explicit narrow host ask exceptions inside denied grants.
+// SHA256(JSON(matrix)):
+// 802fa08de1d312001f15ae61685058cf1b28f8a9a05e0da02f57e779fb195ff5
+test('permission compaction matches the frozen baseline in 972 fixtures and JSON round trips', () => {
+  const permissionGolden = encodedPermissionGolden.map((row) =>
+    [...row].map((effect) =>
+      effect === 'a' ? 'allow' : effect === 'q' ? 'ask' : 'deny',
+    ),
+  );
+
+  expect(
+    createHash('sha256').update(JSON.stringify(permissionGolden)).digest('hex'),
+  ).toBe('802fa08de1d312001f15ae61685058cf1b28f8a9a05e0da02f57e779fb195ff5');
+  const declarations: Record<string, 'allow' | 'deny'>[] = [
+    { 'src/private/*': 'deny' },
+    { 'src/private/*': 'deny', 'src/*': 'allow' },
+    { 'src/private/*': 'deny', 'src/*': 'allow', 'src/public/*': 'allow' },
+  ];
+  const probes = [
+    'src/private/a',
+    'src/public/a',
+    'src/a',
+    'lib/a',
+    'src/private/a.ts',
+    'src/public/a.ts',
+    'src/a.ts',
+    'lib/a.ts',
+    'README.md',
+    'other/a.ts',
+    '*.ts',
+    '*',
+  ];
+  const hostRules: V2PermissionRule[] = [
+    'src/private/*',
+    'src/public/*',
+    'src/*',
+    'lib/*',
+    '*.ts',
+    '*',
+  ].flatMap((resource) =>
+    (['deny', 'ask', 'allow'] as const).map((effect) => ({
+      action: 'edit',
+      resource,
+      effect,
+    })),
+  );
+  let cases = 0;
+  for (const edit of declarations) {
+    const registry = build(
+      runtimeFor({
+        disabled_agents: [],
+        agents: { explorer: { permission: { edit } } },
+      }),
+      {},
+      { hostFlavor: 'v2' },
+    );
+    for (const first of hostRules)
+      for (const second of hostRules) {
+        const input = [
+          ...registry.nativePolicies.explorer.rules,
+          { action: 'edit', resource: '*', effect: 'allow' as const },
+          first,
+          second,
+        ];
+        const compiled = registry.compileChildPermissions('explorer', input);
+        const recompiled = registry.compileChildPermissions(
+          'explorer',
+          JSON.parse(JSON.stringify(compiled)),
+        );
+        const decideCompiled = decideOf(compiled);
+        const decideRecompiled = decideOf(recompiled);
+        expect(
+          probes.map((resource) => decideCompiled('edit', resource)),
+        ).toEqual(permissionGolden[cases]);
+        expect(
+          probes.map((resource) => decideRecompiled('edit', resource)),
+        ).toEqual(permissionGolden[cases]);
+        cases += 1;
+      }
+  }
+  expect(cases).toBe(972);
+});
+
 describe('nested-dispatch permission stance', () => {
-  test('host permission replacement does not synthesize another delegation rule', () => {
-    const runtime = runtimeFor({ disabled_agents: [] });
-    const registry = build(runtime, {
+  test('host permission replacement keeps the role stance if delegation is omitted', () => {
+    const registry = build(runtimeFor({ disabled_agents: [] }), {
       agent: { oracle: { permission: { read: 'allow' } } },
     });
-    const permission = (
-      registry.finalAgentConfig.oracle as {
-        permission: Record<string, unknown>;
-      }
-    ).permission;
-    expect(permission.read).toBe('allow');
-    expect(permission.task).toBeUndefined();
+    expect(registry.finalAgentConfig.oracle).toMatchObject({
+      permission: { read: 'allow', task: { '*': 'deny', observer: 'allow' } },
+    });
+    const host: V2PermissionRule[] = [
+      { action: '*', resource: '*', effect: 'allow' },
+    ];
+    const decide = decideOf(registry.compileChildPermissions('oracle', host));
+    expect(decide('subagent', 'observer')).toBe('allow');
+    expect(decide('subagent', 'explorer')).toBe('deny');
   });
 
-  test('user task override wins over the role default', () => {
-    const runtime = runtimeFor({ disabled_agents: [] });
-    const registry = build(runtime, {
-      agent: { oracle: { permission: { task: 'deny' } } },
-    });
-    const permission = (
-      registry.finalAgentConfig.oracle as {
-        permission: Record<string, unknown>;
-      }
-    ).permission;
-    expect(permission.task).toBe('deny');
-  });
+  test.each(['task', 'subagent'])(
+    'explicit host %s replaces the default stance',
+    (action) => {
+      const registry = build(runtimeFor({ disabled_agents: [] }), {
+        agent: {
+          oracle: { permission: { [action]: { '*': 'deny', fixer: 'allow' } } },
+        },
+      });
+      expect(registry.getSdkAgentProjection().oracle.permission).toEqual({
+        [action]: { '*': 'deny', fixer: 'allow' },
+      });
+      const host: V2PermissionRule[] = [
+        { action: '*', resource: '*', effect: 'allow' },
+      ];
+      const decide = decideOf(registry.compileChildPermissions('oracle', host));
+      expect(decide('subagent', 'fixer')).toBe('allow');
+      expect(decide('subagent', 'observer')).toBe('deny');
+    },
+  );
 
   test('advisory roles keep observer-only dispatch end to end', () => {
     const runtime = runtimeFor({ disabled_agents: [] });
@@ -2498,20 +3833,18 @@ describe('marketplace agent customization', () => {
     files: Record<string, string>,
     use: (project: string) => void,
   ) => {
-    const project = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'omos-marketplace-custom-'),
-    );
-    try {
-      for (const [relativePath, content] of Object.entries(files)) {
-        const file = path.join(project, relativePath);
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, content);
+    withTmpDirSync((project) => {
+      try {
+        for (const [relativePath, content] of Object.entries(files)) {
+          const file = path.join(project, relativePath);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, content);
+        }
+        use(project);
+      } finally {
+        RuntimeConfig.reset(project);
       }
-      use(project);
-    } finally {
-      RuntimeConfig.reset(project);
-      fs.rmSync(project, { recursive: true, force: true });
-    }
+    });
   };
 
   test('preserves the manifest defaults without owner overrides', () => {
@@ -3130,14 +4463,12 @@ describe('pass-local derived inputs', () => {
     const large = run(10);
     expect(large.definitionCount).toBe(small.definitionCount + 10);
     expect(large.checkpoints).toEqual(small.checkpoints);
-    // Pin the constant budget across the three phases: one merged-override
-    // call in createAgents, no extra derivation in the definitions-only SDK
-    // projection, and one hoist inside the registry build. modelArrays reads
-    // the cached agent view without calling agents().
+    // All read-only consumers reuse frozen internal projections; no public
+    // mutable view is cloned. The model-array projection is still read once.
     expect(small.checkpoints).toEqual({
-      definitions: { agentsCalls: 1, arraysCalls: 0 },
-      sdk: { agentsCalls: 1, arraysCalls: 0 },
-      registry: { agentsCalls: 2, arraysCalls: 1 },
+      definitions: { agentsCalls: 0, arraysCalls: 0 },
+      sdk: { agentsCalls: 0, arraysCalls: 0 },
+      registry: { agentsCalls: 0, arraysCalls: 1 },
     });
   });
 
@@ -3197,9 +4528,7 @@ describe('pass-local derived inputs', () => {
   });
 
   test('applies per-agent mcps wildcard/exclusion and local skill opt-in while keeping native overrides authoritative (#2076)', () => {
-    const projectDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'registry-agent-selectors-'),
-    );
+    const projectDir = createTmpDir('registry-agent-selectors-');
     try {
       const localSkillDir = path.join(
         projectDir,
@@ -3270,14 +4599,12 @@ describe('pass-local derived inputs', () => {
       );
     } finally {
       RuntimeConfig.reset(projectDir);
-      fs.rmSync(projectDir, { recursive: true, force: true });
+      removeTmpDir(projectDir);
     }
   });
 
   test('allows explicit owner skills and mcps grants on Marketplace agents without widening core tools (#2076)', () => {
-    const projectDir = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'registry-marketplace-owner-grants-'),
-    );
+    const projectDir = createTmpDir('registry-marketplace-owner-grants-');
     try {
       const localSkillDir = path.join(
         projectDir,
@@ -3372,7 +4699,7 @@ describe('pass-local derived inputs', () => {
       expect(compiledChild.decide('edit', 'README.md')).toBe('deny');
     } finally {
       RuntimeConfig.reset(projectDir);
-      fs.rmSync(projectDir, { recursive: true, force: true });
+      removeTmpDir(projectDir);
     }
   });
 
@@ -3497,5 +4824,197 @@ describe('pass-local derived inputs', () => {
     expect(
       registry.nativePolicies['councillor-alpha'].decide('shell', 'ls'),
     ).toBe('deny');
+  });
+});
+
+describe('legacy generated librarian MCP repair policy', () => {
+  const PRESET_NAME = 'old-team';
+  // Real JSONC layer: the pre-merge generator wrote exactly this pair, and
+  // its stale explorer.mcps: [] masked the retained librarian MCPs.
+  const CONFIG_TEXT = `{
+  // generated preset, never rewritten on disk
+  "preset": "${PRESET_NAME}",
+  "presets": {
+    "${PRESET_NAME}": {
+      "librarian": { "mcps": ["context7", "gh_grep"] },
+      "explorer": { "mcps": [] },
+    },
+  },
+}`;
+  const RESEARCH_MCPS = {
+    mcp: {
+      context7: { type: 'remote' },
+      gh_grep: { type: 'remote' },
+    },
+  };
+
+  function withLegacyConfig(
+    use: (
+      config: NonNullable<ReturnType<typeof loadPluginConfigFromPath>>,
+    ) => void,
+  ): void {
+    const tempDir = createTmpDir();
+    const configPath = path.join(tempDir, 'oh-my-opencode-slim.jsonc');
+    fs.writeFileSync(configPath, CONFIG_TEXT);
+    // Keep agent prompt lookup off the machine's real user config directories.
+    const originalEnv = {
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      OPENCODE_CONFIG_DIR: process.env.OPENCODE_CONFIG_DIR,
+      OH_MY_OPENCODE_SLIM_PRESET: process.env.OH_MY_OPENCODE_SLIM_PRESET,
+    };
+    process.env.XDG_CONFIG_HOME = path.join(tempDir, 'xdg');
+    process.env.OPENCODE_CONFIG_DIR = path.join(tempDir, 'opencode');
+    delete process.env.OH_MY_OPENCODE_SLIM_PRESET;
+    try {
+      const warnings: { kind: string; message: string }[] = [];
+      const config = loadPluginConfigFromPath(configPath, {
+        silent: true,
+        onWarning: (warning) => warnings.push(warning),
+      });
+      if (!config) throw new Error('legacy preset config failed to load');
+      // The repair is in-memory only: the user's old preset stays byte-exact.
+      expect(fs.readFileSync(configPath, 'utf-8')).toBe(CONFIG_TEXT);
+      expect(warnings).toContainEqual(
+        expect.objectContaining({
+          kind: 'normalized',
+          message: expect.stringContaining(
+            `presets.${PRESET_NAME}.explorer.mcps`,
+          ),
+        }),
+      );
+      use(config);
+    } finally {
+      for (const [key, value] of Object.entries(originalEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      RuntimeConfig.reset(DIR);
+      removeTmpDir(tempDir);
+    }
+  }
+
+  function runtimeForLegacy(
+    config: NonNullable<ReturnType<typeof loadPluginConfigFromPath>>,
+  ): RuntimeConfig {
+    // loadPluginConfigFromPath keeps editable preset declarations; RuntimeConfig
+    // resolves them at runtime, so bridge the raw/resolved type views here.
+    return runtimeFor(config as Parameters<typeof RuntimeConfig.init>[1]);
+  }
+
+  function explorerFrom(registry: ReturnType<typeof build>): {
+    mcps?: string[];
+    permission?: Record<string, unknown>;
+  } {
+    return registry.getSdkAgentProjection().explorer as {
+      mcps?: string[];
+      permission?: Record<string, unknown>;
+    };
+  }
+
+  test('legacy librarian MCP repair restores research MCPs in the final SDK and native policy', () => {
+    withLegacyConfig((config) => {
+      const registry = build(runtimeForLegacy(config), RESEARCH_MCPS);
+      const explorer = explorerFrom(registry);
+      expect(explorer.mcps).toEqual(['context7', 'gh_grep']);
+      expect(explorer.permission).toMatchObject({
+        'context7_*': 'allow',
+        'gh_grep_*': 'allow',
+      });
+      expect(
+        (
+          registry.finalAgentConfig.explorer as {
+            permission: Record<string, unknown>;
+          }
+        ).permission,
+      ).toMatchObject({
+        'context7_*': 'allow',
+        'gh_grep_*': 'allow',
+      });
+      const policy = registry.nativePolicies.explorer;
+      expect(policy.rules).toContainEqual({
+        action: 'context7_*',
+        resource: '*',
+        effect: 'allow',
+      });
+      expect(policy.rules).toContainEqual({
+        action: 'gh_grep_*',
+        resource: '*',
+        effect: 'allow',
+      });
+      expect(policy.decide('context7_query', '*')).toBe('allow');
+      expect(policy.decide('gh_grep_search', '*')).toBe('allow');
+      // Rename continuity folds librarian into explorer, never a second agent.
+      expect(registry.getSdkAgentProjection().librarian).toBeUndefined();
+      expect(registry.finalAgentConfig.librarian).toBeUndefined();
+      expect(registry.agentNames).not.toContain('librarian');
+    });
+  });
+
+  test('legacy librarian MCP repair keeps host MCP permission overrides authoritative', () => {
+    withLegacyConfig((config) => {
+      const registry = build(runtimeForLegacy(config), {
+        ...RESEARCH_MCPS,
+        agent: {
+          explorer: {
+            permission: { 'context7_*': 'deny', 'gh_grep_*': 'ask' },
+          },
+        },
+      });
+      const explorer = explorerFrom(registry);
+      expect(explorer.mcps).toEqual(['context7', 'gh_grep']);
+      expect(explorer.permission).toMatchObject({
+        'context7_*': 'deny',
+        'gh_grep_*': 'ask',
+      });
+      expect(
+        (
+          registry.finalAgentConfig.explorer as {
+            permission: Record<string, unknown>;
+          }
+        ).permission,
+      ).toMatchObject({
+        'context7_*': 'deny',
+        'gh_grep_*': 'ask',
+      });
+      const policy = registry.nativePolicies.explorer;
+      expect(policy.decide('context7_query', '*')).toBe('deny');
+      expect(policy.decide('gh_grep_search', '*')).toBe('ask');
+      expect(policy.rules).toContainEqual({
+        action: 'context7_*',
+        resource: '*',
+        effect: 'deny',
+      });
+      expect(policy.rules).toContainEqual({
+        action: 'gh_grep_*',
+        resource: '*',
+        effect: 'ask',
+      });
+    });
+  });
+
+  test('legacy librarian MCP repair does not synthesize a grant for an unavailable MCP namespace', () => {
+    withLegacyConfig((config) => {
+      // Only context7 is registered by the host. The plain-agent permission
+      // expansion emits keys for registered namespaces only: a namespace the
+      // host never registered gets no synthesized `gh_grep_*` grant. (The v2
+      // permissive base still allows unmatched actions, so this asserts the
+      // absence of an explicit grant, not a native deny.)
+      const registry = build(runtimeForLegacy(config), {
+        mcp: { context7: { type: 'remote' } },
+      });
+      const explorer = explorerFrom(registry);
+      expect(explorer.mcps).toEqual(['context7', 'gh_grep']);
+      expect(explorer.permission).toMatchObject({ 'context7_*': 'allow' });
+      expect(explorer.permission).not.toHaveProperty('gh_grep_*');
+      const policy = registry.nativePolicies.explorer;
+      expect(policy.rules).toContainEqual({
+        action: 'context7_*',
+        resource: '*',
+        effect: 'allow',
+      });
+      expect(policy.rules.some((rule) => rule.action === 'gh_grep_*')).toBe(
+        false,
+      );
+    });
   });
 });

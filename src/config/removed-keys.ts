@@ -2,12 +2,12 @@ import { AgentOverrideConfigSchema, PresetAgentsSchema } from './schema';
 
 /**
  * Config keys removed in this version (dropped, not migrated, except that
- * `backgroundJobs.enabled: false` maps to `"off"` and `"managed"` to `"native"`).
+ * `backgroundJobs.enabled: false` maps to `"off"`).
  *
  * A stale removed key must not invalidate the whole config file: the loader
  * strips each one from the raw layer before schema validation and reports a
- * "removed" warning, so every other user setting still loads. Strict schema
- * validation still rejects these keys when called without loader stripping.
+ * "removed" warning, so every other user setting still loads. The primary
+ * flag migration is file-only; programmatic agent overrides can use it.
  *
  * Paths use `*` for one arbitrary record key (a council preset name).
  * Delete entries (or this whole module) once the compatibility window ends.
@@ -16,7 +16,6 @@ const REMOVED_MANAGED_KEYS = [
   'backgroundJobs.maxSessionsPerAgent',
   'backgroundJobs.stopConfirmationMs',
   'backgroundJobs.wallClockTimeoutMs',
-  'backgroundJobs.concurrency',
   'backgroundJobs.sameProviderPolicy',
   'backgroundJobs.waitForUserGuard',
   'backgroundJobs.childInputWake',
@@ -47,8 +46,6 @@ const REMOVED_CONFIG_KEYS = [
   ...REMOVED_MANAGED_KEYS,
   'fallback.timeoutMs',
   'fallback.retry_on_empty',
-  'disabled_skills',
-  'disabled_mcps',
   'fallback.runtimeOverride',
   'multiplexer.zellij_pane_mode',
   'webfetch',
@@ -60,10 +57,6 @@ const REMOVED_CONFIG_KEY_MESSAGES: Readonly<Record<string, string>> = {
     'Config key "backgroundJobs.enabled" was removed; use backgroundJobs.mode ("native" | "off") instead. enabled: false is still applied as mode "off".',
   webfetch:
     'webfetch config was removed; use disabled_tools: ["webfetch"] to use the native host tool',
-  disabled_skills:
-    'Config key "disabled_skills" was removed. Use an OpenCode skill.use policy in opencode.json[c] to deny Skill IDs globally.',
-  disabled_mcps:
-    'Config key "disabled_mcps" was removed. Use an OpenCode mcp.use policy in opencode.json[c] to deny MCP server names globally.',
   ...Object.fromEntries(
     REMOVED_MANAGED_KEYS.map((path) => [
       path,
@@ -73,23 +66,10 @@ const REMOVED_CONFIG_KEY_MESSAGES: Readonly<Record<string, string>> = {
 };
 
 function removedConfigKeyMessage(path: string): string {
-  const segments = path.split('.');
-  for (const [pattern, message] of Object.entries(
-    REMOVED_CONFIG_KEY_MESSAGES,
-  )) {
-    const expected = pattern.split('.');
-    if (
-      expected.length === segments.length &&
-      expected.every((segment, index) =>
-        segment === '*' ? true : segment === segments[index],
-      )
-    ) {
-      return expected.includes('*')
-        ? `Config key "${path}" was removed. ${message}`
-        : message;
-    }
-  }
-  return `Config key "${path}" was removed in this version and is ignored; see docs/configuration.md`;
+  return (
+    REMOVED_CONFIG_KEY_MESSAGES[path] ??
+    `Config key "${path}" was removed in this version and is ignored; see docs/configuration.md`
+  );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -108,7 +88,7 @@ function withoutRemovedAgentFields(
 
 function isSanitizedStructuredAgentMap(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
-  const candidate: Record<string, unknown> = {};
+  const candidate: Record<string, unknown> = Object.create(null);
   for (const [name, override] of Object.entries(value)) {
     if (!isPlainObject(override)) return false;
     candidate[name] = withoutRemovedAgentFields(override);
@@ -146,7 +126,7 @@ function stripPath(
     return;
   }
   if (rest.length === 0) {
-    // A flat path can land on a structured preset's agent name.
+    // A flat path can reach an agent named 'primary' in a structured preset.
     if (
       trail.length === 3 &&
       trail[0] === 'presets' &&
@@ -189,13 +169,6 @@ export function stripRemovedConfigKeys(
     jobs.mode === undefined
   ) {
     jobs.mode = 'off';
-  }
-  if (isPlainObject(jobs) && jobs.mode === 'managed') {
-    jobs.mode = 'native';
-    onRemoved(
-      'Config value backgroundJobs.mode "managed" was removed; "native" is applied instead. Use "off" to disable Slim task tools and (by default) session presets.',
-      'backgroundJobs.mode',
-    );
   }
   const flatAgentPresets = new Set<string>();
   if (isPlainObject(rawConfig.presets)) {

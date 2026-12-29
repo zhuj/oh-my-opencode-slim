@@ -1,4 +1,9 @@
-import { resolveEffectiveSkills } from '../cli/skills';
+import {
+  normalizeSkillDirectives,
+  resolveSkillSelection,
+  type SkillSelection,
+  skillSelectionValues,
+} from '../cli/skills';
 import { AGENT_ALIASES, ALL_AGENT_NAMES } from './constants';
 import { mergeAgentOverrides } from './presets';
 import type { AgentOverrideConfig, PluginConfig } from './schema';
@@ -104,8 +109,13 @@ const SKILL_DIRECTIVE_KEYS = [
 
 /**
  * Preserve skill directives carried by a legacy alias when a merged config
- * also contains the canonical agent key. Canonical values remain authoritative
- * when both records explicitly provide the same field.
+ * also contains the canonical agent key. Canonical values remain
+ * authoritative when both records explicitly provide the same field.
+ *
+ * Layered runtime config can legitimately produce both records (for example,
+ * a preset using `explore` over root config using `explorer`). Downstream
+ * lookup is canonical-first, so without this reconciliation the alias's skill
+ * directives would otherwise be silently dropped.
  */
 function reconcileAliasSkillDirectives(
   agents: Record<string, AgentOverrideConfig>,
@@ -147,10 +157,42 @@ function reconcileAliasSkillDirectives(
   return result;
 }
 
+/** Local discovery supplies literal IDs, never directive tokens. */
+export function resolveAgentSkillSelection(
+  name: string,
+  override: AgentOverrideConfig,
+  sources: {
+    readonly localNames?: readonly string[];
+    readonly defaults?: readonly string[];
+  } = {},
+): SkillSelection {
+  const explicitOverrides = new Set(
+    normalizeSkillDirectives([
+      ...(override.skills ?? []),
+      ...(override.skills_add ?? []),
+    ])
+      .filter((token) => /^[!?]/.test(token))
+      .map((token) => token.slice(1)),
+  );
+  return resolveSkillSelection({
+    agentName: name,
+    base: override.skills,
+    add: override.skills_add,
+    remove: override.skills_remove,
+    defaults: sources.defaults,
+    localNames:
+      override.skills_include_local === true
+        ? sources.localNames?.filter((skill) => !explicitOverrides.has(skill))
+        : [],
+  });
+}
+
 /**
  * Fold per-agent skill directives (`skills_add` / `skills_remove` /
  * `skills_include_local`) into the effective `skills` list so downstream
- * consumers (agent factories, registry) only ever see a plain `skills` array.
+ * consumers (agent factories, hooks) only ever see a plain `skills` array.
+ * Entries without directives keep their original reference; the input record
+ * is returned unchanged when no entry needs folding.
  */
 export function normalizeAgentSkillDirectives(
   agents: Record<string, AgentOverrideConfig>,
@@ -159,7 +201,7 @@ export function normalizeAgentSkillDirectives(
 ): Record<string, AgentOverrideConfig> {
   const reconciled = reconcileAliasSkillDirectives(agents);
   let changed = reconciled !== agents;
-  const result: Record<string, AgentOverrideConfig> = {};
+  const result: Record<string, AgentOverrideConfig> = Object.create(null);
   for (const [name, override] of Object.entries(reconciled)) {
     if (
       override.skills_add === undefined &&
@@ -171,17 +213,12 @@ export function normalizeAgentSkillDirectives(
     }
 
     changed = true;
-    const additions =
-      override.skills_include_local === true
-        ? [...(override.skills_add ?? []), ...localSkillNames]
-        : override.skills_add;
-    const effective = resolveEffectiveSkills(
-      name,
-      override.skills,
-      additions,
-      override.skills_remove,
-      Object.hasOwn(defaultSkills, name) ? defaultSkills[name] : undefined,
-    );
+    const effective = resolveAgentSkillSelection(name, override, {
+      localNames: localSkillNames,
+      defaults: Object.hasOwn(defaultSkills, name)
+        ? defaultSkills[name]
+        : undefined,
+    });
     const {
       skills: _skills,
       skills_add: _skillsAdd,
@@ -190,8 +227,13 @@ export function normalizeAgentSkillDirectives(
       ...rest
     } = override;
     const entry: AgentOverrideConfig = { ...rest };
-    if (effective !== undefined) {
-      entry.skills = effective;
+    if (
+      override.skills !== undefined ||
+      override.skills_add?.length ||
+      override.skills_remove?.length ||
+      (override.skills_include_local === true && localSkillNames.length)
+    ) {
+      entry.skills = skillSelectionValues(effective);
     }
     result[name] = entry;
   }

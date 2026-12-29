@@ -23,6 +23,7 @@ import {
   loadRawPluginConfigFromPath,
   mergePluginConfigs,
 } from '../config/loader';
+import { usesSelectedModel } from '../config/model-sentinel';
 import { getConfigDir } from '../config/paths';
 import { mergePresetMaps, resolvePresetDefinition } from '../config/presets';
 import { stripRemovedConfigKeys } from '../config/removed-keys';
@@ -30,6 +31,10 @@ import {
   isPrototypeSensitiveName,
   ownPresetValue,
 } from '../preset-editor-domain';
+import {
+  assertSkillPolicyConfig,
+  InvalidSkillPolicyError,
+} from '../utils/skill-policy-validation';
 
 type PresetMap = Record<string, PresetInput>;
 
@@ -104,6 +109,7 @@ export interface AgentUpdate {
   inheritModelFrom?: string;
   temperature?: number;
   variant?: string;
+  dynamic?: boolean;
   options?: Record<string, unknown>;
   skills?: string[];
   skills_add?: string[];
@@ -115,6 +121,9 @@ export interface AgentUpdate {
   displayName?: string;
   description?: string;
   color?: string;
+  permission?: unknown;
+  primary?: boolean;
+  subagents?: string[];
 }
 
 /**
@@ -385,7 +394,9 @@ function buildAgentUpdates(preset: Preset): Record<string, AgentUpdate> {
 function mapOverrideToAgentConfig(override: AgentOverrideConfig): AgentUpdate {
   const agentConfig: AgentUpdate = {};
 
-  if (typeof override.model === 'string') {
+  if (usesSelectedModel(override.model)) {
+    agentConfig.dynamic = true;
+  } else if (typeof override.model === 'string') {
     agentConfig.model = override.model;
   } else if (Array.isArray(override.model) && override.model.length > 0) {
     // Array-form model (fallback chain): pick the first entry. Full chain
@@ -461,6 +472,14 @@ function mapOverrideToAgentConfig(override: AgentOverrideConfig): AgentUpdate {
     agentConfig.color = override.color;
   }
 
+  if (override.primary !== undefined) agentConfig.primary = override.primary;
+  if (override.subagents !== undefined)
+    agentConfig.subagents = override.subagents;
+
+  if (override.permission !== undefined) {
+    agentConfig.permission = override.permission;
+  }
+
   return agentConfig;
 }
 
@@ -473,6 +492,10 @@ export function buildPresetSummary(
     const parts: string[] = [name];
     if (cfg.model) parts.push(`model: ${cfg.model}`);
     if (cfg.inheritModelFrom) parts.push(`inherit: ${cfg.inheritModelFrom}`);
+    if (cfg.dynamic) parts.push('dynamic: inherit');
+    if (cfg.primary) parts.push('primary');
+    if (cfg.subagents)
+      parts.push(`subagents: ${cfg.subagents.join(',') || 'none'}`);
     if (cfg.variant) parts.push(`variant: ${cfg.variant}`);
     if (cfg.temperature !== undefined) parts.push(`temp: ${cfg.temperature}`);
     if (cfg.options) parts.push('options: yes');
@@ -607,8 +630,11 @@ function readUserConfig(directory: string): Record<string, unknown> | null {
     // Strip a UTF-8 BOM (RFC 8259 permits one); JSON.parse would otherwise
     // fail with "Unrecognized token" and the preset name would be lost.
     const raw = fs.readFileSync(userConfigPath, 'utf-8').replace(/^\uFEFF/, '');
-    return parseJsonConfigText(raw);
-  } catch {
+    const parsed = parseJsonConfigText(raw);
+    assertSkillPolicyConfig(parsed, userConfigPath);
+    return parsed;
+  } catch (error) {
+    if (error instanceof InvalidSkillPolicyError) throw error;
     return null;
   }
 }
@@ -702,16 +728,10 @@ export function getPresetSource(directory: string, name: string): PresetSource {
     return 'project';
   }
   const userPresets = readUserPresets(directory);
-  if (Object.hasOwn(userPresets, name)) {
-    return 'user';
-  }
-  return 'none';
+  return Object.hasOwn(userPresets, name) ? 'user' : 'none';
 }
 
-/**
- * Get the editable local definition of a preset (only local agents and local `extends`).
- * Does NOT materialize inherited effective agents.
- */
+/** Return local editable agents without materializing inherited definitions. */
 export function getEditablePreset(
   directory: string,
   name: string,

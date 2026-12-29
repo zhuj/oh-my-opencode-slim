@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { createTmpDir, removeTmpDir } from '../test-utils';
 import {
   doctor,
   formatJsonDoctorResult,
@@ -50,7 +50,7 @@ describe('runDoctorCheck', () => {
   let originalEnv: typeof process.env;
 
   function setupTempDir(): string {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-test-'));
+    const dir = createTmpDir();
     return dir;
   }
 
@@ -65,7 +65,7 @@ describe('runDoctorCheck', () => {
 
   afterEach(() => {
     process.chdir(originalCwd);
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) delete process.env[key];
     }
@@ -87,7 +87,7 @@ describe('runDoctorCheck', () => {
     expect(result.presetCheck).toBeUndefined();
   });
 
-  test('reports a retired v2 setting in an inherited file even when a closer file selects native mode', () => {
+  test('reports an inherited wall-clock limit and accepts admission concurrency in the same layer', () => {
     const project = path.join(tempDir, 'workspace', 'repo');
     const oldConfig = path.join(
       tempDir,
@@ -104,7 +104,12 @@ describe('runDoctorCheck', () => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(
       oldConfig,
-      '{"backgroundJobs":{"concurrency":{"providerConcurrency":{"openai":2}}}}',
+      JSON.stringify({
+        backgroundJobs: {
+          wallClockTimeoutMs: 60_000,
+          concurrency: { providerConcurrency: { openai: 2 } },
+        },
+      }),
     );
     fs.writeFileSync(newConfig, '{"backgroundJobs":{"mode":"native"}}');
 
@@ -116,12 +121,26 @@ describe('runDoctorCheck', () => {
         ok: false,
         error: {
           kind: 'unsupported-host',
-          message: expect.stringContaining(
-            'backgroundJobs.concurrency.providerConcurrency.openai',
-          ),
+          message: expect.stringContaining('backgroundJobs.wallClockTimeoutMs'),
         },
       }),
     );
+    fs.writeFileSync(
+      oldConfig,
+      JSON.stringify({
+        backgroundJobs: { concurrency: { providerConcurrency: { openai: 2 } } },
+      }),
+    );
+    const repaired = runDoctorCheck(project);
+    expect(repaired.ok).toBe(true);
+    expect(
+      repaired.configs.find((config) => config.path === oldConfig),
+    ).toMatchObject({
+      ok: true,
+      config: {
+        backgroundJobs: { concurrency: { providerConcurrency: { openai: 2 } } },
+      },
+    });
   });
 
   test('removed fallback keys name the invalid layer without hiding valid disables', () => {
@@ -197,14 +216,11 @@ describe('runDoctorCheck', () => {
     }
   });
 
-  test('reports the retired allowlist with its file and native replacement', () => {
+  test('reports patterns in a legacy allowlist and accepts exact names', () => {
     const configDir = path.join(tempDir, 'project', '.opencode');
     fs.mkdirSync(configDir, { recursive: true });
     const file = path.join(configDir, 'oh-my-opencode-slim.json');
-    fs.writeFileSync(
-      file,
-      '{"agents":{"orchestrator":{"subagents":["fixer"]}}}',
-    );
+    fs.writeFileSync(file, '{"agents":{"orchestrator":{"subagents":["@*"]}}}');
     const result = runDoctorCheck(path.dirname(configDir));
     expect(result.ok).toBe(false);
     expect(result.configs).toContainEqual(
@@ -218,6 +234,18 @@ describe('runDoctorCheck', () => {
       }),
     );
     expect(formatJsonDoctorResult(result)).toContain('opencode.json[c]');
+    fs.writeFileSync(
+      file,
+      '{"agents":{"orchestrator":{"subagents":["fixer"]}}}',
+    );
+    const repaired = runDoctorCheck(path.dirname(configDir));
+    expect(repaired.ok).toBe(true);
+    expect(
+      repaired.configs.find((config) => config.path === file),
+    ).toMatchObject({
+      ok: true,
+      config: { agents: { orchestrator: { subagents: ['fixer'] } } },
+    });
   });
 
   test('checks all inherited layers and resolves presets across them', () => {
@@ -280,7 +308,7 @@ describe('runDoctorCheck', () => {
     fs.mkdirSync(bin, { recursive: true });
     fs.writeFileSync(
       path.join(bin, 'opencode'),
-      '#!/bin/sh\necho opencode v2.3.2\n',
+      '#!/bin/sh\necho opencode v2.6.0\n',
       { mode: 0o755 },
     );
     process.env.PATH = `${bin}:/usr/bin:/bin`;
@@ -849,7 +877,7 @@ describe('runDoctorCheck', () => {
     expect(result.configs[1].path).toContain('.jsonc');
   });
 
-  test('per-agent skill and mcps selector fields pass while retired global switches warn with no file write', () => {
+  test('accepts skill and MCP selectors without modifying the source file', () => {
     const projectDir = path.join(tempDir, 'project');
     const configDir = path.join(projectDir, '.opencode');
     fs.mkdirSync(configDir, { recursive: true });
@@ -888,17 +916,14 @@ describe('runDoctorCheck', () => {
     expect(projectCheck?.ok).toBe(true);
     expect(projectCheck?.error).toBeUndefined();
     const warnings = projectCheck?.warnings?.join('\n');
-    expect(warnings).toContain('disabled_skills');
-    expect(warnings).toContain('disabled_mcps');
     expect(warnings).toContain('presets.team-legacy.explorer.mcps');
     expect(warnings).not.toContain('presets.team-legacy.librarian.mcps');
     expect(warnings).not.toContain('agents.oracle.mcps');
     expect(warnings).not.toContain('agents.oracle.skills_add');
+    expect(projectCheck?.config?.disabled_skills).toEqual(['reflect']);
+    expect(projectCheck?.config?.disabled_mcps).toEqual(['context7']);
     expect(projectCheck?.config?.presets?.['team-legacy']).toEqual({
-      librarian: {
-        mcps: ['context7', 'gh_grep'],
-        skills: ['codemap'],
-      },
+      librarian: { mcps: ['context7', 'gh_grep'], skills: ['codemap'] },
       explorer: {},
     });
     expect(projectCheck?.config?.presets?.structured).toEqual({
@@ -933,7 +958,7 @@ describe('doctor CLI wrapper', () => {
   }
 
   beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-cli-test-'));
+    tempDir = createTmpDir();
     originalCwd = process.cwd();
     originalEnv = { ...process.env };
     delete process.env.OPENCODE_CONFIG_DIR;
@@ -943,7 +968,7 @@ describe('doctor CLI wrapper', () => {
 
   afterEach(() => {
     process.chdir(originalCwd);
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    removeTmpDir(tempDir);
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) delete process.env[key];
     }

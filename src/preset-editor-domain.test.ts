@@ -109,6 +109,18 @@ describe('descriptions and inheritance', () => {
     expect(describeOverride({})).toBe('(unset)');
   });
 
+  test('selected-model sentinels are not displayed as executable model IDs', () => {
+    expect(describeOverride({ model: { dynamic: 'selected' } })).toBe(
+      'dynamic: selected model',
+    );
+    expect(describeOverride({ model: 'opencode_model' })).toBe(
+      'dynamic: selected model',
+    );
+    expect(describeOverride({ model: 'gateway/vendor/model:free' })).toBe(
+      'gateway/vendor/model:free',
+    );
+  });
+
   test('describePreset reports inheritance and unresolved chains', () => {
     expect(describePreset('base', presets)).toContain(
       'explorer: openai/gpt-5-mini',

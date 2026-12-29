@@ -10,9 +10,20 @@ const allBuiltinMcps: Record<McpName, McpConfig> = {
   gh_grep,
 };
 
-/** Create all built-in MCP configurations. */
-export function createBuiltinMcps(): Record<string, McpConfig> {
-  return { ...allBuiltinMcps };
+/**
+ * Creates MCP configurations, excluding disabled ones.
+ */
+export function createBuiltinMcps(
+  disabledMcps: readonly string[] = [],
+): Record<string, McpConfig> {
+  // Never trust the declared type of user-config-derived values at
+  // runtime; fall back to "nothing disabled" instead of throwing.
+  const safeDisabledMcps = Array.isArray(disabledMcps) ? disabledMcps : [];
+  return Object.fromEntries(
+    Object.entries(allBuiltinMcps).filter(
+      ([name]) => !safeDisabledMcps.includes(name),
+    ),
+  );
 }
 
 /**

@@ -93,6 +93,16 @@ export const DEFAULT_MAX_SESSION_METADATA_ENTRIES = 1000;
 
 export type ImageRouting = 'auto' | 'direct';
 
+/** Tools that use a scalar permission effect. */
+export const STRING_ONLY_PERMISSION_KEYS = [
+  'todowrite',
+  'question',
+  'webfetch',
+  'websearch',
+  'codesearch',
+  'doom_loop',
+] as const;
+
 export function resolveImageRouting(
   imageRouting: ImageRouting | undefined,
   observerEnabled: boolean,
