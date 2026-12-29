@@ -6,6 +6,7 @@ import { parseJsonConfigText } from '../config/jsonc';
 import {
   ensureConfigDir,
   ensureOpenCodeConfigDir,
+  getConfigDir,
   getExistingConfigPath,
   getLiteConfig,
 } from '../config/paths';
@@ -16,7 +17,11 @@ import {
   type PluginEntry,
 } from '../plugin-entry';
 import { generateLiteConfig } from './providers';
-import type { ConfigMergeResult, InstallConfig, OpenCodeConfig } from './types';
+import type {
+  InstallConfig,
+  InstallerConfigResult,
+  OpenCodeConfig,
+} from './types';
 
 const PACKAGE_NAME = 'oh-my-opencode-slim';
 
@@ -309,7 +314,7 @@ export function parseConfig(path: string): {
   return { config: null };
 }
 
-export async function addPluginToOpenCodeConfig(): Promise<ConfigMergeResult> {
+export async function addPluginToOpenCodeConfig(): Promise<InstallerConfigResult> {
   const configPath = getExistingConfigPath();
 
   try {
@@ -317,17 +322,25 @@ export async function addPluginToOpenCodeConfig(): Promise<ConfigMergeResult> {
   } catch (err) {
     return {
       success: false,
-      configPath,
-      error: `Failed to create config directory: ${err}`,
+      configPath: dirname(configPath),
+      stage: 'OpenCode config directory setup',
+      error: String(err),
+      writeMayHaveCommitted: false,
     };
   }
 
+  const otherPath = configPath.endsWith('.jsonc')
+    ? configPath.slice(0, -1)
+    : `${configPath}c`;
+  let stage = 'OpenCode plugin registration';
+  let failurePath = configPath;
+  let writeMayHaveCommitted = false;
+  let completedRegistrationPath: string | undefined;
+
   try {
     const pluginEntry = getPluginEntry();
-    const otherPath = configPath.endsWith('.jsonc')
-      ? configPath.slice(0, -1)
-      : `${configPath}c`;
     const otherConfig = parseConfigFile(otherPath).config;
+    writeMayHaveCommitted = true;
     mutateJsonFile(configPath, (current) => {
       const config = removePluginEntries(current as OpenCodeConfig);
       config.plugins = [...(config.plugins ?? []), pluginEntry];
@@ -335,21 +348,34 @@ export async function addPluginToOpenCodeConfig(): Promise<ConfigMergeResult> {
         config.lsp = true;
       return config;
     });
+    completedRegistrationPath = configPath;
+    stage = 'OpenCode duplicate cleanup';
+    failurePath = otherPath;
+    writeMayHaveCommitted = false;
     if (
       otherConfig &&
       getPlugins(otherConfig).some(isMatchingPluginEntry) &&
       realpathSync(otherPath) !== realpathSync(configPath)
     ) {
+      writeMayHaveCommitted = true;
       mutateJsonFile(otherPath, (current) =>
         removePluginEntries(current as OpenCodeConfig),
       );
+      return {
+        success: true,
+        configPath,
+        completedDeduplicationPath: otherPath,
+      };
     }
     return { success: true, configPath };
   } catch (err) {
     return {
       success: false,
-      configPath,
-      error: `Failed to update opencode config: ${err}`,
+      configPath: failurePath,
+      error: String(err),
+      stage,
+      writeMayHaveCommitted,
+      completedRegistrationPath,
     };
   }
 }
@@ -357,20 +383,28 @@ export async function addPluginToOpenCodeConfig(): Promise<ConfigMergeResult> {
 export function writeLiteConfig(
   installConfig: InstallConfig,
   targetPath?: string,
-): ConfigMergeResult {
+): InstallerConfigResult {
   const configPath = targetPath ?? getLiteConfig();
+  let stage = 'Slim config directory setup';
+  let writeMayHaveCommitted = false;
 
   try {
     ensureConfigDir();
+    stage = 'Slim config generation';
     const config = generateLiteConfig(installConfig);
+    stage = 'Slim config write';
+    writeMayHaveCommitted = true;
     writeJsonAtomic(configPath, config);
 
     return { success: true, configPath };
   } catch (err) {
     return {
       success: false,
-      configPath,
-      error: `Failed to write lite config: ${err}`,
+      configPath:
+        stage === 'Slim config directory setup' ? getConfigDir() : configPath,
+      error: String(err),
+      stage,
+      writeMayHaveCommitted,
     };
   }
 }

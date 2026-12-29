@@ -25,3 +25,20 @@ export interface ConfigMergeResult {
   configPath: string;
   error?: string;
 }
+
+export interface InstallerConfigFailure extends ConfigMergeResult {
+  readonly success: false;
+  readonly error: string;
+  readonly stage: string;
+  readonly writeMayHaveCommitted: boolean;
+  readonly completedRegistrationPath?: string;
+}
+
+export type InstallerConfigResult =
+  | InstallerConfigFailure
+  | {
+      readonly success: true;
+      readonly configPath: string;
+      readonly error?: never;
+      readonly completedDeduplicationPath?: string;
+    };

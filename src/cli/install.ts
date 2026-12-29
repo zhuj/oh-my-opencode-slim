@@ -12,7 +12,11 @@ import {
 } from './config-io';
 import { generateLiteConfig } from './providers';
 import { findOpenCode } from './system';
-import type { ConfigMergeResult, InstallArgs, InstallConfig } from './types';
+import type {
+  InstallArgs,
+  InstallConfig,
+  InstallerConfigFailure,
+} from './types';
 
 // Colors
 const GREEN = '\x1b[32m';
@@ -152,18 +156,26 @@ export function checkOpenCodeInstalled(
   return true;
 }
 
-function handleStepResult(
-  result: ConfigMergeResult,
-  successMsg: string,
-): boolean {
-  if (!result.success) {
-    printError(`Failed: ${result.error}`);
-    return false;
+function printConfigSuccess(message: string, path: string): void {
+  printSuccess(`${message} ${SYMBOLS.arrow} ${DIM}${path}${RESET}`);
+}
+
+function printCompletedConfigStage(stage: string, path: string): void {
+  printInfo(`Completed: ${stage} at ${path} (may have been a no-op).`);
+}
+
+function printConfigFailure(
+  result: InstallerConfigFailure,
+  stage = result.stage,
+): void {
+  printError(`Failed: ${stage} at ${result.configPath}: ${result.error}`);
+  if (result.writeMayHaveCommitted) {
+    printInfo('The failed write may already have changed this file.');
   }
-  printSuccess(
-    `${successMsg} ${SYMBOLS.arrow} ${DIM}${result.configPath}${RESET}`,
+  printInfo(
+    'Review the reported path and any existing backup, fix the error, then rerun install without --reset. ' +
+      'A normal rerun keeps an existing Slim config.',
   );
-  return true;
 }
 
 async function runInstall(config: InstallConfig): Promise<number> {
@@ -182,15 +194,26 @@ async function runInstall(config: InstallConfig): Promise<number> {
     return 1;
   }
   printStep(step++, totalSteps, 'Adding oh-my-opencode-slim plugin...');
-  if (config.dryRun) {
+  const pluginResult = config.dryRun
+    ? undefined
+    : await addPluginToOpenCodeConfig();
+  if (!pluginResult) {
     printInfo('Dry run mode - skipping plugin installation');
+  } else if (!pluginResult.success) {
+    if (pluginResult.completedRegistrationPath) {
+      printCompletedConfigStage(
+        'OpenCode plugin registration',
+        pluginResult.completedRegistrationPath,
+      );
+    }
+    printConfigFailure(pluginResult);
+    return 1;
   } else {
-    const pluginResult = await addPluginToOpenCodeConfig();
-    if (!handleStepResult(pluginResult, 'Plugin added')) return 1;
+    printConfigSuccess('Plugin added', pluginResult.configPath);
   }
 
   printStep(step++, totalSteps, 'Writing oh-my-opencode-slim configuration...');
-  if (config.dryRun) {
+  if (!pluginResult) {
     const liteConfig = generateLiteConfig(config);
     printInfo('Dry run mode - configuration that would be written:');
     console.log(`\n${JSON.stringify(liteConfig, null, 2)}\n`);
@@ -205,13 +228,29 @@ async function runInstall(config: InstallConfig): Promise<number> {
       );
     } else {
       const liteResult = writeLiteConfig(config, configPath);
-      if (
-        !handleStepResult(
+      if (!liteResult.success) {
+        printCompletedConfigStage(
+          'OpenCode plugin registration',
+          pluginResult.configPath,
+        );
+        if (pluginResult.completedDeduplicationPath) {
+          printCompletedConfigStage(
+            'OpenCode duplicate cleanup',
+            pluginResult.completedDeduplicationPath,
+          );
+        }
+        printConfigFailure(
           liteResult,
-          configExists ? 'Config reset' : 'Config written',
-        )
-      )
+          configExists && liteResult.writeMayHaveCommitted
+            ? 'Slim config reset'
+            : liteResult.stage,
+        );
         return 1;
+      }
+      printConfigSuccess(
+        configExists ? 'Config reset' : 'Config written',
+        liteResult.configPath,
+      );
     }
   }
 
