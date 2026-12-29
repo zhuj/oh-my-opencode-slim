@@ -42,6 +42,7 @@ const packagedRequiredFiles = [
   'src/skills/simplify/SKILL.md',
   'src/skills/codemap/SKILL.md',
   'src/skills/clonedeps/SKILL.md',
+  'src/skills/delegation/SKILL.md',
   'src/skills/deepwork/SKILL.md',
   'src/skills/verification-planning/SKILL.md',
   'src/skills/reflect/SKILL.md',
@@ -195,6 +196,9 @@ function packArtifact() {
     }
   }
 
+  if (packagedFiles.has('dist/tui.js')) {
+    fail('npm pack artifact contains the local TUI discovery alias');
+  }
   for (const file of packagedFiles) {
     if (
       /^dist\/(?:server\/)?(?:tui\.js|chunks\/(?:orchestrator-wake|background-job-terminal-gate|task-revive|admission-runtime)-)/.test(
@@ -383,6 +387,8 @@ function verifyFreshInstall(tarballPath: string) {
       process.execPath,
       [
         path.join(repoRoot, 'node_modules/typescript/bin/tsc'),
+        // The fixture may live under the checkout's ignored scratch root.
+        '--ignoreConfig',
         '--noEmit',
         '--module',
         'NodeNext',
