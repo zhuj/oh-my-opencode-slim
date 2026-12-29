@@ -18,6 +18,8 @@ import type {
 // ─── Path Utilities ──────────────────────────────────────────────────
 
 export const DEFAULT_OUTPUT_FOLDER = 'interview';
+const PROJECT_ARTIFACT_FOLDER = '.local';
+const SLIM_ARTIFACT_FOLDER = '.slim';
 
 const DOCUMENT_LOCK_RETRY_LIMIT = 200;
 const DOCUMENT_LOCK_RETRY_DELAY_MS = 25;
@@ -275,8 +277,21 @@ export async function releaseInterviewDocument(
 }
 
 export function normalizeOutputFolder(outputFolder: string): string {
-  const normalized = outputFolder.trim().replace(/^\/+|\/+$/g, '');
-  return normalized || DEFAULT_OUTPUT_FOLDER;
+  const configuredSegments = outputFolder
+    .trim()
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  const segments = (
+    configuredSegments.length > 0 ? configuredSegments : [DEFAULT_OUTPUT_FOLDER]
+  ).filter((segment) => segment !== '.');
+
+  const [root, pluginRoot] = segments;
+  if (root === PROJECT_ARTIFACT_FOLDER && pluginRoot === SLIM_ARTIFACT_FOLDER) {
+    return path.join(...segments);
+  }
+  const suffix =
+    root === PROJECT_ARTIFACT_FOLDER ? segments.slice(1) : segments;
+  return path.join(PROJECT_ARTIFACT_FOLDER, SLIM_ARTIFACT_FOLDER, ...suffix);
 }
 
 export function createInterviewDirectoryPath(

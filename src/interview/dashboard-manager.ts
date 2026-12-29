@@ -1,5 +1,4 @@
 import type { Server } from 'node:http';
-import path from 'node:path';
 import type { PluginConfig } from '../config';
 import { log } from '../utils';
 import {
@@ -8,7 +7,10 @@ import {
   readDashboardAuthFile,
   tryBecomeDashboard,
 } from './dashboard';
-import { interviewOwnerSessionID } from './document';
+import {
+  createInterviewDirectoryPath,
+  interviewOwnerSessionID,
+} from './document';
 import type { InterviewSessionRuntime } from './runtime';
 import { createInterviewServer, createInterviewServerDeps } from './server';
 import { createInterviewService } from './service';
@@ -238,7 +240,7 @@ export function createDashboardManager(
     fallbackServer ??= createInterviewServer(
       createInterviewServerDeps(
         service,
-        path.join(ctx.directory, outputFolder),
+        createInterviewDirectoryPath(ctx.directory, outputFolder),
         0,
       ),
     );
