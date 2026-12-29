@@ -21,16 +21,16 @@ const MAX_MEDIA_INGEST_BYTES = 20 * 1024 * 1024;
 const IMAGES_GITIGNORE_RULE = 'images/';
 const IMAGES_GITIGNORE_BYTES = Buffer.from(`${IMAGES_GITIGNORE_RULE}\n`);
 
-function opencodeDirPath(workDir: string): string {
-  return join(workDir, '.opencode');
+function localDirPath(workDir: string): string {
+  return join(workDir, '.local');
 }
 
-function opencodeGitignorePath(workDir: string): string {
-  return join(opencodeDirPath(workDir), '.gitignore');
+function slimDirPath(workDir: string): string {
+  return join(localDirPath(workDir), '.slim');
 }
 
-function imagesDirPath(workDir: string): string {
-  return join(opencodeDirPath(workDir), 'images');
+function slimGitignorePath(workDir: string): string {
+  return join(slimDirPath(workDir), '.gitignore');
 }
 
 function pathIsSymlink(target: string): boolean {
@@ -49,17 +49,27 @@ function isRegularFile(target: string): boolean {
   }
 }
 
-function isUnsafeOpencodeGitignorePath(workDir: string): boolean {
+// Neither the project-local root nor the Slim root may redirect writes.
+function hasSymlinkedArtifactRoot(workDir: string): boolean {
   return (
-    pathIsSymlink(opencodeDirPath(workDir)) ||
-    pathIsSymlink(opencodeGitignorePath(workDir))
+    pathIsSymlink(localDirPath(workDir)) || pathIsSymlink(slimDirPath(workDir))
   );
+}
+
+function isUnsafeSlimGitignorePath(workDir: string): boolean {
+  return (
+    hasSymlinkedArtifactRoot(workDir) ||
+    pathIsSymlink(slimGitignorePath(workDir))
+  );
+}
+
+function imagesDirPath(workDir: string): string {
+  return join(slimDirPath(workDir), 'images');
 }
 
 function isUnsafeImageSavePath(workDir: string): boolean {
   return (
-    pathIsSymlink(opencodeDirPath(workDir)) ||
-    pathIsSymlink(imagesDirPath(workDir))
+    hasSymlinkedArtifactRoot(workDir) || pathIsSymlink(imagesDirPath(workDir))
   );
 }
 
@@ -76,10 +86,12 @@ function ensureImagesGitignore(
   workDir: string,
   logFn: (msg: string) => void,
 ): boolean {
-  const gitignorePath = opencodeGitignorePath(workDir);
+  const gitignorePath = slimGitignorePath(workDir);
   try {
-    if (isUnsafeOpencodeGitignorePath(workDir)) {
-      logFn('[image-hook] refusing to update symlinked .opencode/.gitignore');
+    if (isUnsafeSlimGitignorePath(workDir)) {
+      logFn(
+        '[image-hook] refusing to update symlinked .local/.slim/.gitignore',
+      );
       return false;
     }
 
@@ -254,7 +266,9 @@ export function processImageAttachments(args: {
 
   const saveDir = imagesDirPath(workDir);
   if (isUnsafeImageSavePath(workDir)) {
-    log('[image-hook] refusing to write via symlinked .opencode/images path');
+    log(
+      '[image-hook] refusing to write via symlinked .local/.slim/images path',
+    );
     return false;
   }
 
