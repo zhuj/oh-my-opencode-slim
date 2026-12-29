@@ -1,7 +1,8 @@
 # Installation Guide
 
-The current source requires **OpenCode 2.6.0 or newer**. Published npm tags can
-lag `master`; use a local checkout when testing unreleased changes.
+The current source requires **OpenCode 2.6.0 or newer** and **Bun 1.5.0 or
+newer**. Published npm tags can lag `master`; use a local checkout when
+testing unreleased changes.
 
 ## For Humans
 
@@ -69,6 +70,10 @@ bun dist/cli/index.js install
 Register the complete package directory, not a single `dist` file: builds use
 relative ESM chunks and optional dependencies. Update with `git pull`,
 `bun install` and `bun run build`, then restart/reload OpenCode.
+
+If your local OpenCode configuration points directly to the `dist` directory,
+the build creates `dist/tui.js` as a symlink to `tui2.js` so the TUI can find it.
+Published packages use the `./tui` export instead.
 
 ### Ask another coding agent
 

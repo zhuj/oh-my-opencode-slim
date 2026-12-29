@@ -5,8 +5,7 @@ export default {
   testRunner: 'bun',
   coverageAnalysis: 'perTest',
   mutate: ['src/hooks/foreground-fallback/dedup.ts'],
-  // Non-file path skips Stryker's TS 7-incompatible tsconfig preprocessor.
-  tsconfigFile: 'tsconfig.stryker-unused.json',
+  tsconfigFile: 'tsconfig.json',
   ignorePatterns: ['/.slim', '/dist'],
   // Hotspot sweep scored 94.59% across 37 mutants; thresholds leave headroom.
   thresholds: { high: 90, low: 85, break: 80 },
