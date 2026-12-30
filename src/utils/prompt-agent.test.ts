@@ -716,6 +716,81 @@ function indirectBodyIdentifier(args: string): string | undefined {
   return bare?.[1];
 }
 
+const SKILL_COMMAND_FILE = 'v2/skill-commands.ts';
+
+/**
+ * Prove the native receiver and the generated command's one bound call.
+ * skill-command-conformance.ts checks that neither native input carries an
+ * agent selector. The scanner still checks all other calls in this module.
+ */
+function nativeSkillCommandPromptOpening(
+  relativePath: string,
+  source: string,
+): number | undefined {
+  if (relativePath !== SKILL_COMMAND_FILE) return;
+  const registrar =
+    /\bexport\s+async\s+function\s+registerSkillCommandMetadata\s*(\(\s*ctx\s*:\s*SkillCommandContext\s*,)/.exec(
+      source,
+    );
+  if (!registrar?.[1]) return;
+  const parameters =
+    registrar.index + registrar[0].length - registrar[1].length;
+  const signatureEnd =
+    parameters + extractCallArgs(source, parameters).length + 2;
+  const returnType =
+    /^\s*:\s*Promise<SkillCommandRegistration\s*\|\s*undefined>\s*\{/.exec(
+      source.slice(signatureEnd),
+    );
+  if (!returnType) return;
+  const bodyStart = signatureEnd + returnType[0].length;
+  const body = extractCallArgs(source, bodyStart - 1);
+  const trial = /\btry\s*\{/.exec(body);
+  if (!trial || /[{}]|\bctx\s*=/.test(body.slice(0, trial.index))) return;
+  const trialStart = bodyStart + trial.index + trial[0].length;
+  const trialBody = extractCallArgs(source, trialStart - 1);
+  const nativeTransform =
+    /\bconst\s+prompt\s*=\s*ctx\.session\.prompt\.bind\(ctx\.session\);\s*let\s+active\s*=\s*true;\s*const\s+registration\s*=\s*await\s+ctx\.command\.transform\(\(draft\)\s*=>\s*\{/.exec(
+      trialBody,
+    );
+  if (
+    !nativeTransform ||
+    /\bctx\b/.test(trialBody.slice(0, nativeTransform.index))
+  )
+    return;
+  const transformStart =
+    trialStart + nativeTransform.index + nativeTransform[0].length;
+  const transform = extractCallArgs(source, transformStart - 1);
+  // No other bare use: a shadowing declaration or reassignment invalidates it.
+  if (transform.match(/(?<![.\w$])prompt(?![\w$])/g)?.length !== 1) return;
+  const draftAdd = /\bdraft\.add\(\s*\{/.exec(transform);
+  if (!draftAdd) return;
+  const commandStart = transformStart + draftAdd.index + draftAdd[0].length;
+  const definition = extractCallArgs(source, commandStart - 1);
+  const commandPrompt =
+    /\bexecute\s*:\s*async\s*\(invocation\)\s*=>\s*\{\s*if\s*\(!active\s*\|\|\s*!generationActive\(\)\)\s*return;\s*await\s+prompt\s*\(/.exec(
+      definition,
+    );
+  if (!commandPrompt) return;
+
+  const opening =
+    commandStart + commandPrompt.index + commandPrompt[0].length - 1;
+  const args = extractCallArgs(source, opening).trim();
+  if (!args.startsWith('{')) return;
+  const fields = extractCallArgs(args, 0);
+  if (args !== `{${fields}}`) return;
+  const properties = splitTopLevel(fields).map((field) => field.trim());
+  if (properties.at(-1) === '') properties.pop();
+  const [prompt, sessionID, delivery, text] = properties;
+  if (
+    properties.length === 4 &&
+    prompt === '...invocation.prompt' &&
+    /^sessionID\s*:\s*invocation\.sessionID$/.test(sessionID ?? '') &&
+    /^delivery\s*:\s*invocation\.delivery$/.test(delivery ?? '') &&
+    /^text\s*:\s*\S/.test(text ?? '')
+  )
+    return opening;
+}
+
 function findViolations(relativePath: string, rawSource: string): string[] {
   if (
     TYPE_ONLY_PROMPT_FILES.has(relativePath) ||
@@ -727,6 +802,7 @@ function findViolations(relativePath: string, rawSource: string): string[] {
   const source = maskNonCode(rawSource);
   const violations: string[] = [];
   const boundAliases = boundPromptAliasPattern(source);
+  const nativePrompt = nativeSkillCommandPromptOpening(relativePath, source);
   // No receiver filter. A `/session/i.test(receiver)` guard used to live here
   // and it hid a real prompt site: `src/v2/client-shim.ts` calls `s.prompt(`
   // on a destructured host handle whose name says nothing about sessions.
@@ -756,6 +832,7 @@ function findViolations(relativePath: string, rawSource: string): string[] {
         const indirect = indirectBodyIdentifier(args);
         const isBareIdentifier = /^\s*[A-Za-z_$][\w$]*\s*$/.test(args);
         const compliant =
+          parenIndex === nativePrompt ||
           namesAgent(args) ||
           (indirect ? declaredValueNamesAgent(source, indirect) : false) ||
           ((isBareIdentifier || !/\bbody\s*[:,}]/.test(args)) &&
@@ -1052,6 +1129,51 @@ describe('agent-less prompt regression guard', () => {
     // under-reporting a real one is a silent agent rewrite.
     expect(findViolations('fixture.ts', 'await ui.dialog.prompt({});')).toEqual(
       ['fixture.ts:1 - ui.dialog.prompt('],
+    );
+  });
+
+  describe('native skill-command prompt proof', () => {
+    const file = SKILL_COMMAND_FILE;
+    const source = readFileSync(path.join(SRC_DIR, file), 'utf8');
+    const nativeCall = lineOf(source, source.indexOf('await prompt('));
+
+    test('recognizes only the native bound call, not other calls in the same file', () => {
+      const additionalCalls = [
+        'await client.session.prompt({ path: { id }, body: { parts: [] } });',
+        'const prompt = other.session.prompt.bind(other.session);',
+        'await prompt({ ...invocation.prompt, sessionID: invocation.sessionID, delivery: invocation.delivery, text: invocation.prompt.text });',
+      ].join('\n');
+      const firstAdditionalLine = lineOf(source, source.length) + 1;
+      expect(findViolations(file, `${source}\n${additionalCalls}`)).toEqual([
+        `${file}:${firstAdditionalLine} - client.session.prompt(`,
+        `${file}:${firstAdditionalLine + 2} - prompt(`,
+      ]);
+      expect(findViolations('fixture.ts', source)).toEqual([
+        `fixture.ts:${nativeCall} - prompt(`,
+      ]);
+    });
+
+    test.each([
+      [
+        'ctx.session.prompt.bind(ctx.session)',
+        'ctx.session.prompt.bind(other)',
+      ],
+      [
+        'const prompt = ctx.session.prompt.bind(ctx.session);',
+        'const ctx = other; const prompt = ctx.session.prompt.bind(ctx.session);',
+      ],
+      ['sessionID: invocation.sessionID', 'sessionID: otherSessionID'],
+      ['...invocation.prompt,', 'body: { parts: [] },'],
+      ['execute: async (invocation)', 'execute: async (invocation, prompt)'],
+    ])(
+      'rejects a native-looking call after changing %s',
+      (original, replacement) => {
+        const changed = source.replace(original, replacement);
+        expect(changed).not.toBe(source);
+        expect(findViolations(file, changed)).toEqual([
+          `${file}:${nativeCall} - prompt(`,
+        ]);
+      },
     );
   });
 

@@ -98,9 +98,9 @@ final settled gates. "None" means no separate replay for that requirement.
 | R15. Core registration selectors and explicit Marketplace owner grants | `b950b177`: `S:src/agents/registry.ts`, config/skills | `T:src/config/schema.ts`, `src/config/utils.ts`, `src/agents/registry.ts` and #2094 owner tests implement the five selectors, default manifest cap and explicit owner Skill/MCP additions without core-tool expansion. Fork residuals are R16 and R19. | UPSTREAM | None for core | Target owner/manifest, alias and MCP wildcard/exclusion fixtures preserved in the port's registry tests |
 | R16. Fork-specific ordered policy, global disables and managed-child vetoes | `b950b177`, `e3fa363d`: ordered projections, registry child constraints and native guards | T #2094 retains selector defaults but omits global disables and ordinary vetoes. C7/C8 retain source constraints using native registration, a deny-only permission hook and whole-action check, not ordinary session writes. Package ceilings still restore owned baselines. | ADAPT | `a6c74306`, `fd3ec71d` | Registry, native policy and setup fixtures for order, consent, inherited rules, namespace/path checks and Marketplace restore |
 | R17. Exact legacy Explorer/Librarian MCP repair | `b950b177`: `S:src/config/legacy-preset-defaults.ts#repairLegacyExplorerMcps` and registry fixture | T's same function, loader, doctor and preset editor recognize the exact old pair (empty Explorer MCPs and Librarian's research names), including wrapped presets; warn and repair only in memory. Do not rewrite files or generalize empty selectors. | UPSTREAM | None | Target migration and editor fixtures; inspect call order and exact old shape |
-| R18. Scoped agents, prompt templates and Council fidelity | `b950b177`, `e3fa363d`: prompt layers/sections, `routingBlock`, scopes and Council injection | T owns native agent modes, completion guidance (#2078) and read-only Council; lacks fork scope/templates and shared static layer. Legacy authored `primary` does not create a new primary. | ADAPT | `a6c74306`, `fd3ec71d` | Scoped registry, Council, mock setup and cache snapshots; no new live prompt-byte measurement claimed |
+| R18. Scoped agents, prompt templates and Council fidelity | `b950b177`, `e3fa363d`: prompt layers/sections, `routingBlock`, scopes and Council injection | T owns native agent modes, completion guidance (#2078) and read-only Council; lacks fork scope/templates and shared static layer. Legacy authored `primary` does not create a new primary. | ADAPT | `a6c74306`, `fd3ec71d` | Scoped registry, Council, mock setup and cache snapshots; see [Companion relay regression](#post-c10-test-repairs). No new live prompt-byte measurement claimed. |
 | R19. Supplemental Skill discovery without automatic grant | `b950b177`, `29125627`, `e3fa363d`: project loader and native collisions | T discovers native project-local names for selector opt-in, not supplemental roots. Native identities win; register only verified fallback definitions and keep discovery separate from grants (R32). | ADAPT | `d6717094`, `a6c74306`, `fd3ec71d` | Project loader, changed/failed host inventory, non-grant and optional path fixtures |
-| R20. Generated Skill commands with isolated modes and ownership | `0c586fde`, `bad606fd`, `e3fa363d`: mode/template/controller and refresh fixtures | T has native command support but no generated `full` / `reference` / `none` modes, explicit-name collision arbitration or refresh lifecycle. | ADAPT | `ccaed1d1`, `a6c74306`, `fd3ec71d` | Command conformance, setup, inventory refresh, collisions and race fixtures |
+| R20. Generated Skill commands with isolated modes and ownership | `0c586fde`, `bad606fd`, `e3fa363d`: mode/template/controller and refresh fixtures | T has native command support but no generated `full` / `reference` / `none` modes, explicit-name collision arbitration or refresh lifecycle. | ADAPT | `ccaed1d1`, `a6c74306`, `fd3ec71d` | Command conformance, setup, refresh and race fixtures; see [native prompt guard regression](#post-c10-test-repairs). |
 | R21. Invocation-time date and opaque session-ID tools | `e691f436`, `e3fa363d`: `current_datetime`, `get_session_id` and native registration | T lacks both tools. Preserve disable behavior and health accounting. | PORT | `9743b979`, `67f8b348`, `fd3ec71d` | Tool/unit, mock registration, health and feature gates |
 | R22. Parent-scoped admission/dependencies, queue and retained controls | `5b8b3107`, `e656d408`, `9648d181`: scheduler, mirrors, graph and task tools | T native Jobs and status do not enforce queue caps or dependencies. T rejects old positive limits; the fork admits supported queue caps without reclaiming execution ownership. | ADAPT | `e1414abc`, `30d44fba`, `a6c74306`, `fd3ec71d` | Scheduler/queue tests: mode matrix, ownership, wait, bounds, nested/resume capacity and dispatch revalidation |
 | R23. Native admission state and recovery | `5b8b3107`, `e656d408`, `9648d181`: `S:src/v2/native-admission*.ts` and prompt/receipt bridge | T #2074 reworks prompt/profile capture, not managed reservations, occupancy or exact scope moves. Source activation helpers remain behind guarded seams; no production guarded wake/activation token is claimed. | ADAPT | `e1414abc`, `fd3ec71d` | Native-admission/Effect mocks: census, Stop, parked prompts, exact inbox/terminal, move proof and queue recovery |
@@ -208,15 +208,38 @@ These are worker checkpoint results, not reruns at C10:
   (984 passes including tripwire). Typecheck, Knip, changed-file Biome and diff
   checks passed. No live multiplexer was used.
 
-**Pending:** final settled gates and a fresh independent code review. No
-live OpenCode, live provider/cache, browser or multiplexer verification was
-performed here. OpenCode 2.6.0 is the pinned compatibility floor; worker tests
-used the installed 2.6.7 native plugin/client declarations and a mocked version
-floor. The exact 2.6.0 host clone was not available in the destination. Do not
-infer live host compatibility from typecheck.
+No live OpenCode, provider/cache, browser or multiplexer verification was
+performed. OpenCode 2.6.0 remains the compatibility floor. Worker tests used
+installed 2.6.7 native declarations and a mocked floor, not the exact 2.6.0
+host clone or a live host.
 
-The foundation command `TMPDIR="$PWD/.tmp" bun run mutation:foreground-fallback`
-instrumented 37 mutants and then stopped before running them with
-`UnsafeTempDirError`: an ancestor of the task worktree is mode `0775`. There is
-no score. Resolve or record this gate without bypassing the safeguard. R32 is
-a separate, previously accepted host limitation, not a newly retired feature.
+### Post-C10 test repairs
+
+The full host-free test gate at C10 (`088b8e9c9b70784bb2de5514c2bc6a8d592e54c6`)
+exited 1: 7,100 passed, 2 failed, 1 platform skip, 6 snapshots across all
+318 selected test files. The same two files gave 159 pass / 2 fail at C10
+and 161 pass / 0 fail at pinned T (`e630bf1b89e033e7662d73b50f36868feb71df71`).
+See the local evidence at `.tmp/final-validation-088b8e9/REPORT.md` and
+`{H,T}-focused-failures/test.log` in that directory.
+
+The commit `test: verify fork Companion and native prompt contracts` changes
+two tests, not production behavior:
+
+- [Companion relay (R18)](../src/companion/manager.test.ts#L3102): T rejected
+  `routingBlock`; the fork accepts booleans. The relay test now verifies a
+  boolean survives a preset switch and a string is rejected without changing
+  the file's bytes. The repair worker reported 117 focused passes, 0 failures.
+- [Native prompt guard (R20)](../src/utils/prompt-agent.test.ts#L1135): the guard
+  recognizes only the bound native call in the generated Skill command. Wrong
+  session IDs or receivers, shadowed names, same-file lookalikes and agent-less
+  v1 bodies are still rejected. The worker reported 166 focused passes, 0
+  failures, and typecheck exit 0. Both repair workers reported Biome and diff
+  checks exiting 0.
+
+**Pending:** affected settled gate reruns and fresh independent review. The
+C10 pack gate passed: the local `dist/tui.js` symlink was excluded from the
+package. Mutation remains blocked with no score. C10's Stryker sandbox copy
+hit `ENOTSUP` on a validation install-cache link; the separate runner preflight
+rejected a writable `0775` scratch ancestor with `UnsafeTempDirError`. Both
+were environment failures before mutant tests, not product test results. R32
+remains a separate, previously accepted host limitation.
