@@ -159,6 +159,13 @@ admission. TUI commands use the host keymap provider and dialogs;
 Panes require the shared service or an explicit `--server` (see
 [deployment modes](../../docs/multiplexer-integration.md#deployment-modes)).
 
+`tui-impl.ts` also registers `/queue` when the sidebar and admission queue
+are enabled and the command has not been disabled. This client-only view
+reads the versioned mirror beside sidebar state, never writes queue data,
+and selects the displayed session’s own parent-scoped queue. Navigation
+hides the old projection, including when the directory changes without a
+session ID change. The server remains the only publisher.
+
 ## Verification
 
 - `mirror-conformance.ts`: compiled hook/type membership.

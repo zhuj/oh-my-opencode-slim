@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { RGBA } from '@opentui/core';
 import { createElement, insert, setProp, testRender } from '@opentui/solid';
 import { createSignal } from 'solid-js';
 import sidebarFrameGolden from './sidebar-frame-golden.json';
+import { withTmpDir } from './test-utils';
 import type { ModelNamesCache } from './tui';
 import {
   applyRemoteAgentModels,
@@ -26,6 +26,7 @@ import {
   isRefreshCurrent,
   makeRouteNavigator,
   overlaySelectedRootModel,
+  projectSidebarTeam,
   readConfigState,
   reconcileAgentModels,
   renderSidebar,
@@ -278,6 +279,54 @@ describe('tui sidebar agents', () => {
     expect(getActiveSidebarAgentNames(snapshot, 'root-a')).toEqual(
       new Set(['oracle']),
     );
+  });
+
+  test('a saved preset does not promote other conversations’ active agents into its roster', () => {
+    const snapshot = createSnapshot({
+      agentModels: { orchestrator: 'test/main', oracle: 'test/oracle' },
+      activeSessions: {
+        'child-a': 'nearby',
+        'child-b': 'foreign',
+        seat: 'councillor-alpha',
+      },
+      sessionParents: {
+        'child-a': 'root-a',
+        'child-b': 'root-b',
+        seat: 'root-a',
+      },
+    });
+    const projected = projectSidebarTeam(snapshot, {
+      sessionID: 'root-a',
+      status: 'bound',
+      presetName: 'saved',
+      affects: 'future-children-only',
+      team: {
+        agentModels: { oracle: 'test/saved' },
+        agentVariants: {},
+        inheritance: {},
+      },
+    });
+    expect(projected.agentModels).toEqual({
+      orchestrator: 'test/main',
+      oracle: 'test/saved',
+    });
+    expect(getSidebarAgentNames(projected, 'child-a')).toEqual([
+      'orchestrator',
+      'oracle',
+      'nearby',
+    ]);
+    expect(getSidebarAgentNames(projected, true, 'root-a')).toEqual([
+      'orchestrator',
+      'oracle',
+      'nearby',
+      'councillor-alpha',
+    ]);
+    expect(getSidebarAgentNames(projected)).toEqual([
+      'orchestrator',
+      'oracle',
+      'nearby',
+      'foreign',
+    ]);
   });
 
   test('hides disabled agents when models are persisted explicitly', () => {
@@ -967,26 +1016,22 @@ describe('splitSidebarModelId', () => {
 });
 
 describe('readConfigState', () => {
-  let originalEnv: typeof process.env;
-  let configHome: string;
+  async function withTestConfig(run: (root: string) => Promise<void>) {
+    await withTmpDir('tui-config-', async (root) => {
+      const originalEnv = { ...process.env };
+      try {
+        delete process.env.OPENCODE_CONFIG_DIR;
+        delete process.env.OH_MY_OPENCODE_SLIM_PRESET;
+        process.env.XDG_CONFIG_HOME = path.join(root, 'xdg-config');
+        await run(root);
+      } finally {
+        process.env = originalEnv;
+      }
+    });
+  }
 
-  beforeEach(() => {
-    originalEnv = { ...process.env };
-    // Isolate from real user config and env presets
-    delete process.env.OPENCODE_CONFIG_DIR;
-    delete process.env.OH_MY_OPENCODE_SLIM_PRESET;
-    configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-env-'));
-    process.env.XDG_CONFIG_HOME = configHome;
-  });
-
-  afterEach(() => {
-    fs.rmSync(configHome, { recursive: true, force: true });
-    process.env = originalEnv;
-  });
-
-  test('detects invalid config from the current directory without persisted state', () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-'));
-    try {
+  test('detects invalid config from the current directory without persisted state', async () => {
+    await withTestConfig(async (tempDir) => {
       const projectDir = path.join(tempDir, 'project');
       const configDir = path.join(projectDir, '.opencode');
       fs.mkdirSync(configDir, { recursive: true });
@@ -996,14 +1041,11 @@ describe('readConfigState', () => {
       );
 
       expect(readConfigState(projectDir).configInvalid).toBe(true);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 
-  test('returns false for valid config', () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-'));
-    try {
+  test('returns false for valid config', async () => {
+    await withTestConfig(async (tempDir) => {
       const projectDir = path.join(tempDir, 'project');
       const configDir = path.join(projectDir, '.opencode');
       fs.mkdirSync(configDir, { recursive: true });
@@ -1013,14 +1055,11 @@ describe('readConfigState', () => {
       );
 
       expect(readConfigState(projectDir).configInvalid).toBe(false);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 
-  test('does not flag config with removed fallback keys as invalid', () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-'));
-    try {
+  test('does not flag config with removed fallback keys as invalid', async () => {
+    await withTestConfig(async (tempDir) => {
       const projectDir = path.join(tempDir, 'project');
       const configDir = path.join(projectDir, '.opencode');
       fs.mkdirSync(configDir, { recursive: true });
@@ -1040,14 +1079,11 @@ describe('readConfigState', () => {
       // invalid-schema), so the rest of the config loads and the sidebar must
       // NOT show "Config invalid".
       expect(readConfigState(projectDir).configInvalid).toBe(false);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 
-  test('returns false for config with normalized disabled_* string', () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-'));
-    try {
+  test('returns false for config with normalized disabled_* string', async () => {
+    await withTestConfig(async (tempDir) => {
       const projectDir = path.join(tempDir, 'project');
       const configDir = path.join(projectDir, '.opencode');
       fs.mkdirSync(configDir, { recursive: true });
@@ -1063,26 +1099,20 @@ describe('readConfigState', () => {
       // (not invalid-schema), so the config loads fine and the sidebar must
       // NOT show "Config invalid".
       expect(readConfigState(projectDir).configInvalid).toBe(false);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 
-  test('uses compact sidebar by default', () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-'));
-    try {
+  test('uses compact sidebar by default', async () => {
+    await withTestConfig(async (tempDir) => {
       const projectDir = path.join(tempDir, 'project');
       fs.mkdirSync(projectDir, { recursive: true });
 
       expect(readConfigState(projectDir).compactSidebar).toBe(true);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 
-  test('allows expanded sidebar config', () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-'));
-    try {
+  test('allows expanded sidebar config', async () => {
+    await withTestConfig(async (tempDir) => {
       const projectDir = path.join(tempDir, 'project');
       const configDir = path.join(projectDir, '.opencode');
       fs.mkdirSync(configDir, { recursive: true });
@@ -1092,9 +1122,7 @@ describe('readConfigState', () => {
       );
 
       expect(readConfigState(projectDir).compactSidebar).toBe(false);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 });
 
@@ -1214,86 +1242,82 @@ describe('OpenCode 2 sidebar module', () => {
   });
 
   test('setup registers one sidebar.content slot and cleanup disposes it', async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-v2-'));
-    let cleanup: (() => void) | undefined;
-    try {
-      const { ctx, slotClaims, getDisposeCalls } = createV2Context(tempDir);
-      cleanup = (await tuiPlugin.setup(
-        ctx as unknown as V2Context,
-      )) as () => void;
+    await withTmpDir('tui-v2-', async (tempDir) => {
+      let cleanup: (() => Promise<void>) | undefined;
+      try {
+        const { ctx, slotClaims, getDisposeCalls } = createV2Context(tempDir);
+        cleanup = (await tuiPlugin.setup(
+          ctx as unknown as V2Context,
+        )) as () => void;
 
-      expect(slotClaims).toHaveLength(1);
-      expect(slotClaims[0]?.append).toBe('sidebar.content');
-      expect(typeof slotClaims[0]?.render).toBe('function');
-      expect(getDisposeCalls()).toBe(0);
+        expect(slotClaims).toHaveLength(1);
+        expect(slotClaims[0]?.append).toBe('sidebar.content');
+        expect(typeof slotClaims[0]?.render).toBe('function');
+        expect(getDisposeCalls()).toBe(0);
 
-      cleanup();
-      expect(getDisposeCalls()).toBe(1);
-    } finally {
-      cleanup?.();
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+        cleanup();
+        expect(getDisposeCalls()).toBe(1);
+      } finally {
+        await cleanup?.();
+      }
+    });
   });
 
   test('setup returns early without registering a slot when disabled by env', async () => {
     process.env.OH_MY_OPENCODE_SLIM_DISABLE = '1';
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-tui-v2-'));
-    try {
+    await withTmpDir('tui-v2-', async (tempDir) => {
       const { ctx, slotClaims } = createV2Context(tempDir);
       const cleanup = await tuiPlugin.setup(ctx as unknown as V2Context);
 
       expect(slotClaims).toHaveLength(0);
       expect(cleanup).toBeUndefined();
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    });
   });
 });
 
 describe('clickable sidebar sessions', () => {
-  test('pruning keeps ancestry of reusable destinations and their live siblings', () => {
-    const root = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'omos-reusable-parents-'),
-    );
-    const restore = withIsolatedDataHome(root);
-    try {
-      const snapshot = createSnapshot();
-      snapshot.sessionParents.retained = 'middle';
-      snapshot.sessionParents.middle = 'conversation';
-      for (let i = 0; i < TUI_SESSION_PARENTS_MAX - 3; i++) {
-        snapshot.sessionParents[`old-${i}`] = `other-${i}`;
+  test('pruning keeps ancestry of reusable destinations and their live siblings', async () => {
+    await withTmpDir('reusable-parents-', async (root) => {
+      const restore = withIsolatedDataHome(root);
+      try {
+        const snapshot = createSnapshot();
+        snapshot.sessionParents.retained = 'middle';
+        snapshot.sessionParents.middle = 'conversation';
+        for (let i = 0; i < TUI_SESSION_PARENTS_MAX - 3; i++) {
+          snapshot.sessionParents[`old-${i}`] = `other-${i}`;
+        }
+        snapshot.sessionParents.live = 'conversation';
+        snapshot.activeSessions.live = 'oracle';
+        snapshot.activityPids.live = process.pid;
+        snapshot.sessionDetails.live = { status: 'busy' };
+        snapshot.reusableByAgent.conversation = {
+          oracle: [
+            {
+              taskID: 'retained',
+              alias: 'ora-1',
+              terminalState: 'completed',
+              lastUsedAt: 1,
+            },
+          ],
+        };
+        snapshot.reusableOwners.conversation = process.pid;
+        expect(
+          updateSnapshot(root, (target) => Object.assign(target, snapshot)),
+        ).toBe(true);
+        recordTuiSessionParent('new', 'other', root);
+        const after = readTuiSnapshot(root);
+        expect(resolveTuiSnapshotRoot(after, 'retained')).toBe('conversation');
+        expect(
+          getSidebarAgentTargets(after, 'retained')[0]?.sessions[0]?.sessionID,
+        ).toBe('live');
+        expect(
+          getSidebarReusableTargets(after, 'retained').get('oracle')?.[0]
+            ?.taskID,
+        ).toBe('retained');
+      } finally {
+        restore();
       }
-      snapshot.sessionParents.live = 'conversation';
-      snapshot.activeSessions.live = 'oracle';
-      snapshot.activityPids.live = process.pid;
-      snapshot.sessionDetails.live = { status: 'busy' };
-      snapshot.reusableByAgent.conversation = {
-        oracle: [
-          {
-            taskID: 'retained',
-            alias: 'ora-1',
-            terminalState: 'completed',
-            lastUsedAt: 1,
-          },
-        ],
-      };
-      snapshot.reusableOwners.conversation = process.pid;
-      expect(
-        updateSnapshot(root, (target) => Object.assign(target, snapshot)),
-      ).toBe(true);
-      recordTuiSessionParent('new', 'other', root);
-      const after = readTuiSnapshot(root);
-      expect(resolveTuiSnapshotRoot(after, 'retained')).toBe('conversation');
-      expect(
-        getSidebarAgentTargets(after, 'retained')[0]?.sessions[0]?.sessionID,
-      ).toBe('live');
-      expect(
-        getSidebarReusableTargets(after, 'retained').get('oracle')?.[0]?.taskID,
-      ).toBe('retained');
-    } finally {
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 
   test('getSidebarAgentTargets groups active subagents by agent with alias/status', () => {
@@ -1595,6 +1619,45 @@ describe('clickable sidebar sessions', () => {
     expect(optedInFrame).toContain('councillor-alpha');
   });
 
+  test('active-only rows require both the visible conversation and a native registry identity', async () => {
+    const snapshot = createSnapshot({
+      agentModels: { oracle: 'test/oracle', removed: 'test/old' },
+      activeSessions: {
+        present: 'nearby',
+        elsewhere: 'foreign',
+        expired: 'removed',
+      },
+      sessionParents: {
+        present: 'child-a',
+        'child-a': 'root-a',
+        elsewhere: 'root-b',
+        expired: 'root-a',
+      },
+    });
+    const frame = await renderAttributionFrame(() =>
+      renderSidebar(
+        snapshot,
+        'test',
+        attributionTheme,
+        false,
+        false,
+        () => 0,
+        'child-a',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        { names: ['oracle', 'nearby', 'foreign'], models: {} },
+      ),
+    );
+    expect(frame).toContain('oracle');
+    expect(frame).toContain('nearby');
+    expect(frame).toContain('pending');
+    expect(frame).not.toContain('foreign');
+    expect(frame).not.toContain('removed');
+  });
+
   test('sidebar frame marks depth-2 rows with their intermediate parent', async () => {
     const snapshot = createSnapshot({
       agentModels: { explorer: 'openai/gpt-6' },
@@ -1637,14 +1700,9 @@ describe('clickable sidebar sessions', () => {
       },
     });
     const navigated: string[] = [];
-    const collapsedInteraction = (): Parameters<typeof renderSidebar>[7] => ({
-      navigate: (id: string) => navigated.push(id),
-      isOpen: () => true,
-      toggleOpen: () => {},
-      expandedAgents: () => new Set<string>(),
-      toggleAgent: () => {},
-      syncScope: () => false,
-    });
+    const interaction = createSidebarInteraction((id) => navigated.push(id));
+    const collapsedInteraction = () =>
+      createSidebarInteraction((id) => navigated.push(id));
     const frame = await renderAttributionFrame(() =>
       renderSidebar(
         snapshot,
@@ -1663,19 +1721,20 @@ describe('clickable sidebar sessions', () => {
     // Collapsed: the child session row itself is absent.
     expect(frame).not.toContain('exp-1');
 
-    // Clicking the collapsed agent row navigates straight to its session.
+    // A running child is disclosed before the user navigates to it.
     const setup = await testRender(
       () =>
-        renderSidebar(
-          snapshot,
-          'test',
-          attributionTheme,
-          false,
-          false,
-          () => 0,
-          'conv-1',
-          collapsedInteraction(),
-        ) as never,
+        (() =>
+          renderSidebar(
+            snapshot,
+            'test',
+            attributionTheme,
+            false,
+            false,
+            () => 0,
+            'conv-1',
+            interaction,
+          )) as never,
       { width: 60, height: 24 },
     );
     try {
@@ -1684,7 +1743,16 @@ describe('clickable sidebar sessions', () => {
       const row = lines.findIndex((l) => l.includes('explorer'));
       expect(row).toBeGreaterThan(-1);
       const col = Math.max(lines[row].indexOf('explorer'), 0);
+      expect(lines[row]).toContain('▸1');
       await setup.mockMouse.click(col + 2, row);
+      expect(navigated).toEqual([]);
+      await setup.renderOnce();
+      const expanded = setup.captureCharFrame().split('\n');
+      const child = expanded.findIndex((line) =>
+        line.includes('exp-1 via fix-1'),
+      );
+      expect(child).toBeGreaterThan(-1);
+      await setup.mockMouse.click(expanded[child].indexOf('exp-1') + 1, child);
       expect(navigated).toEqual(['exp_a']);
     } finally {
       setup.renderer.destroy();
@@ -1899,27 +1967,21 @@ describe('clickable sidebar sessions', () => {
       sessionDetails: { rev_a: { alias: 'rev-1', status: 'busy' } },
     });
     const navigated: string[] = [];
-    const interaction: Parameters<typeof renderSidebar>[7] = {
-      navigate: (id: string) => navigated.push(id),
-      isOpen: () => true,
-      toggleOpen: () => {},
-      expandedAgents: () => new Set<string>(),
-      toggleAgent: () => {},
-      syncScope: () => false,
-    };
+    const interaction = createSidebarInteraction((id) => navigated.push(id));
 
     const setup = await testRender(
       () =>
-        renderSidebar(
-          snapshot,
-          'test',
-          attributionTheme,
-          false,
-          false,
-          () => 0,
-          'conv-1',
-          interaction,
-        ) as never,
+        (() =>
+          renderSidebar(
+            snapshot,
+            'test',
+            attributionTheme,
+            false,
+            false,
+            () => 0,
+            'conv-1',
+            interaction,
+          )) as never,
       { width: 60, height: 24 },
     );
     try {
@@ -1930,8 +1992,8 @@ describe('clickable sidebar sessions', () => {
       expect(frame).not.toContain('arbiter');
       expect(frame).not.toContain('paladin');
 
-      // Activity still resolves through the canonical ID, and a click on the
-      // display-labelled row targets the canonical agent's session.
+      // Display labels leave the activity, expansion and navigation keys
+      // tied to the canonical ID.
       expect(getActiveSidebarAgentNames(snapshot, 'conv-1')).toEqual(
         new Set(['arbiter']),
       );
@@ -1942,6 +2004,13 @@ describe('clickable sidebar sessions', () => {
         Math.max(lines[row].indexOf('reviewer'), 0) + 2,
         row,
       );
+      expect(navigated).toEqual([]);
+      expect(interaction.expandedAgents()).toEqual(new Set(['arbiter']));
+      await setup.renderOnce();
+      const expanded = setup.captureCharFrame().split('\n');
+      const child = expanded.findIndex((line) => line.includes('rev-1'));
+      expect(child).toBeGreaterThan(-1);
+      await setup.mockMouse.click(expanded[child].indexOf('rev-1') + 1, child);
       expect(navigated).toEqual(['rev_a']);
     } finally {
       setup.renderer.destroy();
@@ -2268,7 +2337,7 @@ describe('clickable sidebar sessions', () => {
     /** Golden frames must capture settled RPC state, not race Loading… against Unavailable. */
     waitForInitialRefresh?: boolean;
   }) {
-    const disposers: Array<() => void> = [];
+    const disposers: Array<() => Promise<void>> = [];
     const refreshWaiters: Array<() => void> = [];
     let didRefresh = () => {};
     const initialRefresh = new Promise<void>((resolve) => {
@@ -2389,587 +2458,626 @@ describe('clickable sidebar sessions', () => {
     'removed roster',
   ] as const) {
     test(`live registry final rows: ${scenario} (#1943)`, async () => {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-roster-'));
+      await withTmpDir('roster-', async (root) => {
+        const restore = withIsolatedDataHome(root);
+        const configDir = path.join(root, '.opencode');
+        fs.mkdirSync(configDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(configDir, 'oh-my-opencode-slim.json'),
+          JSON.stringify({ sessionPresetRouting: true, compactSidebar: false }),
+        );
+        let mounted:
+          | Awaited<ReturnType<typeof mountClickableSidebar>>
+          | undefined;
+        let screen: Awaited<ReturnType<typeof testRender>> | undefined;
+        try {
+          updateSnapshot(root, (snapshot) => {
+            snapshot.agentModels = { glm: 'openai/stale', GLM: '' };
+            if (scenario === 'team fill' || scenario === 'case-only rename')
+              delete snapshot.agentModels.GLM;
+            snapshot.agentVariants = { glm: 'stale' };
+            if (scenario === 'new canonical label') {
+              snapshot.agentDisplayNames = { glm: 'GLM' };
+            }
+            if (scenario !== 'team fill') {
+              snapshot.sessionModels = {
+                root: {
+                  glm: { model: 'openai/stale-root' },
+                  ...(scenario === 'case-only rename'
+                    ? {}
+                    : { GLM: { model: 'zai/glm-5.3', variant: 'high' } }),
+                },
+                child: { glm: { model: 'openai/stale-child' } },
+              };
+              snapshot.sessionParents = { child: 'root' };
+              snapshot.activeSessions = { child: 'glm' };
+            }
+          });
+          const persisted = readTuiSnapshot(root);
+          mounted = await mountClickableSidebar({
+            projectDir: root,
+            sessionID: 'root',
+            waitForInitialRefresh: true,
+            client: {
+              agent: {
+                list: async () => {
+                  return {
+                    data: [
+                      ...(scenario === 'removed roster'
+                        ? []
+                        : [
+                            {
+                              id: 'GLM',
+                              name: 'GLM display',
+                              model: { providerID: 'remote', id: 'glm-live' },
+                            },
+                          ]),
+                      {
+                        id: 'foreign',
+                        name: 'Foreign agent',
+                        model: { providerID: 'remote', id: 'unrelated' },
+                      },
+                    ],
+                  };
+                },
+              },
+              rpc: () => ({
+                read: async () => ({
+                  sessionID: 'root',
+                  status: 'bound',
+                  presetName: 'saved',
+                  affects: 'future-children-only',
+                  team: {
+                    agentModels: {
+                      glm: 'openai/stale-team',
+                      ...(scenario === 'team fill' ? { GLM: '' } : {}),
+                    },
+                    agentVariants: {},
+                    inheritance: {},
+                  },
+                }),
+              }),
+            },
+          });
+          screen = await testRender(
+            () => mounted?.slotPlugin.slots.sidebar_content() as never,
+            { width: 68, height: 24 },
+          );
+          await screen.renderOnce();
+          const frame = screen.captureCharFrame();
+          expect(frame).not.toContain('glm ');
+          expect(frame).not.toContain('stale');
+          expect(frame).not.toContain('foreign');
+          if (scenario === 'removed roster') {
+            expect(frame).not.toContain('GLM');
+            expect(frame).not.toContain('orchestrator');
+            expect(frame).not.toContain('explorer');
+          } else if (
+            scenario === 'team fill' ||
+            scenario === 'case-only rename'
+          ) {
+            expect(frame).toMatch(
+              /• GLM\s+provider\s+remote\s+model\s+glm-live/,
+            );
+          } else {
+            expect(frame).toMatch(
+              /• GLM\s+provider\s+zai\s+model\s+glm-5\.3\s+variant\s+high/,
+            );
+          }
+          expect(readTuiSnapshot(root)).toEqual(persisted);
+        } finally {
+          screen?.renderer.destroy();
+          for (const dispose of mounted?.disposers ?? []) await dispose();
+          restore();
+        }
+      });
+    });
+  }
+
+  test('host catalog update repaints saved session rows with a warm cache and unchanged Slim config (#1943)', async () => {
+    await withTmpDir('roster-change-', async (root) => {
       const restore = withIsolatedDataHome(root);
       const configDir = path.join(root, '.opencode');
       fs.mkdirSync(configDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(configDir, 'oh-my-opencode-slim.json'),
-        JSON.stringify({ sessionPresetRouting: true, compactSidebar: false }),
-      );
+      const configPath = path.join(configDir, 'oh-my-opencode-slim.json');
+      fs.writeFileSync(configPath, '{"sessionPresetRouting":true}');
+      const data = fakeHostData({
+        id: 'root',
+        agent: 'orchestrator',
+        location: { directory: root },
+        time: { created: 1 },
+      });
+      let live = true;
+      let reads = 0;
+      const refreshed = Promise.withResolvers<void>();
+      let presetReads = 0;
       let mounted:
         | Awaited<ReturnType<typeof mountClickableSidebar>>
         | undefined;
       let screen: Awaited<ReturnType<typeof testRender>> | undefined;
       try {
         updateSnapshot(root, (snapshot) => {
-          snapshot.agentModels = { glm: 'openai/stale', GLM: '' };
-          if (scenario === 'team fill' || scenario === 'case-only rename')
-            delete snapshot.agentModels.GLM;
-          snapshot.agentVariants = { glm: 'stale' };
-          if (scenario === 'new canonical label') {
-            snapshot.agentDisplayNames = { glm: 'GLM' };
-          }
-          if (scenario !== 'team fill') {
-            snapshot.sessionModels = {
-              root: {
-                glm: { model: 'openai/stale-root' },
-                ...(scenario === 'case-only rename'
-                  ? {}
-                  : { GLM: { model: 'zai/glm-5.3', variant: 'high' } }),
-              },
-              child: { glm: { model: 'openai/stale-child' } },
-            };
-            snapshot.sessionParents = { child: 'root' };
-            snapshot.activeSessions = { child: 'glm' };
-          }
+          snapshot.agentModels = { explorer: 'openai/gpt-6' };
+          snapshot.sessionModels = { root: { GLM: { model: 'zai/glm-5.3' } } };
         });
-        const persisted = readTuiSnapshot(root);
         mounted = await mountClickableSidebar({
           projectDir: root,
           sessionID: 'root',
+          data,
           waitForInitialRefresh: true,
           client: {
+            rpc: () => ({
+              read: async () => {
+                if (++presetReads === 2) refreshed.resolve();
+                return {
+                  sessionID: 'root',
+                  status: 'unbound',
+                  presetName: null,
+                  affects: 'future-children-only',
+                };
+              },
+            }),
             agent: {
               list: async () => {
+                reads += 1;
                 return {
                   data: [
-                    ...(scenario === 'removed roster'
-                      ? []
-                      : [
-                          {
-                            id: 'GLM',
-                            name: 'GLM display',
-                            model: { providerID: 'remote', id: 'glm-live' },
-                          },
-                        ]),
-                    {
-                      id: 'foreign',
-                      name: 'Foreign agent',
-                      model: { providerID: 'remote', id: 'unrelated' },
-                    },
+                    { id: 'explorer' },
+                    ...(live ? [{ id: 'GLM', name: 'Display label' }] : []),
                   ],
                 };
               },
             },
-            rpc: () => ({
-              read: async () => ({
-                sessionID: 'root',
-                status: 'bound',
-                presetName: 'saved',
-                affects: 'future-children-only',
-                team: {
-                  agentModels: {
-                    glm: 'openai/stale-team',
-                    ...(scenario === 'team fill' ? { GLM: '' } : {}),
-                  },
-                  agentVariants: {},
-                  inheritance: {},
-                },
-              }),
-            }),
           },
         });
         screen = await testRender(
           () => mounted?.slotPlugin.slots.sidebar_content() as never,
-          { width: 68, height: 24 },
+          { width: 68, height: 20 },
         );
         await screen.renderOnce();
-        const frame = screen.captureCharFrame();
-        expect(frame).not.toContain('glm ');
-        expect(frame).not.toContain('stale');
-        expect(frame).not.toContain('foreign');
-        if (scenario === 'removed roster') {
-          expect(frame).not.toContain('GLM');
-          expect(frame).not.toContain('orchestrator');
-          expect(frame).not.toContain('explorer');
-        } else if (
-          scenario === 'team fill' ||
-          scenario === 'case-only rename'
-        ) {
-          expect(frame).toMatch(/• GLM\s+provider\s+remote\s+model\s+glm-live/);
-        } else {
-          expect(frame).toMatch(
-            /• GLM\s+provider\s+zai\s+model\s+glm-5\.3\s+variant\s+high/,
-          );
-        }
-        expect(readTuiSnapshot(root)).toEqual(persisted);
+        expect(screen.captureCharFrame()).toContain('glm-5.3');
+        expect(reads).toBe(1);
+        expect(data.listeners.get('agent.updated')?.size).toBe(1);
+        live = false;
+        data.emit('agent.updated', { directory: root });
+        await refreshed.promise;
+        await tick();
+        await screen.renderOnce();
+        expect(reads).toBe(2);
+        expect(screen.captureCharFrame()).not.toContain('GLM');
+        expect(screen.captureCharFrame()).toContain('gpt-6');
+        for (const dispose of mounted.disposers.splice(0)) await dispose();
+        expect(data.listeners.get('agent.updated')?.size).toBe(0);
       } finally {
         screen?.renderer.destroy();
-        for (const dispose of mounted?.disposers ?? []) dispose();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
         restore();
-        fs.rmSync(root, { recursive: true, force: true });
       }
     });
-  }
-
-  test('host catalog update repaints saved session rows with a warm cache and unchanged Slim config (#1943)', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-roster-change-'));
-    const restore = withIsolatedDataHome(root);
-    const configDir = path.join(root, '.opencode');
-    fs.mkdirSync(configDir, { recursive: true });
-    const configPath = path.join(configDir, 'oh-my-opencode-slim.json');
-    fs.writeFileSync(configPath, '{"sessionPresetRouting":true}');
-    const data = fakeHostData({
-      id: 'root',
-      agent: 'orchestrator',
-      location: { directory: root },
-      time: { created: 1 },
-    });
-    let live = true;
-    let reads = 0;
-    const refreshed = Promise.withResolvers<void>();
-    let presetReads = 0;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-    let screen: Awaited<ReturnType<typeof testRender>> | undefined;
-    try {
-      updateSnapshot(root, (snapshot) => {
-        snapshot.agentModels = { explorer: 'openai/gpt-6' };
-        snapshot.sessionModels = { root: { GLM: { model: 'zai/glm-5.3' } } };
-      });
-      mounted = await mountClickableSidebar({
-        projectDir: root,
-        sessionID: 'root',
-        data,
-        waitForInitialRefresh: true,
-        client: {
-          rpc: () => ({
-            read: async () => {
-              if (++presetReads === 2) refreshed.resolve();
-              return {
-                sessionID: 'root',
-                status: 'unbound',
-                presetName: null,
-                affects: 'future-children-only',
-              };
-            },
-          }),
-          agent: {
-            list: async () => {
-              reads += 1;
-              return {
-                data: [
-                  { id: 'explorer' },
-                  ...(live ? [{ id: 'GLM', name: 'Display label' }] : []),
-                ],
-              };
-            },
-          },
-        },
-      });
-      screen = await testRender(
-        () => mounted?.slotPlugin.slots.sidebar_content() as never,
-        { width: 68, height: 20 },
-      );
-      await screen.renderOnce();
-      expect(screen.captureCharFrame()).toContain('glm-5.3');
-      expect(reads).toBe(1);
-      expect(data.listeners.get('agent.updated')?.size).toBe(1);
-      live = false;
-      data.emit('agent.updated', { directory: root });
-      await refreshed.promise;
-      await tick();
-      await screen.renderOnce();
-      expect(reads).toBe(2);
-      expect(screen.captureCharFrame()).not.toContain('GLM');
-      expect(screen.captureCharFrame()).toContain('gpt-6');
-      for (const dispose of mounted.disposers.splice(0)) dispose();
-      expect(data.listeners.get('agent.updated')?.size).toBe(0);
-    } finally {
-      screen?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
   });
 
   test('host overlay excludes stale rows before the first refresh completes', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-host-initial-'));
-    const restore = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    const data = fakeHostData({
-      id: 'root',
-      agent: 'orchestrator',
-      time: { created: 1 },
-    });
-    let releaseModels = (_value: unknown[]) => {};
-    let startedModels = () => {};
-    const modelStarted = new Promise<void>((resolve) => {
-      startedModels = resolve;
-    });
-    const pendingModels = new Promise<unknown[]>((resolve) => {
-      releaseModels = resolve;
-    });
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-    let screen: Awaited<ReturnType<typeof testRender>> | undefined;
-    try {
-      updateSnapshot(root, (snapshot) => {
-        snapshot.agentModels = { oracle: 'local/model' };
-        snapshot.activeSessions = { stale: 'oracle' };
-        snapshot.sessionParents = { stale: 'root' };
-        snapshot.reusableByAgent = {
-          root: {
-            oracle: [{ taskID: 'stale', alias: 'ora-1', running: true }],
-          },
-        };
+    await withTmpDir('host-initial-', async (root) => {
+      const restore = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      const data = fakeHostData({
+        id: 'root',
+        agent: 'orchestrator',
+        time: { created: 1 },
       });
-      mounted = await mountClickableSidebar({
-        projectDir: root,
-        sessionID: 'root',
-        data,
-        client: {
-          model: {
-            list: () => {
-              startedModels();
-              return pendingModels;
+      let releaseModels = (_value: unknown[]) => {};
+      let startedModels = () => {};
+      const modelStarted = new Promise<void>((resolve) => {
+        startedModels = resolve;
+      });
+      const pendingModels = new Promise<unknown[]>((resolve) => {
+        releaseModels = resolve;
+      });
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
+      let screen: Awaited<ReturnType<typeof testRender>> | undefined;
+      try {
+        updateSnapshot(root, (snapshot) => {
+          snapshot.agentModels = { oracle: 'local/model' };
+          snapshot.activeSessions = { stale: 'oracle' };
+          snapshot.sessionParents = { stale: 'root' };
+          snapshot.reusableByAgent = {
+            root: {
+              oracle: [{ taskID: 'stale', alias: 'ora-1', running: true }],
+            },
+          };
+        });
+        mounted = await mountClickableSidebar({
+          projectDir: root,
+          sessionID: 'root',
+          data,
+          client: {
+            model: {
+              list: () => {
+                startedModels();
+                return pendingModels;
+              },
             },
           },
-        },
-        navigate: (...args) => navigated.push(args),
-      });
-      await modelStarted;
-      screen = await testRender(
-        () => mounted?.slotPlugin.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await screen.renderOnce();
-      const lines = screen.captureCharFrame().split('\n');
-      const row = lines.findIndex((line) => line.includes('oracle'));
-      expect(lines[row]).not.toMatch(ACTIVITY_FRAME_PATTERN);
-      expect(lines[row]).not.toContain('✦');
-      expect(screen.captureCharFrame()).not.toContain('ora-1');
-      await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
-      expect(navigated).toEqual([]);
-    } finally {
-      releaseModels([]);
-      screen?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+          navigate: (...args) => navigated.push(args),
+        });
+        await modelStarted;
+        screen = await testRender(
+          () => mounted?.slotPlugin.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await screen.renderOnce();
+        const lines = screen.captureCharFrame().split('\n');
+        const row = lines.findIndex((line) => line.includes('oracle'));
+        expect(lines[row]).not.toMatch(ACTIVITY_FRAME_PATTERN);
+        expect(lines[row]).not.toContain('✦');
+        expect(screen.captureCharFrame()).not.toContain('ora-1');
+        await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
+        expect(navigated).toEqual([]);
+      } finally {
+        releaseModels([]);
+        screen?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restore();
+      }
+    });
   });
 
   test('host overlay refreshes immediately when the visible root changes', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-host-scope-'));
-    const restore = withIsolatedDataHome(root);
-    const data = fakeHostData(
-      { id: 'root-a', agent: 'orchestrator', time: { created: 1 } },
-      { id: 'root-b', agent: 'orchestrator', time: { created: 2 } },
-      {
-        id: 'child-a',
-        parentID: 'root-a',
-        agent: 'oracle',
-        outcome: 'succeeded',
-        time: { created: 3, idle: 4 },
-      },
-      {
-        id: 'child-b',
-        parentID: 'root-b',
-        agent: 'explorer',
-        outcome: 'succeeded',
-        time: { created: 5, idle: 6 },
-      },
-    );
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-    let screen: Awaited<ReturnType<typeof testRender>> | undefined;
-    const stat = spyOn(fs.promises, 'stat');
-    try {
-      recordTuiAgentModels(
+    await withTmpDir('host-scope-', async (root) => {
+      const restore = withIsolatedDataHome(root);
+      const data = fakeHostData(
+        { id: 'root-a', agent: 'orchestrator', time: { created: 1 } },
+        { id: 'root-b', agent: 'orchestrator', time: { created: 2 } },
         {
-          agentModels: {
-            orchestrator: 'old',
-            oracle: 'local/model',
-            explorer: 'local/model',
-          },
+          id: 'child-a',
+          parentID: 'root-a',
+          agent: 'oracle',
+          outcome: 'succeeded',
+          time: { created: 3, idle: 4 },
         },
-        root,
+        {
+          id: 'child-b',
+          parentID: 'root-b',
+          agent: 'explorer',
+          outcome: 'succeeded',
+          time: { created: 5, idle: 6 },
+        },
       );
-      mounted = await mountClickableSidebar({
-        projectDir: root,
-        sessionID: 'root-a',
-        data,
-        forceSelectedModel: true,
-        waitForInitialRefresh: true,
-        navigate: () => {},
-      });
-      screen = await testRender(
-        () => mounted?.slotPlugin.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await screen.renderOnce();
-      expect(
-        screen
-          .captureCharFrame()
-          .split('\n')
-          .find((line) => line.includes('oracle')),
-      ).toContain('✦');
-      stat.mockClear();
-      const refreshed = mounted.nextRefresh();
-      mounted.setSessionID('root-b');
-      await screen.renderOnce();
-      expect(
-        stat.mock.calls.some(([file]) => file === getTuiStatePath(root)),
-      ).toBe(true);
-      await refreshed;
-      await screen.renderOnce();
-      const lines = screen.captureCharFrame().split('\n');
-      expect(lines.find((line) => line.includes('explorer'))).toContain('✦');
-      expect(lines.find((line) => line.includes('oracle'))).not.toContain('✦');
-    } finally {
-      stat.mockRestore();
-      screen?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
+      let screen: Awaited<ReturnType<typeof testRender>> | undefined;
+      const stat = spyOn(fs.promises, 'stat');
+      try {
+        recordTuiAgentModels(
+          {
+            agentModels: {
+              orchestrator: 'old',
+              oracle: 'local/model',
+              explorer: 'local/model',
+            },
+          },
+          root,
+        );
+        mounted = await mountClickableSidebar({
+          projectDir: root,
+          sessionID: 'root-a',
+          data,
+          forceSelectedModel: true,
+          waitForInitialRefresh: true,
+          navigate: () => {},
+        });
+        screen = await testRender(
+          () => mounted?.slotPlugin.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await screen.renderOnce();
+        expect(
+          screen
+            .captureCharFrame()
+            .split('\n')
+            .find((line) => line.includes('oracle')),
+        ).toContain('✦');
+        stat.mockClear();
+        const refreshed = mounted.nextRefresh();
+        mounted.setSessionID('root-b');
+        await screen.renderOnce();
+        expect(
+          stat.mock.calls.some(([file]) => file === getTuiStatePath(root)),
+        ).toBe(true);
+        await refreshed;
+        await screen.renderOnce();
+        const lines = screen.captureCharFrame().split('\n');
+        expect(lines.find((line) => line.includes('explorer'))).toContain('✦');
+        expect(lines.find((line) => line.includes('oracle'))).not.toContain(
+          '✦',
+        );
+      } finally {
+        stat.mockRestore();
+        screen?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restore();
+      }
+    });
   });
 
-  test('host finished child shows history and its row navigates', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-host-finished-'));
-    const restore = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    const data = fakeHostData(
-      { id: 'root', agent: 'orchestrator', time: { created: 1 } },
-      {
-        id: 'child',
-        parentID: 'root',
-        agent: 'oracle',
-        outcome: 'succeeded',
-        time: { created: 2, idle: 3 },
-      },
-    );
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-    let screen: Awaited<ReturnType<typeof testRender>> | undefined;
-    try {
-      recordTuiAgentModels(
-        { agentModels: { orchestrator: 'old', oracle: 'local/model' } },
-        root,
+  test('host finished child expands before navigation', async () => {
+    await withTmpDir('host-finished-', async (root) => {
+      const restore = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      const data = fakeHostData(
+        { id: 'root', agent: 'orchestrator', time: { created: 1 } },
+        {
+          id: 'child',
+          parentID: 'root',
+          agent: 'oracle',
+          outcome: 'succeeded',
+          time: { created: 2, idle: 3 },
+        },
       );
-      mounted = await mountClickableSidebar({
-        projectDir: root,
-        sessionID: 'root',
-        data,
-        forceSelectedModel: true,
-        waitForInitialRefresh: true,
-        navigate: (...args) => navigated.push(args),
-      });
-      screen = await testRender(
-        () => mounted?.slotPlugin.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await screen.renderOnce();
-      const lines = screen.captureCharFrame().split('\n');
-      const row = lines.findIndex((line) => line.includes('oracle'));
-      expect(lines[row]).toContain('✦');
-      await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
-      expect(navigated).toEqual([['session', { sessionID: 'child' }]]);
-    } finally {
-      screen?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
+      let screen: Awaited<ReturnType<typeof testRender>> | undefined;
+      try {
+        recordTuiAgentModels(
+          { agentModels: { orchestrator: 'old', oracle: 'local/model' } },
+          root,
+        );
+        mounted = await mountClickableSidebar({
+          projectDir: root,
+          sessionID: 'root',
+          data,
+          forceSelectedModel: true,
+          waitForInitialRefresh: true,
+          navigate: (...args) => navigated.push(args),
+        });
+        screen = await testRender(
+          () => mounted?.slotPlugin.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await screen.renderOnce();
+        const lines = screen.captureCharFrame().split('\n');
+        const row = lines.findIndex((line) => line.includes('oracle'));
+        expect(lines[row]).toContain('✦');
+        expect(lines[row]).toContain('▸1');
+        await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
+        expect(navigated).toEqual([]);
+        await screen.renderOnce();
+        const expanded = screen.captureCharFrame().split('\n');
+        expect(expanded[row]).toContain('▾1');
+        const child = expanded.findIndex((line) => line.includes('ora-1'));
+        expect(child).toBeGreaterThan(-1);
+        await screen.mockMouse.click(expanded[child].indexOf('ora-1'), child);
+        expect(navigated).toEqual([['session', { sessionID: 'child' }]]);
+      } finally {
+        screen?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restore();
+      }
+    });
   });
 
   test('host interrupted child alone gets a coffin in expanded history', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-host-stopped-'));
-    const restore = withIsolatedDataHome(root);
-    const data = fakeHostData(
-      { id: 'root', agent: 'orchestrator', time: { created: 1 } },
-      {
-        id: 'older',
-        parentID: 'root',
-        agent: 'oracle',
-        outcome: 'succeeded',
-        time: { created: 2, idle: 3 },
-      },
-      {
-        id: 'ok',
-        parentID: 'root',
-        agent: 'oracle',
-        outcome: 'succeeded',
-        time: { created: 4, idle: 5 },
-      },
-      {
-        id: 'stopped',
-        parentID: 'root',
-        agent: 'oracle',
-        outcome: 'interrupted',
-        time: { created: 6, idle: 7 },
-      },
-    );
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-    let screen: Awaited<ReturnType<typeof testRender>> | undefined;
-    try {
-      recordTuiAgentModels(
-        { agentModels: { orchestrator: 'old', oracle: 'local/model' } },
-        root,
+    await withTmpDir('host-stopped-', async (root) => {
+      const restore = withIsolatedDataHome(root);
+      const data = fakeHostData(
+        { id: 'root', agent: 'orchestrator', time: { created: 1 } },
+        {
+          id: 'older',
+          parentID: 'root',
+          agent: 'oracle',
+          outcome: 'succeeded',
+          time: { created: 2, idle: 3 },
+        },
+        {
+          id: 'ok',
+          parentID: 'root',
+          agent: 'oracle',
+          outcome: 'succeeded',
+          time: { created: 4, idle: 5 },
+        },
+        {
+          id: 'stopped',
+          parentID: 'root',
+          agent: 'oracle',
+          outcome: 'interrupted',
+          time: { created: 6, idle: 7 },
+        },
       );
-      mounted = await mountClickableSidebar({
-        projectDir: root,
-        sessionID: 'root',
-        data,
-        forceSelectedModel: true,
-        waitForInitialRefresh: true,
-        navigate: () => {},
-      });
-      screen = await testRender(
-        () => mounted?.slotPlugin.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await screen.renderOnce();
-      let lines = screen.captureCharFrame().split('\n');
-      const row = lines.findIndex((line) => line.includes('oracle'));
-      expect(lines[row]).toContain('▸2');
-      await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
-      await screen.renderOnce();
-      lines = screen.captureCharFrame().split('\n');
-      expect(lines.find((line) => line.includes('ora-1'))).toBeUndefined();
-      expect(lines.find((line) => line.includes('ora-2'))).toContain('• ora-2');
-      expect(lines.find((line) => line.includes('ora-3'))).toContain('⚰ ora-3');
-      expect(lines.filter((line) => line.includes('⚰'))).toHaveLength(1);
-    } finally {
-      screen?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
+      let screen: Awaited<ReturnType<typeof testRender>> | undefined;
+      try {
+        recordTuiAgentModels(
+          { agentModels: { orchestrator: 'old', oracle: 'local/model' } },
+          root,
+        );
+        mounted = await mountClickableSidebar({
+          projectDir: root,
+          sessionID: 'root',
+          data,
+          forceSelectedModel: true,
+          waitForInitialRefresh: true,
+          navigate: () => {},
+        });
+        screen = await testRender(
+          () => mounted?.slotPlugin.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await screen.renderOnce();
+        let lines = screen.captureCharFrame().split('\n');
+        const row = lines.findIndex((line) => line.includes('oracle'));
+        expect(lines[row]).toContain('▸2');
+        await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
+        await screen.renderOnce();
+        lines = screen.captureCharFrame().split('\n');
+        expect(lines.find((line) => line.includes('ora-1'))).toBeUndefined();
+        expect(lines.find((line) => line.includes('ora-2'))).toContain(
+          '• ora-2',
+        );
+        expect(lines.find((line) => line.includes('ora-3'))).toContain(
+          '⚰ ora-3',
+        );
+        expect(lines.filter((line) => line.includes('⚰'))).toHaveLength(1);
+      } finally {
+        screen?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restore();
+      }
+    });
   });
 
-  test('host running to idle event preserves a clickable row', async () => {
-    const root = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'omos-host-transition-'),
-    );
-    const restore = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    const data = fakeHostData(
-      { id: 'root', agent: 'orchestrator', time: { created: 1 } },
-      {
-        id: 'child',
-        parentID: 'root',
-        agent: 'oracle',
-        time: { created: 2, busy: 3 },
-      },
-    );
-    data.running.add('child');
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-    let screen: Awaited<ReturnType<typeof testRender>> | undefined;
-    try {
-      recordTuiAgentModels(
-        { agentModels: { orchestrator: 'old', oracle: 'local/model' } },
-        root,
+  test('host running to idle keeps the single child expanded', async () => {
+    await withTmpDir('host-transition-', async (root) => {
+      const restore = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      const data = fakeHostData(
+        { id: 'root', agent: 'orchestrator', time: { created: 1 } },
+        {
+          id: 'child',
+          parentID: 'root',
+          agent: 'oracle',
+          time: { created: 2, busy: 3 },
+        },
       );
-      mounted = await mountClickableSidebar({
-        projectDir: root,
-        sessionID: 'root',
-        data,
-        forceSelectedModel: true,
-        waitForInitialRefresh: true,
-        navigate: (...args) => navigated.push(args),
-      });
-      screen = await testRender(
-        () => mounted?.slotPlugin.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await screen.renderOnce();
-      let lines = screen.captureCharFrame().split('\n');
-      let row = lines.findIndex((line) => line.includes('oracle'));
-      expect(lines[row]).toMatch(ACTIVITY_FRAME_PATTERN);
-      await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
-      expect(navigated).toEqual([['session', { sessionID: 'child' }]]);
-      for (const type of [
-        'session.created',
-        'session.deleted',
-        'session.execution.started',
-        'session.execution.succeeded',
-        'session.execution.failed',
-        'session.execution.interrupted',
-      ]) {
-        expect(data.listeners.get(type)?.size).toBe(1);
+      data.running.add('child');
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
+      let screen: Awaited<ReturnType<typeof testRender>> | undefined;
+      try {
+        recordTuiAgentModels(
+          { agentModels: { orchestrator: 'old', oracle: 'local/model' } },
+          root,
+        );
+        mounted = await mountClickableSidebar({
+          projectDir: root,
+          sessionID: 'root',
+          data,
+          forceSelectedModel: true,
+          waitForInitialRefresh: true,
+          navigate: (...args) => navigated.push(args),
+        });
+        screen = await testRender(
+          () => mounted?.slotPlugin.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await screen.renderOnce();
+        let lines = screen.captureCharFrame().split('\n');
+        let row = lines.findIndex((line) => line.includes('oracle'));
+        expect(lines[row]).toMatch(ACTIVITY_FRAME_PATTERN);
+        expect(lines[row]).toContain('▸1');
+        await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
+        expect(navigated).toEqual([]);
+        await screen.renderOnce();
+        const expanded = screen.captureCharFrame().split('\n');
+        const childRow = expanded.findIndex((line) => line.includes('ora-1'));
+        expect(childRow).toBeGreaterThan(-1);
+        await screen.mockMouse.click(
+          expanded[childRow].indexOf('ora-1') + 1,
+          childRow,
+        );
+        expect(navigated).toEqual([['session', { sessionID: 'child' }]]);
+        for (const type of [
+          'session.created',
+          'session.deleted',
+          'session.execution.started',
+          'session.execution.succeeded',
+          'session.execution.failed',
+          'session.execution.interrupted',
+        ]) {
+          expect(data.listeners.get(type)?.size).toBe(1);
+        }
+        data.running.delete('child');
+        const child = data.sessions.get('child') as HostSessionInfo;
+        expect(child.time.idle).toBeUndefined();
+        expect(child.outcome).toBeUndefined();
+        const refreshed = mounted.nextRefresh();
+        data.emit('session.execution.succeeded');
+        await refreshed;
+        await screen.renderOnce();
+        lines = screen.captureCharFrame().split('\n');
+        row = lines.findIndex((line) => line.includes('oracle'));
+        expect(lines[row]).toContain('✦');
+        expect(lines[row]).toContain('▾1');
+        expect(lines[childRow]).toContain('ora-1');
+        await screen.mockMouse.click(
+          lines[childRow].indexOf('ora-1'),
+          childRow,
+        );
+        expect(navigated).toEqual([
+          ['session', { sessionID: 'child' }],
+          ['session', { sessionID: 'child' }],
+        ]);
+        child.time.idle = 4;
+        child.outcome = 'succeeded';
+        for (const dispose of mounted.disposers.splice(0)) await dispose();
+        expect(data.listeners.get('session.execution.succeeded')?.size).toBe(0);
+      } finally {
+        screen?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restore();
       }
-      data.running.delete('child');
-      const child = data.sessions.get('child') as HostSessionInfo;
-      expect(child.time.idle).toBeUndefined();
-      expect(child.outcome).toBeUndefined();
-      const refreshed = mounted.nextRefresh();
-      data.emit('session.execution.succeeded');
-      await refreshed;
-      await screen.renderOnce();
-      lines = screen.captureCharFrame().split('\n');
-      row = lines.findIndex((line) => line.includes('oracle'));
-      expect(lines[row]).toContain('✦');
-      await screen.mockMouse.click(lines[row].indexOf('oracle') + 1, row);
-      expect(navigated).toEqual([
-        ['session', { sessionID: 'child' }],
-        ['session', { sessionID: 'child' }],
-      ]);
-      child.time.idle = 4;
-      child.outcome = 'succeeded';
-      for (const dispose of mounted.disposers.splice(0)) dispose();
-      expect(data.listeners.get('session.execution.succeeded')?.size).toBe(0);
-    } finally {
-      screen?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 
   test('hover contrasts with the sidebar on matching and transparent themes', async () => {
-    const root = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'omos-transparent-hover-'),
-    );
-    const restore = withIsolatedDataHome(root);
-    const disposers: Array<() => void> = [];
-    const screens: Array<Awaited<ReturnType<typeof testRender>>> = [];
-    try {
-      recordTuiAgentModels({ agentModels: { oracle: 'openai/gpt-6' } }, root);
-      const checkHover = async (transparentTheme: boolean) => {
-        const mounted = await mountClickableSidebar({
-          projectDir: root,
-          sessionID: 'root',
-          transparentTheme,
-          sameSurfaceTheme: !transparentTheme,
-        });
-        disposers.push(...mounted.disposers);
-        const screen = await testRender(
-          () => mounted.slotPlugin?.slots.sidebar_content() as never,
-          { width: 60, height: 18 },
-        );
-        screens.push(screen);
-        await screen.renderOnce();
-        const row = screen
-          .captureCharFrame()
-          .split('\n')
-          .findIndex((line) => line.includes('oracle'));
-        expect(row).toBeGreaterThanOrEqual(0);
-        await screen.mockMouse.moveTo(5, row);
-        await screen.renderOnce();
-        const surface = transparentTheme ? '34,34,34' : '7,54,66';
+    await withTmpDir('transparent-hover-', async (root) => {
+      const restore = withIsolatedDataHome(root);
+      const disposers: Array<() => Promise<void>> = [];
+      const screens: Array<Awaited<ReturnType<typeof testRender>>> = [];
+      try {
+        recordTuiAgentModels({ agentModels: { oracle: 'openai/gpt-6' } }, root);
+        const checkHover = async (transparentTheme: boolean) => {
+          const mounted = await mountClickableSidebar({
+            projectDir: root,
+            sessionID: 'root',
+            transparentTheme,
+            sameSurfaceTheme: !transparentTheme,
+          });
+          disposers.push(...mounted.disposers);
+          const screen = await testRender(
+            () => mounted.slotPlugin?.slots.sidebar_content() as never,
+            { width: 60, height: 18 },
+          );
+          screens.push(screen);
+          await screen.renderOnce();
+          const row = screen
+            .captureCharFrame()
+            .split('\n')
+            .findIndex((line) => line.includes('oracle'));
+          expect(row).toBeGreaterThanOrEqual(0);
+          await screen.mockMouse.moveTo(5, row);
+          await screen.renderOnce();
+          const surface = transparentTheme ? '34,34,34' : '7,54,66';
+          expect(
+            screen.captureSpans().lines[row].spans.some((span) => {
+              const [r, g, b, a] = span.bg.toInts();
+              return a === 255 && [r, g, b].join(',') !== surface;
+            }),
+          ).toBe(true);
+        };
+        await checkHover(false);
+        await checkHover(true);
         expect(
-          screen.captureSpans().lines[row].spans.some((span) => {
-            const [r, g, b, a] = span.bg.toInts();
-            return a === 255 && [r, g, b].join(',') !== surface;
-          }),
-        ).toBe(true);
-      };
-      await checkHover(false);
-      await checkHover(true);
-      expect(
-        (
-          resolveHoverBackground({
-            background: RGBA.fromValues(0, 0, 0, 0.2),
-            text: '#ffffff',
-            hover: RGBA.fromValues(0, 0, 0, 0),
-          }) as RGBA
-        ).a,
-      ).toBe(1);
-    } finally {
-      for (const dispose of disposers) dispose();
-      for (const screen of screens) screen.renderer.destroy();
-      restore();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+          (
+            resolveHoverBackground({
+              background: RGBA.fromValues(0, 0, 0, 0.2),
+              text: '#ffffff',
+              hover: RGBA.fromValues(0, 0, 0, 0),
+            }) as RGBA
+          ).a,
+        ).toBe(1);
+      } finally {
+        for (const dispose of disposers) await dispose();
+        for (const screen of screens) screen.renderer.destroy();
+        restore();
+      }
+    });
   });
 
   function withIsolatedDataHome(root: string): () => void {
@@ -2993,102 +3101,106 @@ describe('clickable sidebar sessions', () => {
   }
 
   test('mounted sidebar heading toggles local content visibility', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-sidebar-toggle-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(path.join(projectDir, '.opencode'), { recursive: true });
-    fs.writeFileSync(
-      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-      '{invalid',
-    );
-    const restoreDataHome = withIsolatedDataHome(root);
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-
-    try {
-      recordTuiAgentModels(
-        { agentModels: { explorer: 'openai/gpt-6-luna-fast' } },
-        projectDir,
+    await withTmpDir('sidebar-toggle-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(path.join(projectDir, '.opencode'), { recursive: true });
+      fs.writeFileSync(
+        path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+        '{invalid',
       );
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 14 },
-      );
+      const restoreDataHome = withIsolatedDataHome(root);
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-      await setup.renderOnce();
-      expect(setup.captureCharFrame()).toContain('OMO-Slim');
-      expect(setup.captureCharFrame()).toMatch(/v\d+\.\d+/);
-      expect(setup.captureCharFrame()).toContain('Config invalid');
-      expect(setup.captureCharFrame()).toContain('explorer');
-      expect(setup.captureCharFrame()).not.toContain('Agents');
-      const openHeader =
-        setup
+      try {
+        recordTuiAgentModels(
+          { agentModels: { explorer: 'openai/gpt-6-luna-fast' } },
+          projectDir,
+        );
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 52, height: 14 },
+        );
+
+        await setup.renderOnce();
+        expect(setup.captureCharFrame()).toContain('OMO-Slim');
+        expect(setup.captureCharFrame()).toMatch(/v\d+\.\d+/);
+        expect(setup.captureCharFrame()).toContain('Config invalid');
+        expect(setup.captureCharFrame()).toContain('explorer');
+        expect(setup.captureCharFrame()).not.toContain('Agents');
+        const openHeader =
+          setup
+            .captureCharFrame()
+            .split('\n')
+            .find((line) => line.includes('OMO-Slim')) ?? '';
+        const openHeaderIndex = setup
           .captureCharFrame()
           .split('\n')
-          .find((line) => line.includes('OMO-Slim')) ?? '';
-      const openHeaderIndex = setup
-        .captureCharFrame()
-        .split('\n')
-        .findIndex((line) => line.includes('OMO-Slim'));
-      expect(
-        setup
-          .captureSpans()
-          .lines[openHeaderIndex]?.spans.find((span) => span.text.includes('▼'))
-          ?.fg.toInts(),
-      ).toEqual([255, 255, 255, 255]);
-      expect(openHeader.indexOf('▼')).toBeGreaterThanOrEqual(0);
-      expect(openHeader.indexOf('▼')).toBeLessThan(
-        openHeader.indexOf('OMO-Slim'),
-      );
+          .findIndex((line) => line.includes('OMO-Slim'));
+        expect(
+          setup
+            .captureSpans()
+            .lines[openHeaderIndex]?.spans.find((span) =>
+              span.text.includes('▼'),
+            )
+            ?.fg.toInts(),
+        ).toEqual([255, 255, 255, 255]);
+        expect(openHeader.indexOf('▼')).toBeGreaterThanOrEqual(0);
+        expect(openHeader.indexOf('▼')).toBeLessThan(
+          openHeader.indexOf('OMO-Slim'),
+        );
 
-      const header = setup
-        .captureCharFrame()
-        .split('\n')
-        .findIndex((line) => line.includes('OMO-Slim'));
-      await setup.mockMouse.click(2, header);
-      await setup.renderOnce();
-
-      expect(setup.captureCharFrame()).toContain('OMO-Slim');
-      expect(setup.captureCharFrame()).toMatch(/v\d+\.\d+/);
-      expect(setup.captureCharFrame()).not.toContain('Config invalid');
-      expect(setup.captureCharFrame()).not.toContain('explorer');
-      expect(setup.captureCharFrame()).not.toContain('Agents');
-      const closedHeader =
-        setup
+        const header = setup
           .captureCharFrame()
           .split('\n')
-          .find((line) => line.includes('OMO-Slim')) ?? '';
-      expect(closedHeader.indexOf('▶')).toBeGreaterThanOrEqual(0);
-      expect(closedHeader.indexOf('▶')).toBeLessThan(
-        closedHeader.indexOf('OMO-Slim'),
-      );
+          .findIndex((line) => line.includes('OMO-Slim'));
+        await setup.mockMouse.click(2, header);
+        await setup.renderOnce();
 
-      await setup.mockMouse.click(2, header);
-      await setup.renderOnce();
-      expect(setup.captureCharFrame()).toContain('Config invalid');
-      expect(setup.captureCharFrame()).toContain('explorer');
-      expect(
-        setup
-          .captureCharFrame()
-          .split('\n')
-          .find((line) => line.includes('OMO-Slim'))
-          ?.indexOf('▼'),
-      ).toBeLessThan(
-        setup
-          .captureCharFrame()
-          .split('\n')
-          .find((line) => line.includes('OMO-Slim'))
-          ?.indexOf('OMO-Slim') ?? -1,
-      );
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        expect(setup.captureCharFrame()).toContain('OMO-Slim');
+        expect(setup.captureCharFrame()).toMatch(/v\d+\.\d+/);
+        expect(setup.captureCharFrame()).not.toContain('Config invalid');
+        expect(setup.captureCharFrame()).not.toContain('explorer');
+        expect(setup.captureCharFrame()).not.toContain('Agents');
+        const closedHeader =
+          setup
+            .captureCharFrame()
+            .split('\n')
+            .find((line) => line.includes('OMO-Slim')) ?? '';
+        expect(closedHeader.indexOf('▶')).toBeGreaterThanOrEqual(0);
+        expect(closedHeader.indexOf('▶')).toBeLessThan(
+          closedHeader.indexOf('OMO-Slim'),
+        );
+
+        await setup.mockMouse.click(2, header);
+        await setup.renderOnce();
+        expect(setup.captureCharFrame()).toContain('Config invalid');
+        expect(setup.captureCharFrame()).toContain('explorer');
+        expect(
+          setup
+            .captureCharFrame()
+            .split('\n')
+            .find((line) => line.includes('OMO-Slim'))
+            ?.indexOf('▼'),
+        ).toBeLessThan(
+          setup
+            .captureCharFrame()
+            .split('\n')
+            .find((line) => line.includes('OMO-Slim'))
+            ?.indexOf('OMO-Slim') ?? -1,
+        );
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
   test('preset row shows a differing session preset with the default as a suffix, hovers, and activates', async () => {
@@ -3140,79 +3252,12 @@ describe('clickable sidebar sessions', () => {
   });
 
   test('sidebar heading never highlights on hover but still toggles on click', async () => {
-    const root = fs.mkdtempSync(
-      path.join(os.tmpdir(), 'omos-sidebar-nohover-'),
-    );
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(path.join(projectDir, '.opencode'), { recursive: true });
-    fs.writeFileSync(
-      path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-      '{invalid',
-    );
-    const restoreDataHome = withIsolatedDataHome(root);
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
-
-    try {
-      recordTuiAgentModels(
-        { agentModels: { explorer: 'openai/gpt-6-luna-fast' } },
-        projectDir,
-      );
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 14 },
-      );
-
-      await setup.renderOnce();
-      const frame = setup.captureCharFrame().split('\n');
-      const header = frame.findIndex((line) => line.includes('OMO-Slim'));
-      expect(header).toBeGreaterThan(-1);
-      const headerCol = Math.max(frame[header].indexOf('OMO-Slim'), 0);
-      const agentRow = frame.findIndex((line) => line.includes('explorer'));
-      expect(agentRow).toBeGreaterThan(-1);
-
-      const bgOf = (row: number) =>
-        setup
-          ?.captureSpans()
-          .lines[row]?.spans.map((span) => [
-            span.bg.r,
-            span.bg.g,
-            span.bg.b,
-            span.bg.a,
-          ]);
-      // Park the pointer away from the header so the baseline is unhovered.
-      await setup.mockMouse.moveTo(2, agentRow);
-      await setup.renderOnce();
-      const beforeHover = bgOf(header);
-      await setup.mockMouse.moveTo(headerCol + 2, header);
-      await setup.renderOnce();
-      expect(bgOf(header)).toEqual(beforeHover);
-
-      // Activation is intact: clicking still collapses the sidebar.
-      await setup.mockMouse.click(2, header);
-      await setup.renderOnce();
-      expect(setup.captureCharFrame()).toContain('OMO-Slim');
-      expect(setup.captureCharFrame()).not.toContain('explorer');
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test('places the session disclosure after the agent name in both layouts', async () => {
-    for (const compactSidebar of [true, false]) {
-      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-sidebar-row-'));
+    await withTmpDir('sidebar-nohover-', async (root) => {
       const projectDir = path.join(root, 'project');
       fs.mkdirSync(path.join(projectDir, '.opencode'), { recursive: true });
       fs.writeFileSync(
         path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-        JSON.stringify({ compactSidebar }),
+        '{invalid',
       );
       const restoreDataHome = withIsolatedDataHome(root);
       let setup: Awaited<ReturnType<typeof testRender>> | undefined;
@@ -3222,624 +3267,742 @@ describe('clickable sidebar sessions', () => {
 
       try {
         recordTuiAgentModels(
-          { agentModels: { oracle: 'openai/gpt-6-luna-fast' } },
+          { agentModels: { explorer: 'openai/gpt-6-luna-fast' } },
           projectDir,
         );
-        for (const sessionID of ['ora-1', 'ora-2']) {
-          recordTuiSessionParent(sessionID, 'conv-1', projectDir);
-          recordTuiAgentActivity(
-            { sessionID, agentName: 'oracle', active: true },
-            projectDir,
-          );
-        }
         mounted = await mountClickableSidebar({
           projectDir,
           sessionID: 'conv-1',
-          navigate: () => {},
         });
         setup = await testRender(
           () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-          { width: 100, height: 16 },
+          { width: 52, height: 14 },
         );
 
         await setup.renderOnce();
-        const agentLine = setup
-          .captureCharFrame()
-          .split('\n')
-          .find((line) => line.includes('oracle'));
-        expect(agentLine).toBeDefined();
-        expect(agentLine).toMatch(/oracle ▸2/);
+        const frame = setup.captureCharFrame().split('\n');
+        const header = frame.findIndex((line) => line.includes('OMO-Slim'));
+        expect(header).toBeGreaterThan(-1);
+        const headerCol = Math.max(frame[header].indexOf('OMO-Slim'), 0);
+        const agentRow = frame.findIndex((line) => line.includes('explorer'));
+        expect(agentRow).toBeGreaterThan(-1);
 
-        const agentCol = agentLine?.indexOf('oracle') ?? -1;
-        expect(agentCol).toBeGreaterThanOrEqual(0);
-        const agentRow = setup
-          .captureCharFrame()
-          .split('\n')
-          .findIndex((line) => line.includes('oracle'));
-        await setup.mockMouse.click(agentCol + 1, agentRow);
+        const bgOf = (row: number) =>
+          setup
+            ?.captureSpans()
+            .lines[row]?.spans.map((span) => [
+              span.bg.r,
+              span.bg.g,
+              span.bg.b,
+              span.bg.a,
+            ]);
+        // Park the pointer away from the header so the baseline is unhovered.
+        await setup.mockMouse.moveTo(2, agentRow);
         await setup.renderOnce();
-        const expandedAgentLine = setup
-          .captureCharFrame()
-          .split('\n')
-          .find((line) => line.includes('oracle'));
-        expect(expandedAgentLine).toMatch(/oracle ▾2/);
+        const beforeHover = bgOf(header);
+        await setup.mockMouse.moveTo(headerCol + 2, header);
+        await setup.renderOnce();
+        expect(bgOf(header)).toEqual(beforeHover);
+
+        // Activation is intact: clicking still collapses the sidebar.
+        await setup.mockMouse.click(2, header);
+        await setup.renderOnce();
+        expect(setup.captureCharFrame()).toContain('OMO-Slim');
+        expect(setup.captureCharFrame()).not.toContain('explorer');
       } finally {
         setup?.renderer.destroy();
-        for (const dispose of mounted?.disposers ?? []) dispose();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
         restoreDataHome();
-        fs.rmSync(root, { recursive: true, force: true });
       }
+    });
+  });
+
+  test('places the session disclosure after the agent name in both layouts', async () => {
+    for (const compactSidebar of [true, false]) {
+      await withTmpDir('sidebar-row-', async (root) => {
+        const projectDir = path.join(root, 'project');
+        fs.mkdirSync(path.join(projectDir, '.opencode'), { recursive: true });
+        fs.writeFileSync(
+          path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+          JSON.stringify({ compactSidebar }),
+        );
+        const restoreDataHome = withIsolatedDataHome(root);
+        let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+        let mounted:
+          | Awaited<ReturnType<typeof mountClickableSidebar>>
+          | undefined;
+
+        try {
+          recordTuiAgentModels(
+            { agentModels: { oracle: 'openai/gpt-6-luna-fast' } },
+            projectDir,
+          );
+          for (const sessionID of ['ora-1', 'ora-2']) {
+            recordTuiSessionParent(sessionID, 'conv-1', projectDir);
+            recordTuiAgentActivity(
+              { sessionID, agentName: 'oracle', active: true },
+              projectDir,
+            );
+          }
+          mounted = await mountClickableSidebar({
+            projectDir,
+            sessionID: 'conv-1',
+            navigate: () => {},
+          });
+          setup = await testRender(
+            () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+            { width: 100, height: 16 },
+          );
+
+          await setup.renderOnce();
+          const agentLine = setup
+            .captureCharFrame()
+            .split('\n')
+            .find((line) => line.includes('oracle'));
+          expect(agentLine).toBeDefined();
+          expect(agentLine).toMatch(/oracle ▸2/);
+
+          const agentCol = agentLine?.indexOf('oracle') ?? -1;
+          expect(agentCol).toBeGreaterThanOrEqual(0);
+          const agentRow = setup
+            .captureCharFrame()
+            .split('\n')
+            .findIndex((line) => line.includes('oracle'));
+          await setup.mockMouse.click(agentCol + 1, agentRow);
+          await setup.renderOnce();
+          const expandedAgentLine = setup
+            .captureCharFrame()
+            .split('\n')
+            .find((line) => line.includes('oracle'));
+          expect(expandedAgentLine).toMatch(/oracle ▾2/);
+        } finally {
+          setup?.renderer.destroy();
+          for (const dispose of mounted?.disposers ?? []) await dispose();
+          restoreDataHome();
+        }
+      });
     }
   });
 
-  test('mounted sidebar: 1 session navigates (v2)', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-click-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
-    const restoreDataHome = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
+  test('mounted sidebar: a single running session expands before navigation (v2)', async () => {
+    await withTmpDir('click-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
+      const restoreDataHome = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-    try {
-      recordTuiAgentModels(
-        { agentModels: { oracle: 'openai/gpt-6' } },
-        projectDir,
-      );
-      recordTuiSessionParent('ora-only', 'conv-1', projectDir);
-      recordTuiAgentActivity(
-        {
-          sessionID: 'ora-only',
-          agentName: 'oracle',
-          active: true,
-          details: { alias: 'ora-1', status: 'busy' },
-        },
-        projectDir,
-      );
+      try {
+        recordTuiAgentModels(
+          { agentModels: { oracle: 'openai/gpt-6' } },
+          projectDir,
+        );
+        recordTuiSessionParent('ora-only', 'conv-1', projectDir);
+        recordTuiAgentActivity(
+          {
+            sessionID: 'ora-only',
+            agentName: 'oracle',
+            active: true,
+            details: { alias: 'ora-1', status: 'busy' },
+          },
+          projectDir,
+        );
 
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-        navigate: (...args) => {
-          navigated.push(args);
-        },
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await setup.renderOnce();
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+          navigate: (...args) => {
+            navigated.push(args);
+          },
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await setup.renderOnce();
 
-      const lines = setup.captureCharFrame().split('\n');
-      const oracleRow = lines.findIndex((l) => l.includes('oracle'));
-      expect(oracleRow).toBeGreaterThan(-1);
-      const col = Math.max(lines[oracleRow].indexOf('oracle'), 0);
-      await setup.mockMouse.click(col + 2, oracleRow);
-      expect(navigated).toEqual([['session', { sessionID: 'ora-only' }]]);
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        const lines = setup.captureCharFrame().split('\n');
+        const oracleRow = lines.findIndex((l) => l.includes('oracle'));
+        expect(oracleRow).toBeGreaterThan(-1);
+        const col = Math.max(lines[oracleRow].indexOf('oracle'), 0);
+        await setup.mockMouse.click(col + 2, oracleRow);
+        expect(navigated).toEqual([]);
+        await setup.renderOnce();
+        const expanded = setup.captureCharFrame().split('\n');
+        expect(expanded[oracleRow]).toContain('▾1');
+        const child = expanded.findIndex((line) => line.includes('ora-1'));
+        expect(child).toBeGreaterThan(-1);
+        await setup.mockMouse.click(
+          expanded[child].indexOf('ora-1') + 1,
+          child,
+        );
+        expect(navigated).toEqual([['session', { sessionID: 'ora-only' }]]);
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
   test('mounted sidebar: N sessions expand on first click, child click navigates', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-click-n-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
-    const restoreDataHome = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
+    await withTmpDir('click-n-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
+      const restoreDataHome = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-    try {
-      recordTuiAgentModels(
-        { agentModels: { oracle: 'openai/gpt-6' } },
-        projectDir,
-      );
-      recordTuiSessionParent('ora-a', 'conv-1', projectDir);
-      recordTuiSessionParent('ora-b', 'conv-1', projectDir);
-      recordTuiAgentActivity(
-        {
-          sessionID: 'ora-a',
-          agentName: 'oracle',
-          active: true,
-          details: {
-            alias: 'ora-1',
-            status: 'busy',
-          },
-        },
-        projectDir,
-      );
-      recordTuiAgentActivity(
-        {
-          sessionID: 'ora-b',
-          agentName: 'oracle',
-          active: true,
-          details: {
-            alias: 'ora-2',
-            status: 'retry',
-          },
-        },
-        projectDir,
-      );
-
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-        navigate: (...args) => {
-          navigated.push(args);
-        },
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 80, height: 18 },
-      );
-      await setup.renderOnce();
-
-      let lines = setup.captureCharFrame().split('\n');
-      const oracleRow = lines.findIndex((l) => l.includes('oracle'));
-      expect(oracleRow).toBeGreaterThan(-1);
-      const col = Math.max(lines[oracleRow].indexOf('oracle'), 0);
-      await setup.mockMouse.click(col + 2, oracleRow);
-      expect(navigated).toEqual([]);
-
-      await setup.renderOnce();
-      lines = setup.captureCharFrame().split('\n');
-      const childRow = lines.findIndex((l) => l.includes('ora-1'));
-      expect(childRow).toBeGreaterThan(-1);
-      const firstChildLine = lines[childRow];
-      const secondChildRow = lines.findIndex(
-        (line, index) => index > childRow && line.includes('ora-2'),
-      );
-      expect(secondChildRow).toBeGreaterThan(childRow);
-      const secondChildLine = lines[secondChildRow];
-      const firstIndicator = firstChildLine.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/)?.[0];
-      const secondIndicator = secondChildLine.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/)?.[0];
-      expect(firstIndicator).toBeDefined();
-      expect(secondIndicator).toBeDefined();
-      expect(firstChildLine.indexOf(firstIndicator ?? '')).toBeLessThan(
-        firstChildLine.indexOf('ora-1'),
-      );
-      expect(secondChildLine.indexOf(secondIndicator ?? '')).toBeLessThan(
-        secondChildLine.indexOf('ora-2'),
-      );
-      expect(firstChildLine).not.toContain('active');
-      expect(secondChildLine).not.toContain('retrying');
-
-      const beforeHover = setup
-        .captureSpans()
-        .lines.map((line) =>
-          line.spans.map((span) => [
-            span.bg.r,
-            span.bg.g,
-            span.bg.b,
-            span.bg.a,
-          ]),
+      try {
+        recordTuiAgentModels(
+          { agentModels: { oracle: 'openai/gpt-6' } },
+          projectDir,
         );
-      const childCol = Math.max(lines[childRow].indexOf('ora-1'), 0);
-      await setup.mockMouse.moveTo(childCol + 1, childRow);
-      await setup.renderOnce();
-      const afterHover = setup
-        .captureSpans()
-        .lines.map((line) =>
-          line.spans.map((span) => [
-            span.bg.r,
-            span.bg.g,
-            span.bg.b,
-            span.bg.a,
-          ]),
+        recordTuiSessionParent('ora-a', 'conv-1', projectDir);
+        recordTuiSessionParent('ora-b', 'conv-1', projectDir);
+        recordTuiAgentActivity(
+          {
+            sessionID: 'ora-a',
+            agentName: 'oracle',
+            active: true,
+            details: {
+              alias: 'ora-1',
+              status: 'busy',
+            },
+          },
+          projectDir,
         );
-      expect(afterHover[childRow]).not.toEqual(beforeHover[childRow]);
-      expect(afterHover[secondChildRow]).toEqual(beforeHover[secondChildRow]);
-      await setup.mockMouse.click(childCol + 1, childRow);
-      expect(navigated).toEqual([['session', { sessionID: 'ora-a' }]]);
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        recordTuiAgentActivity(
+          {
+            sessionID: 'ora-b',
+            agentName: 'oracle',
+            active: true,
+            details: {
+              alias: 'ora-2',
+              status: 'retry',
+            },
+          },
+          projectDir,
+        );
+
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+          navigate: (...args) => {
+            navigated.push(args);
+          },
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 80, height: 18 },
+        );
+        await setup.renderOnce();
+
+        let lines = setup.captureCharFrame().split('\n');
+        const oracleRow = lines.findIndex((l) => l.includes('oracle'));
+        expect(oracleRow).toBeGreaterThan(-1);
+        const col = Math.max(lines[oracleRow].indexOf('oracle'), 0);
+        await setup.mockMouse.click(col + 2, oracleRow);
+        expect(navigated).toEqual([]);
+
+        await setup.renderOnce();
+        lines = setup.captureCharFrame().split('\n');
+        const childRow = lines.findIndex((l) => l.includes('ora-1'));
+        expect(childRow).toBeGreaterThan(-1);
+        const firstChildLine = lines[childRow];
+        const secondChildRow = lines.findIndex(
+          (line, index) => index > childRow && line.includes('ora-2'),
+        );
+        expect(secondChildRow).toBeGreaterThan(childRow);
+        const secondChildLine = lines[secondChildRow];
+        const firstIndicator = firstChildLine.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/)?.[0];
+        const secondIndicator = secondChildLine.match(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/)?.[0];
+        expect(firstIndicator).toBeDefined();
+        expect(secondIndicator).toBeDefined();
+        expect(firstChildLine.indexOf(firstIndicator ?? '')).toBeLessThan(
+          firstChildLine.indexOf('ora-1'),
+        );
+        expect(secondChildLine.indexOf(secondIndicator ?? '')).toBeLessThan(
+          secondChildLine.indexOf('ora-2'),
+        );
+        expect(firstChildLine).not.toContain('active');
+        expect(secondChildLine).not.toContain('retrying');
+
+        const beforeHover = setup
+          .captureSpans()
+          .lines.map((line) =>
+            line.spans.map((span) => [
+              span.bg.r,
+              span.bg.g,
+              span.bg.b,
+              span.bg.a,
+            ]),
+          );
+        const childCol = Math.max(lines[childRow].indexOf('ora-1'), 0);
+        await setup.mockMouse.moveTo(childCol + 1, childRow);
+        await setup.renderOnce();
+        const afterHover = setup
+          .captureSpans()
+          .lines.map((line) =>
+            line.spans.map((span) => [
+              span.bg.r,
+              span.bg.g,
+              span.bg.b,
+              span.bg.a,
+            ]),
+          );
+        expect(afterHover[childRow]).not.toEqual(beforeHover[childRow]);
+        expect(afterHover[secondChildRow]).toEqual(beforeHover[secondChildRow]);
+        await setup.mockMouse.click(childCol + 1, childRow);
+        expect(navigated).toEqual([['session', { sessionID: 'ora-a' }]]);
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
   test('mounted sidebar without navigate does not act', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-click-none-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
-    const restoreDataHome = withIsolatedDataHome(root);
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
+    await withTmpDir('click-none-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
+      const restoreDataHome = withIsolatedDataHome(root);
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-    try {
-      recordTuiAgentModels(
-        { agentModels: { oracle: 'openai/gpt-6' } },
-        projectDir,
-      );
-      recordTuiSessionParent('ora-only', 'conv-1', projectDir);
-      recordTuiAgentActivity(
-        {
-          sessionID: 'ora-only',
-          agentName: 'oracle',
-          active: true,
-          details: { alias: 'ora-1', status: 'busy' },
-        },
-        projectDir,
-      );
-      // A reusable entry exists, but without navigate the dot must not
-      // render at all (decision: no navigate, no dot).
-      updateSnapshot(projectDir, (snapshot) => {
-        snapshot.reusableByAgent = {
-          'conv-1': {
-            oracle: [
-              {
-                taskID: 'ora-old',
-                alias: 'ora-1',
-                terminalState: 'completed',
-                lastUsedAt: 300,
-              },
-            ],
+      try {
+        recordTuiAgentModels(
+          { agentModels: { oracle: 'openai/gpt-6' } },
+          projectDir,
+        );
+        recordTuiSessionParent('ora-only', 'conv-1', projectDir);
+        recordTuiAgentActivity(
+          {
+            sessionID: 'ora-only',
+            agentName: 'oracle',
+            active: true,
+            details: { alias: 'ora-1', status: 'busy' },
           },
-        };
-      });
+          projectDir,
+        );
+        // A reusable entry exists, but without navigate the dot must not
+        // render at all (decision: no navigate, no dot).
+        updateSnapshot(projectDir, (snapshot) => {
+          snapshot.reusableByAgent = {
+            'conv-1': {
+              oracle: [
+                {
+                  taskID: 'ora-old',
+                  alias: 'ora-1',
+                  terminalState: 'completed',
+                  lastUsedAt: 300,
+                },
+              ],
+            },
+          };
+        });
 
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await setup.renderOnce();
-      const frame = setup.captureCharFrame();
-      expect(frame).not.toContain('✦');
-      const lines = frame.split('\n');
-      const oracleRow = lines.findIndex((l) => l.includes('oracle'));
-      expect(oracleRow).toBeGreaterThan(-1);
-      await setup.mockMouse.click(2, oracleRow);
-      await setup.renderOnce();
-      expect(setup.captureCharFrame()).not.toContain('ora-1');
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await setup.renderOnce();
+        const frame = setup.captureCharFrame();
+        expect(frame).not.toContain('✦');
+        const lines = frame.split('\n');
+        const oracleRow = lines.findIndex((l) => l.includes('oracle'));
+        expect(oracleRow).toBeGreaterThan(-1);
+        await setup.mockMouse.click(2, oracleRow);
+        await setup.renderOnce();
+        expect(setup.captureCharFrame()).not.toContain('ora-1');
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
-  test('mounted sidebar: idle row with history is clickable on the whole line', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-dot-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
-    const restoreDataHome = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
+  test('mounted sidebar: the whole idle row toggles a single past run', async () => {
+    await withTmpDir('dot-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
+      const restoreDataHome = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-    try {
-      recordTuiAgentModels(
-        { agentModels: { oracle: 'openai/gpt-6' } },
-        projectDir,
-      );
-      // Idle history only: no live session. The whole highlighted row
-      // must navigate, not just the glyph.
-      updateSnapshot(projectDir, (snapshot) => {
-        snapshot.reusableByAgent = {
-          'conv-1': {
-            oracle: [
-              {
-                taskID: 'ora-latest',
-                alias: 'ora-1',
-                terminalState: 'completed',
-                lastUsedAt: 300,
-              },
-            ],
+      try {
+        recordTuiAgentModels(
+          { agentModels: { oracle: 'openai/gpt-6' } },
+          projectDir,
+        );
+        // With no live session, the agent name and arrow both toggle history.
+        updateSnapshot(projectDir, (snapshot) => {
+          snapshot.reusableByAgent = {
+            'conv-1': {
+              oracle: [
+                {
+                  taskID: 'ora-latest',
+                  alias: 'ora-1',
+                  terminalState: 'completed',
+                  lastUsedAt: 300,
+                },
+              ],
+            },
+          };
+        });
+
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+          navigate: (...args) => {
+            navigated.push(args);
           },
-        };
-      });
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await setup.renderOnce();
 
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-        navigate: (...args) => {
-          navigated.push(args);
-        },
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await setup.renderOnce();
+        const lines = setup.captureCharFrame().split('\n');
+        const oracleRow = lines.findIndex((l) => l.includes('oracle'));
+        expect(oracleRow).toBeGreaterThan(-1);
+        const nameCol = lines[oracleRow].indexOf('oracle');
+        const starCol = lines[oracleRow].indexOf('✦');
+        expect(starCol).toBeGreaterThanOrEqual(0);
+        expect(starCol).toBeLessThan(nameCol);
+        expect(lines[oracleRow]).toContain('▸1');
 
-      const lines = setup.captureCharFrame().split('\n');
-      const oracleRow = lines.findIndex((l) => l.includes('oracle'));
-      expect(oracleRow).toBeGreaterThan(-1);
-      const nameCol = lines[oracleRow].indexOf('oracle');
-      const starCol = lines[oracleRow].indexOf('✦');
-      expect(starCol).toBeGreaterThanOrEqual(0);
-      expect(starCol).toBeLessThan(nameCol);
+        await setup.mockMouse.click(nameCol + 1, oracleRow);
+        expect(navigated).toEqual([]);
+        await setup.renderOnce();
+        const expanded = setup.captureCharFrame().split('\n');
+        expect(expanded[oracleRow]).toContain('▾1');
+        const child = expanded.findIndex((line) => line.includes('ora-1'));
+        expect(child).toBeGreaterThan(-1);
+        await setup.mockMouse.click(expanded[child].indexOf('ora-1'), child);
+        expect(navigated).toEqual([['session', { sessionID: 'ora-latest' }]]);
 
-      await setup.mockMouse.click(nameCol + 1, oracleRow);
-      expect(navigated).toEqual([['session', { sessionID: 'ora-latest' }]]);
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        await setup.mockMouse.click(
+          expanded[oracleRow].indexOf('▾'),
+          oracleRow,
+        );
+        await setup.renderOnce();
+        expect(setup.captureCharFrame()).toContain('oracle ▸1');
+        expect(setup.captureCharFrame()).not.toContain('ora-1');
+        expect(navigated).toHaveLength(1);
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
   test('mounted sidebar marks only the stopped session row with ⚰', async () => {
     expect(Bun.stringWidth(STATUS_STOPPED_GLYPH)).toBe(1);
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-stopped-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
-    const restoreDataHome = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
+    await withTmpDir('stopped-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
+      const restoreDataHome = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-    try {
-      recordTuiAgentModels(
-        { agentModels: { oracle: 'openai/gpt-6', fixer: 'openai/gpt-6' } },
-        projectDir,
-      );
-      updateSnapshot(projectDir, (snapshot) => {
-        snapshot.reusableByAgent = {
-          'conv-1': {
-            oracle: [
-              {
-                taskID: 'ses_stopped',
-                alias: 'ora-2',
-                terminalState: 'stopped',
-                lastUsedAt: 400,
-              },
-              {
-                taskID: 'ses_completed',
-                alias: 'ora-1',
-                terminalState: 'completed',
-                lastUsedAt: 300,
-              },
-            ],
-            fixer: [
-              {
-                taskID: 'ses_only_stopped',
-                alias: 'fix-1',
-                terminalState: 'stopped',
-                lastUsedAt: 500,
-              },
-            ],
-          },
-        };
-      });
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-        navigate: (...args) => navigated.push(args),
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await setup.renderOnce();
-      let lines = setup.captureCharFrame().split('\n');
-      const oracleRow = lines.findIndex((line) => line.includes('oracle'));
-      const fixerRow = lines.findIndex((line) => line.includes('fixer'));
-      expect(oracleRow).toBeGreaterThan(-1);
-      expect(fixerRow).toBeGreaterThan(-1);
-      expect(lines[fixerRow]).toContain('✦');
-      expect(lines[fixerRow]).not.toContain('⚰');
-      expect(lines[oracleRow]).toContain('✦');
-      expect(lines[oracleRow]).not.toContain('⚰');
-      expect(setup.captureCharFrame()).not.toContain('⚰');
-      await setup.mockMouse.click(
-        lines[fixerRow].indexOf('fixer') + 1,
-        fixerRow,
-      );
-      expect(navigated).toEqual([
-        ['session', { sessionID: 'ses_only_stopped' }],
-      ]);
-      await setup.mockMouse.click(
-        lines[oracleRow].indexOf('oracle') + 1,
-        oracleRow,
-      );
-      await setup.renderOnce();
-      lines = setup.captureCharFrame().split('\n');
-      const completedRow = lines.findIndex((line) => line.includes('ora-1'));
-      const stoppedRow = lines.findIndex((line) => line.includes('ora-2'));
-      expect(completedRow).toBeGreaterThan(-1);
-      expect(stoppedRow).toBeGreaterThan(-1);
-      expect(lines[completedRow]).toContain('• ora-1');
-      expect(lines[stoppedRow]).toContain('⚰ ora-2');
-      expect(lines[oracleRow]).toContain('✦');
-      expect(lines[oracleRow]).not.toContain('⚰');
-      const spans = setup.captureSpans().lines;
-      const glyphColor = (row: number, glyph: string) =>
-        spans[row]?.spans
-          .find((span) => span.text.includes(glyph))
-          ?.fg.toInts();
-      expect(glyphColor(completedRow, STATUS_DOT_GLYPH)).toBeDefined();
-      expect(glyphColor(stoppedRow, STATUS_STOPPED_GLYPH)).toEqual(
-        glyphColor(completedRow, STATUS_DOT_GLYPH),
-      );
-      await setup.mockMouse.click(
-        lines[stoppedRow].indexOf('ora-2'),
-        stoppedRow,
-      );
-      expect(navigated.at(-1)).toEqual([
-        'session',
-        { sessionID: 'ses_stopped' },
-      ]);
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+      try {
+        recordTuiAgentModels(
+          { agentModels: { oracle: 'openai/gpt-6', fixer: 'openai/gpt-6' } },
+          projectDir,
+        );
+        updateSnapshot(projectDir, (snapshot) => {
+          snapshot.reusableByAgent = {
+            'conv-1': {
+              oracle: [
+                {
+                  taskID: 'ses_stopped',
+                  alias: 'ora-2',
+                  terminalState: 'stopped',
+                  lastUsedAt: 400,
+                },
+                {
+                  taskID: 'ses_completed',
+                  alias: 'ora-1',
+                  terminalState: 'completed',
+                  lastUsedAt: 300,
+                },
+              ],
+              fixer: [
+                {
+                  taskID: 'ses_only_stopped',
+                  alias: 'fix-1',
+                  terminalState: 'stopped',
+                  lastUsedAt: 500,
+                },
+              ],
+            },
+          };
+        });
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+          navigate: (...args) => navigated.push(args),
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await setup.renderOnce();
+        let lines = setup.captureCharFrame().split('\n');
+        const oracleRow = lines.findIndex((line) => line.includes('oracle'));
+        const fixerRow = lines.findIndex((line) => line.includes('fixer'));
+        expect(oracleRow).toBeGreaterThan(-1);
+        expect(fixerRow).toBeGreaterThan(-1);
+        expect(lines[fixerRow]).toContain('✦');
+        expect(lines[fixerRow]).toContain('▸1');
+        expect(lines[fixerRow]).not.toContain('⚰');
+        expect(lines[oracleRow]).toContain('✦');
+        expect(lines[oracleRow]).not.toContain('⚰');
+        expect(setup.captureCharFrame()).not.toContain('⚰');
+        await setup.mockMouse.click(
+          lines[fixerRow].indexOf('fixer') + 1,
+          fixerRow,
+        );
+        expect(navigated).toEqual([]);
+        await setup.renderOnce();
+        lines = setup.captureCharFrame().split('\n');
+        expect(lines[fixerRow]).toContain('▾1');
+        const onlyStopped = lines.findIndex((line) => line.includes('fix-1'));
+        expect(lines[onlyStopped]).toContain('⚰ fix-1');
+        await setup.mockMouse.click(
+          lines[onlyStopped].indexOf('fix-1'),
+          onlyStopped,
+        );
+        expect(navigated).toEqual([
+          ['session', { sessionID: 'ses_only_stopped' }],
+        ]);
+        await setup.mockMouse.click(
+          lines[oracleRow].indexOf('oracle') + 1,
+          oracleRow,
+        );
+        await setup.renderOnce();
+        lines = setup.captureCharFrame().split('\n');
+        const completedRow = lines.findIndex((line) => line.includes('ora-1'));
+        const stoppedRow = lines.findIndex((line) => line.includes('ora-2'));
+        expect(completedRow).toBeGreaterThan(-1);
+        expect(stoppedRow).toBeGreaterThan(-1);
+        expect(lines[completedRow]).toContain('• ora-1');
+        expect(lines[stoppedRow]).toContain('⚰ ora-2');
+        expect(lines[oracleRow]).toContain('✦');
+        expect(lines[oracleRow]).not.toContain('⚰');
+        const spans = setup.captureSpans().lines;
+        const glyphColor = (row: number, glyph: string) =>
+          spans[row]?.spans
+            .find((span) => span.text.includes(glyph))
+            ?.fg.toInts();
+        expect(glyphColor(completedRow, STATUS_DOT_GLYPH)).toBeDefined();
+        expect(glyphColor(stoppedRow, STATUS_STOPPED_GLYPH)).toEqual(
+          glyphColor(completedRow, STATUS_DOT_GLYPH),
+        );
+        await setup.mockMouse.click(
+          lines[stoppedRow].indexOf('ora-2'),
+          stoppedRow,
+        );
+        expect(navigated.at(-1)).toEqual([
+          'session',
+          { sessionID: 'ses_stopped' },
+        ]);
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
-  test('mounted sidebar: live sessions hide the history dot and keep #1197 click', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-dot-live-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
-    const restoreDataHome = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
+  test('mounted sidebar: running items hide completed history and keep their click target', async () => {
+    await withTmpDir('dot-live-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
+      const restoreDataHome = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-    try {
-      recordTuiAgentModels(
-        { agentModels: { oracle: 'openai/gpt-6' } },
-        projectDir,
-      );
-      recordTuiSessionParent('ora-live', 'conv-1', projectDir);
-      recordTuiAgentActivity(
-        {
-          sessionID: 'ora-live',
-          agentName: 'oracle',
-          active: true,
-          details: { alias: 'ora-1', status: 'busy' },
-        },
-        projectDir,
-      );
-      updateSnapshot(projectDir, (snapshot) => {
-        snapshot.reusableByAgent = {
-          'conv-1': {
-            oracle: [
-              {
-                taskID: 'ora-old',
-                alias: 'ora-1',
-                terminalState: 'completed',
-                lastUsedAt: 300,
-              },
-            ],
+      try {
+        recordTuiAgentModels(
+          { agentModels: { oracle: 'openai/gpt-6' } },
+          projectDir,
+        );
+        recordTuiSessionParent('ora-live', 'conv-1', projectDir);
+        recordTuiAgentActivity(
+          {
+            sessionID: 'ora-live',
+            agentName: 'oracle',
+            active: true,
+            details: { alias: 'ora-1', status: 'busy' },
           },
-        };
-      });
+          projectDir,
+        );
+        updateSnapshot(projectDir, (snapshot) => {
+          snapshot.reusableByAgent = {
+            'conv-1': {
+              oracle: [
+                {
+                  taskID: 'ora-old',
+                  alias: 'ora-1',
+                  terminalState: 'completed',
+                  lastUsedAt: 300,
+                },
+              ],
+            },
+          };
+        });
 
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-        navigate: (...args) => {
-          navigated.push(args);
-        },
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await setup.renderOnce();
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+          navigate: (...args) => {
+            navigated.push(args);
+          },
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await setup.renderOnce();
 
-      const lines = setup.captureCharFrame().split('\n');
-      const oracleRow = lines.findIndex((l) => l.includes('oracle'));
-      expect(oracleRow).toBeGreaterThan(-1);
-      expect(lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN)).not.toBeNull();
-      expect(
-        lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN)?.index,
-      ).toBeLessThan(lines[oracleRow]?.indexOf('oracle') ?? -1);
-      expect(lines[oracleRow]).not.toContain('✦');
+        const lines = setup.captureCharFrame().split('\n');
+        const oracleRow = lines.findIndex((l) => l.includes('oracle'));
+        expect(oracleRow).toBeGreaterThan(-1);
+        expect(lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN)).not.toBeNull();
+        expect(
+          lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN)?.index,
+        ).toBeLessThan(lines[oracleRow]?.indexOf('oracle') ?? -1);
+        expect(lines[oracleRow]).not.toContain('✦');
 
-      const col = Math.max(lines[oracleRow].indexOf('oracle'), 0);
-      await setup.mockMouse.click(col + 2, oracleRow);
-      await setup.renderOnce();
-      const expandedLines = setup.captureCharFrame().split('\n');
-      const liveRow = expandedLines.findIndex((line) => line.includes('ora-1'));
-      expect(liveRow).toBeGreaterThan(-1);
-      const reusableRow = expandedLines.findIndex(
-        (line, index) => index > liveRow && line.includes('ora-1'),
-      );
-      expect(reusableRow).toBeGreaterThan(liveRow);
-      expect(expandedLines[reusableRow]).not.toContain('✦');
-      expect(expandedLines[reusableRow]).not.toContain('reusable');
-      expect(expandedLines[reusableRow]).not.toContain('gpt-6');
-      const liveAliasCol = expandedLines[liveRow].indexOf('ora-1');
-      const reusableAliasCol = expandedLines[reusableRow].indexOf('ora-1');
-      expect(reusableAliasCol).toBe(liveAliasCol);
-      expect(
-        expandedLines[reusableRow].slice(
-          reusableAliasCol - 2,
-          reusableAliasCol,
-        ),
-      ).toBe('• ');
-      await setup.mockMouse.click(
-        expandedLines[liveRow].indexOf('ora-1') + 1,
-        liveRow,
-      );
-      expect(navigated).toEqual([['session', { sessionID: 'ora-live' }]]);
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        const col = Math.max(lines[oracleRow].indexOf('oracle'), 0);
+        await setup.mockMouse.click(col + 2, oracleRow);
+        await setup.renderOnce();
+        const expandedLines = setup.captureCharFrame().split('\n');
+        const liveRow = expandedLines.findIndex((line) =>
+          line.includes('ora-1'),
+        );
+        expect(liveRow).toBeGreaterThan(-1);
+        expect(expandedLines[oracleRow]).toContain('▾1');
+        expect(
+          expandedLines.filter((line) => line.includes('ora-1')),
+        ).toHaveLength(1);
+        expect(navigated).toEqual([]);
+        await setup.mockMouse.click(
+          expandedLines[liveRow].indexOf('ora-1') + 1,
+          liveRow,
+        );
+        expect(navigated).toEqual([['session', { sessionID: 'ora-live' }]]);
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
   test('mounted sidebar: animated status remains clickable without history', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-dot-spin-'));
-    const projectDir = path.join(root, 'project');
-    fs.mkdirSync(projectDir, { recursive: true });
-    const restoreDataHome = withIsolatedDataHome(root);
-    const navigated: unknown[] = [];
-    let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-    let mounted: Awaited<ReturnType<typeof mountClickableSidebar>> | undefined;
+    await withTmpDir('dot-spin-', async (root) => {
+      const projectDir = path.join(root, 'project');
+      fs.mkdirSync(projectDir, { recursive: true });
+      const restoreDataHome = withIsolatedDataHome(root);
+      const navigated: unknown[] = [];
+      let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+      let mounted:
+        | Awaited<ReturnType<typeof mountClickableSidebar>>
+        | undefined;
 
-    try {
-      recordTuiAgentModels(
-        { agentModels: { oracle: 'openai/gpt-6' } },
-        projectDir,
-      );
-      recordTuiSessionParent('ora-live', 'conv-1', projectDir);
-      recordTuiAgentActivity(
-        {
-          sessionID: 'ora-live',
-          agentName: 'oracle',
-          active: true,
-          details: { alias: 'ora-1', status: 'busy' },
-        },
-        projectDir,
-      );
-      mounted = await mountClickableSidebar({
-        projectDir,
-        sessionID: 'conv-1',
-        navigate: (...args) => navigated.push(args),
-      });
-      setup = await testRender(
-        () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-        { width: 52, height: 16 },
-      );
-      await setup.renderOnce();
+      try {
+        recordTuiAgentModels(
+          { agentModels: { oracle: 'openai/gpt-6' } },
+          projectDir,
+        );
+        recordTuiSessionParent('ora-live', 'conv-1', projectDir);
+        recordTuiAgentActivity(
+          {
+            sessionID: 'ora-live',
+            agentName: 'oracle',
+            active: true,
+            details: { alias: 'ora-1', status: 'busy' },
+          },
+          projectDir,
+        );
+        mounted = await mountClickableSidebar({
+          projectDir,
+          sessionID: 'conv-1',
+          navigate: (...args) => navigated.push(args),
+        });
+        setup = await testRender(
+          () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+          { width: 52, height: 16 },
+        );
+        await setup.renderOnce();
 
-      const lines = setup.captureCharFrame().split('\n');
-      const oracleRow = lines.findIndex((l) => l.includes('oracle'));
-      expect(oracleRow).toBeGreaterThan(-1);
-      const firstSpinner = lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN);
-      expect(firstSpinner).not.toBeNull();
-      expect(
-        lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN)?.index,
-      ).toBeLessThan(lines[oracleRow]?.indexOf('oracle') ?? -1);
-      expect(lines[oracleRow]).not.toContain('✦');
+        const lines = setup.captureCharFrame().split('\n');
+        const oracleRow = lines.findIndex((l) => l.includes('oracle'));
+        expect(oracleRow).toBeGreaterThan(-1);
+        const firstSpinner = lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN);
+        expect(firstSpinner).not.toBeNull();
+        expect(
+          lines[oracleRow]?.match(ACTIVITY_FRAME_PATTERN)?.index,
+        ).toBeLessThan(lines[oracleRow]?.indexOf('oracle') ?? -1);
+        expect(lines[oracleRow]).not.toContain('✦');
 
-      await Bun.sleep(200);
-      await setup.renderOnce();
-      const nextLines = setup.captureCharFrame().split('\n');
-      const nextRow = nextLines.findIndex((l) => l.includes('oracle'));
-      expect(nextRow).toBe(oracleRow);
-      const nextSpinner = nextLines[nextRow]?.match(ACTIVITY_FRAME_PATTERN);
-      expect(nextSpinner).not.toBeNull();
-      expect(nextSpinner?.[0]).not.toBe(firstSpinner?.[0]);
-      expect(
-        nextLines[nextRow]?.match(ACTIVITY_FRAME_PATTERN)?.index,
-      ).toBeLessThan(nextLines[nextRow]?.indexOf('oracle') ?? -1);
-      const oracleCol = nextLines[nextRow]?.indexOf('oracle') ?? 0;
-      await setup.mockMouse.click(oracleCol + 1, nextRow);
-      expect(navigated).toEqual([['session', { sessionID: 'ora-live' }]]);
-    } finally {
-      setup?.renderer.destroy();
-      for (const dispose of mounted?.disposers ?? []) dispose();
-      restoreDataHome();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+        await Bun.sleep(200);
+        await setup.renderOnce();
+        const nextLines = setup.captureCharFrame().split('\n');
+        const nextRow = nextLines.findIndex((l) => l.includes('oracle'));
+        expect(nextRow).toBe(oracleRow);
+        const nextSpinner = nextLines[nextRow]?.match(ACTIVITY_FRAME_PATTERN);
+        expect(nextSpinner).not.toBeNull();
+        expect(nextSpinner?.[0]).not.toBe(firstSpinner?.[0]);
+        expect(
+          nextLines[nextRow]?.match(ACTIVITY_FRAME_PATTERN)?.index,
+        ).toBeLessThan(nextLines[nextRow]?.indexOf('oracle') ?? -1);
+        const oracleCol = nextLines[nextRow]?.indexOf('oracle') ?? 0;
+        await setup.mockMouse.click(oracleCol + 1, nextRow);
+        expect(navigated).toEqual([]);
+        await setup.renderOnce();
+        const expanded = setup.captureCharFrame().split('\n');
+        const child = expanded.findIndex((line) => line.includes('ora-1'));
+        expect(child).toBeGreaterThan(-1);
+        await setup.mockMouse.click(
+          expanded[child].indexOf('ora-1') + 1,
+          child,
+        );
+        expect(navigated).toEqual([['session', { sessionID: 'ora-live' }]]);
+      } finally {
+        setup?.renderer.destroy();
+        for (const dispose of mounted?.disposers ?? []) await dispose();
+        restoreDataHome();
+      }
+    });
   });
 
   test('sidebar frame text and colors remain byte-identical (v2)', async () => {
@@ -3854,105 +4017,105 @@ describe('clickable sidebar sessions', () => {
     for (const compactSidebar of [false, true]) {
       for (const state of ['active', 'retry', 'history', 'idle'] as const) {
         for (const disclosure of ['one', 'closed', 'open'] as const) {
-          const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-frame-'));
-          const projectDir = path.join(root, 'project');
-          fs.mkdirSync(path.join(projectDir, '.opencode'), {
-            recursive: true,
-          });
-          fs.writeFileSync(
-            path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
-            JSON.stringify({ compactSidebar }),
-          );
-          const restoreDataHome = withIsolatedDataHome(root);
-          let setup: Awaited<ReturnType<typeof testRender>> | undefined;
-          let mounted:
-            | Awaited<ReturnType<typeof mountClickableSidebar>>
-            | undefined;
-          try {
-            updateSnapshot(projectDir, (snapshot) => {
-              snapshot.agentModels = { oracle: 'openai/gpt-6' };
-              const count = disclosure === 'one' ? 1 : 2;
-              if (state === 'history') {
-                snapshot.reusableByAgent['conv-1'] = {
-                  oracle: Array.from({ length: count }, (_, index) => ({
-                    taskID: `ses_${index + 1}`,
-                    alias: `ora-${index + 1}`,
-                    terminalState: 'completed',
-                    lastUsedAt: 100 - index,
-                  })),
-                };
-              } else if (state !== 'idle') {
-                for (let index = 1; index <= count; index++) {
-                  const id = `ses_${index}`;
-                  snapshot.activeSessions[id] = 'oracle';
-                  snapshot.sessionParents[id] = 'conv-1';
-                  snapshot.sessionDetails[id] = {
-                    alias: `ora-${index}`,
-                    status: state === 'retry' ? 'retry' : 'busy',
+          await withTmpDir('frame-', async (root) => {
+            const projectDir = path.join(root, 'project');
+            fs.mkdirSync(path.join(projectDir, '.opencode'), {
+              recursive: true,
+            });
+            fs.writeFileSync(
+              path.join(projectDir, '.opencode', 'oh-my-opencode-slim.json'),
+              JSON.stringify({ compactSidebar }),
+            );
+            const restoreDataHome = withIsolatedDataHome(root);
+            let setup: Awaited<ReturnType<typeof testRender>> | undefined;
+            let mounted:
+              | Awaited<ReturnType<typeof mountClickableSidebar>>
+              | undefined;
+            try {
+              updateSnapshot(projectDir, (snapshot) => {
+                snapshot.agentModels = { oracle: 'openai/gpt-6' };
+                const count = disclosure === 'one' ? 1 : 2;
+                if (state === 'history') {
+                  snapshot.reusableByAgent['conv-1'] = {
+                    oracle: Array.from({ length: count }, (_, index) => ({
+                      taskID: `ses_${index + 1}`,
+                      alias: `ora-${index + 1}`,
+                      terminalState: 'completed',
+                      lastUsedAt: 100 - index,
+                    })),
                   };
+                } else if (state !== 'idle') {
+                  for (let index = 1; index <= count; index++) {
+                    const id = `ses_${index}`;
+                    snapshot.activeSessions[id] = 'oracle';
+                    snapshot.sessionParents[id] = 'conv-1';
+                    snapshot.sessionDetails[id] = {
+                      alias: `ora-${index}`,
+                      status: state === 'retry' ? 'retry' : 'busy',
+                    };
+                  }
                 }
-              }
-            });
-            mounted = await mountClickableSidebar({
-              waitForInitialRefresh: true,
-              projectDir,
-              sessionID: 'conv-1',
-              navigate: () => {},
-            });
-            setup = await testRender(
-              () => mounted?.slotPlugin?.slots.sidebar_content() as never,
-              { width: 60, height: 18 },
-            );
-            await setup.renderOnce();
-            if (disclosure === 'open' && state !== 'idle') {
-              const lines = setup.captureCharFrame().split('\n');
-              const row = lines.findIndex((line) => line.includes('oracle'));
-              await setup.mockMouse.click(
-                lines[row].indexOf('oracle') + 1,
-                row,
+              });
+              mounted = await mountClickableSidebar({
+                waitForInitialRefresh: true,
+                projectDir,
+                sessionID: 'conv-1',
+                navigate: () => {},
+              });
+              setup = await testRender(
+                () => mounted?.slotPlugin?.slots.sidebar_content() as never,
+                { width: 60, height: 18 },
               );
-              // Keep the final snapshot independent of the transient hover
-              // paint caused by the disclosure click.
-              await setup.mockMouse.moveTo(0, 0);
               await setup.renderOnce();
-            }
-            // The header right-aligns the package version; mask it and the
-            // padding around it so release bumps don't invalidate the hashes.
-            const normalize = (value: string) =>
-              value
-                .replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, '⠋')
-                .replace(versionPattern, ' vX.Y.Z');
-            const frame = normalize(setup.captureCharFrame());
-            const spans = setup
-              .captureSpans()
-              .lines.map((line) =>
-                line.spans.map((span) => [
-                  normalize(span.text).trimEnd(),
-                  span.fg.toInts(),
-                  span.bg.toInts(),
-                ]),
+              if (disclosure === 'open' && state !== 'idle') {
+                const lines = setup.captureCharFrame().split('\n');
+                const row = lines.findIndex((line) => line.includes('oracle'));
+                await setup.mockMouse.click(
+                  lines[row].indexOf('oracle') + 1,
+                  row,
+                );
+                // Keep the final snapshot independent of the transient hover
+                // paint caused by the disclosure click.
+                await setup.mockMouse.moveTo(0, 0);
+                await setup.renderOnce();
+              }
+              // The header right-aligns the package version; mask it and the
+              // padding around it so release bumps don't invalidate the hashes.
+              const normalize = (value: string) =>
+                value
+                  .replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, '⠋')
+                  .replace(versionPattern, ' vX.Y.Z');
+              const frame = normalize(setup.captureCharFrame());
+              const spans = setup
+                .captureSpans()
+                .lines.map((line) =>
+                  line.spans.map((span) => [
+                    normalize(span.text).trimEnd(),
+                    span.fg.toInts(),
+                    span.bg.toInts(),
+                  ]),
+                );
+              const key = `${compactSidebar ? 'compact' : 'full'}/${state}/${disclosure}`;
+              const lines = frame.split('\n');
+              const presetRow = lines.findIndex((line) =>
+                line.includes('Preset'),
               );
-            const key = `${compactSidebar ? 'compact' : 'full'}/${state}/${disclosure}`;
-            const lines = frame.split('\n');
-            const presetRow = lines.findIndex((line) =>
-              line.includes('Preset'),
-            );
-            expect(presetRow).toBeGreaterThan(0);
-            // An unreadable session binding falls back to the default alone.
-            expect(lines[presetRow]).toContain('Preset (none)');
-            expect(frame).not.toContain('default (none)');
-            if (process.env.OMO_REVIEW_SIDEBAR_FRAMES === '1') {
-              console.log(JSON.stringify({ key, frame, spans }, null, 2));
+              expect(presetRow).toBeGreaterThan(0);
+              // An unreadable session binding falls back to the default alone.
+              expect(lines[presetRow]).toContain('Preset (none)');
+              expect(frame).not.toContain('default (none)');
+              if (process.env.OMO_REVIEW_SIDEBAR_FRAMES === '1') {
+                console.log(JSON.stringify({ key, frame, spans }, null, 2));
+              }
+              hashes[key] = createHash('sha256')
+                .update(JSON.stringify({ frame, spans }))
+                .digest('hex');
+            } finally {
+              setup?.renderer.destroy();
+              for (const dispose of mounted?.disposers ?? []) await dispose();
+              restoreDataHome();
             }
-            hashes[key] = createHash('sha256')
-              .update(JSON.stringify({ frame, spans }))
-              .digest('hex');
-          } finally {
-            setup?.renderer.destroy();
-            for (const dispose of mounted?.disposers ?? []) dispose();
-            restoreDataHome();
-            fs.rmSync(root, { recursive: true, force: true });
-          }
+          });
         }
       }
     }
@@ -4001,18 +4164,20 @@ describe('sidebarTargetLabel', () => {
 });
 
 describe('kill-all running subagents', () => {
-  let dataHome: string;
-  let originalDataHome: string | undefined;
-  beforeEach(() => {
-    originalDataHome = process.env.XDG_DATA_HOME;
-    dataHome = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-kill-data-'));
-    process.env.XDG_DATA_HOME = dataHome;
-  });
-  afterEach(() => {
-    if (originalDataHome === undefined) delete process.env.XDG_DATA_HOME;
-    else process.env.XDG_DATA_HOME = originalDataHome;
-    fs.rmSync(dataHome, { recursive: true, force: true });
-  });
+  function testWithData(name: string, run: () => void | Promise<void>) {
+    test(name, async () => {
+      await withTmpDir('kill-data-', async (dataHome) => {
+        const previous = process.env.XDG_DATA_HOME;
+        process.env.XDG_DATA_HOME = dataHome;
+        try {
+          await run();
+        } finally {
+          if (previous === undefined) delete process.env.XDG_DATA_HOME;
+          else process.env.XDG_DATA_HOME = previous;
+        }
+      });
+    });
+  }
 
   function killSnapshot() {
     return createSnapshot({
@@ -4037,146 +4202,175 @@ describe('kill-all running subagents', () => {
     });
   }
 
-  test('targets only busy/retry subagents of the visible conversation', () => {
-    expect(getKillAllTargets(killSnapshot(), 'conv-1').sort()).toEqual([
-      'ora-busy',
-      'ora-retry',
-    ]);
-    // Other conversation / home route: nothing to kill.
-    expect(getKillAllTargets(killSnapshot(), 'conv-2')).toEqual([]);
-    expect(getKillAllTargets(killSnapshot(), undefined)).toEqual([]);
-  });
-
-  test('never targets the visible conversation root, even with a self-parent entry', () => {
-    const snapshot = createSnapshot({
-      activeSessions: {
-        'conv-1': 'orchestrator', // the root itself, busy right now
-        'ora-busy': 'oracle',
-      },
-      sessionParents: {
-        'ora-busy': 'conv-1',
-        // Defensive: real tui-state data has carried self-referencing
-        // parent entries; the root must stay excluded even then.
-        'conv-1': 'conv-1',
-      },
-      sessionDetails: {
-        'conv-1': { status: 'busy' },
-        'ora-busy': { alias: 'ora-1', status: 'busy' },
-      },
-    });
-
-    expect(getKillAllTargets(snapshot, 'conv-1')).toEqual(['ora-busy']);
-  });
-
-  test('from a grandchild route only the resolved root is protected', () => {
-    const snapshot = createSnapshot({
-      activeSessions: {
-        'conv-1': 'orchestrator',
-        A: 'oracle',
-        B: 'oracle',
-        B1: 'observer',
-      },
-      sessionParents: { 'conv-1': 'conv-1', A: 'conv-1', B: 'conv-1', B1: 'B' },
-      sessionDetails: {
-        'conv-1': { status: 'busy' },
-        A: { status: 'busy' },
-        B: { status: 'busy' },
-        B1: { status: 'busy' },
-      },
-    });
-
-    expect(getKillAllTargets(snapshot, 'B1').sort()).toEqual(['A', 'B', 'B1']);
-  });
-
-  test('admits a stop notice to each direct parent before interrupting', async () => {
-    const snapshot = createSnapshot({
-      activeSessions: {
-        A: 'oracle',
-        A2: 'oracle',
-        B: 'oracle',
-        B1: 'observer',
-      },
-      sessionParents: { A: 'conv-1', A2: 'conv-1', B: 'conv-1', B1: 'B' },
-      sessionDetails: {
-        A: { status: 'busy' },
-        A2: { status: 'busy' },
-        B1: { status: 'busy' },
-      },
-    });
-    const notices: unknown[] = [];
-    const interrupts: string[] = [];
-    const admissions = [
-      Promise.withResolvers<void>(),
-      Promise.withResolvers<void>(),
-    ];
-    const client = {
-      session: {
-        synthetic: (args: unknown) => {
-          notices.push(args);
-          return admissions[notices.length - 1].promise;
-        },
-        interrupt: async ({ sessionID }: { sessionID: string }) => {
-          interrupts.push(sessionID);
-          return { interrupted: true };
-        },
-      },
-    };
-    const pending = killAllRunningSubagents(client, snapshot, 'conv-1');
-    try {
-      await tick();
-      expect(notices).toEqual([
-        {
-          sessionID: 'conv-1',
-          text: "User stopped all running subagents (emergency stop). Don't relaunch or retry them; ask how to proceed.",
-          delivery: 'steer',
-          resume: false,
-        },
-        {
-          sessionID: 'B',
-          text: "User stopped all running subagents (emergency stop). Don't relaunch or retry them; ask how to proceed.",
-          delivery: 'steer',
-          resume: false,
-        },
+  testWithData(
+    'targets only busy/retry subagents of the visible conversation',
+    () => {
+      expect(getKillAllTargets(killSnapshot(), 'conv-1').sort()).toEqual([
+        'ora-busy',
+        'ora-retry',
       ]);
-      expect(interrupts).toEqual([]);
-      admissions[0].resolve();
-      await tick();
-      expect(interrupts).toEqual([]);
-    } finally {
-      admissions[0].resolve();
-      admissions[1].resolve();
-      await pending;
-    }
-    expect(interrupts.sort()).toEqual(['A', 'A2', 'B1']);
-  });
+      // Other conversation / home route: nothing to kill.
+      expect(getKillAllTargets(killSnapshot(), 'conv-2')).toEqual([]);
+      expect(getKillAllTargets(killSnapshot(), undefined)).toEqual([]);
+    },
+  );
 
-  test('a stalled stop notice times out before interrupting', async () => {
-    const clock = createTimerHarness();
-    const snapshot = createSnapshot({
-      activeSessions: { A: 'oracle' },
-      sessionParents: { A: 'conv-1' },
-      sessionDetails: { A: { status: 'busy' } },
-    });
-    const interrupts: string[] = [];
-    const client = {
-      session: {
-        synthetic: () => new Promise(() => {}),
-        interrupt: async ({ sessionID }: { sessionID: string }) => {
-          interrupts.push(sessionID);
-          return { interrupted: true };
+  testWithData(
+    'never targets the visible conversation root, even with a self-parent entry',
+    () => {
+      const snapshot = createSnapshot({
+        activeSessions: {
+          'conv-1': 'orchestrator', // the root itself, busy right now
+          'ora-busy': 'oracle',
         },
-      },
-    };
-    const pending = killAllRunningSubagents(client, snapshot, 'conv-1', clock);
-    await clock.tick();
-    expect(interrupts).toEqual([]);
-    await clock.advance(SESSION_ABORT_TIMEOUT_MS);
-    await clock.tick();
-    expect(interrupts).toEqual(['A']);
-    expect(await pending).toEqual({ killed: 1, failed: 0, total: 1 });
-  });
+        sessionParents: {
+          'ora-busy': 'conv-1',
+          // Defensive: real tui-state data has carried self-referencing
+          // parent entries; the root must stay excluded even then.
+          'conv-1': 'conv-1',
+        },
+        sessionDetails: {
+          'conv-1': { status: 'busy' },
+          'ora-busy': { alias: 'ora-1', status: 'busy' },
+        },
+      });
 
-  test('empty targets issue no interrupts', async () => {
+      expect(getKillAllTargets(snapshot, 'conv-1')).toEqual(['ora-busy']);
+    },
+  );
+
+  testWithData(
+    'from a grandchild route only the resolved root is protected',
+    () => {
+      const snapshot = createSnapshot({
+        activeSessions: {
+          'conv-1': 'orchestrator',
+          A: 'oracle',
+          B: 'oracle',
+          B1: 'observer',
+        },
+        sessionParents: {
+          'conv-1': 'conv-1',
+          A: 'conv-1',
+          B: 'conv-1',
+          B1: 'B',
+        },
+        sessionDetails: {
+          'conv-1': { status: 'busy' },
+          A: { status: 'busy' },
+          B: { status: 'busy' },
+          B1: { status: 'busy' },
+        },
+      });
+
+      expect(getKillAllTargets(snapshot, 'B1').sort()).toEqual([
+        'A',
+        'B',
+        'B1',
+      ]);
+    },
+  );
+
+  testWithData(
+    'admits a stop notice to each direct parent before interrupting',
+    async () => {
+      const snapshot = createSnapshot({
+        activeSessions: {
+          A: 'oracle',
+          A2: 'oracle',
+          B: 'oracle',
+          B1: 'observer',
+        },
+        sessionParents: { A: 'conv-1', A2: 'conv-1', B: 'conv-1', B1: 'B' },
+        sessionDetails: {
+          A: { status: 'busy' },
+          A2: { status: 'busy' },
+          B1: { status: 'busy' },
+        },
+      });
+      const notices: unknown[] = [];
+      const interrupts: string[] = [];
+      const admissions = [
+        Promise.withResolvers<void>(),
+        Promise.withResolvers<void>(),
+      ];
+      const client = {
+        session: {
+          synthetic: (args: unknown) => {
+            notices.push(args);
+            return admissions[notices.length - 1].promise;
+          },
+          interrupt: async ({ sessionID }: { sessionID: string }) => {
+            interrupts.push(sessionID);
+            return { interrupted: true };
+          },
+        },
+      };
+      const pending = killAllRunningSubagents(client, snapshot, 'conv-1');
+      try {
+        await tick();
+        expect(notices).toEqual([
+          {
+            sessionID: 'conv-1',
+            text: "User stopped all running subagents (emergency stop). Don't relaunch or retry them; ask how to proceed.",
+            delivery: 'steer',
+            resume: false,
+          },
+          {
+            sessionID: 'B',
+            text: "User stopped all running subagents (emergency stop). Don't relaunch or retry them; ask how to proceed.",
+            delivery: 'steer',
+            resume: false,
+          },
+        ]);
+        expect(interrupts).toEqual([]);
+        admissions[0].resolve();
+        await tick();
+        expect(interrupts).toEqual([]);
+      } finally {
+        admissions[0].resolve();
+        admissions[1].resolve();
+        await pending;
+      }
+      expect(interrupts.sort()).toEqual(['A', 'A2', 'B1']);
+    },
+  );
+
+  testWithData(
+    'a stalled stop notice times out before interrupting',
+    async () => {
+      const clock = createTimerHarness();
+      const snapshot = createSnapshot({
+        activeSessions: { A: 'oracle' },
+        sessionParents: { A: 'conv-1' },
+        sessionDetails: { A: { status: 'busy' } },
+      });
+      const interrupts: string[] = [];
+      const client = {
+        session: {
+          synthetic: () => new Promise(() => {}),
+          interrupt: async ({ sessionID }: { sessionID: string }) => {
+            interrupts.push(sessionID);
+            return { interrupted: true };
+          },
+        },
+      };
+      const pending = killAllRunningSubagents(
+        client,
+        snapshot,
+        'conv-1',
+        clock,
+      );
+      await clock.tick();
+      expect(interrupts).toEqual([]);
+      await clock.advance(SESSION_ABORT_TIMEOUT_MS);
+      await clock.tick();
+      expect(interrupts).toEqual(['A']);
+      expect(await pending).toEqual({ killed: 1, failed: 0, total: 1 });
+    },
+  );
+
+  testWithData('empty targets issue no interrupts', async () => {
     const interrupts: unknown[][] = [];
     const client = {
       session: {
@@ -4198,65 +4392,74 @@ describe('kill-all running subagents', () => {
     );
   });
 
-  test('one failing interrupt does not stop the others (fail-soft aggregation)', async () => {
-    const interrupts: string[] = [];
-    const client = {
-      session: {
-        interrupt: async (args: { sessionID: string }) => {
-          interrupts.push(args.sessionID);
-          if (args.sessionID === 'ora-busy') throw new Error('host down');
+  testWithData(
+    'one failing interrupt does not stop the others (fail-soft aggregation)',
+    async () => {
+      const interrupts: string[] = [];
+      const client = {
+        session: {
+          interrupt: async (args: { sessionID: string }) => {
+            interrupts.push(args.sessionID);
+            if (args.sessionID === 'ora-busy') throw new Error('host down');
+          },
         },
-      },
-    };
+      };
 
-    const result = await killAllRunningSubagents(
-      client,
-      killSnapshot(),
-      'conv-1',
-    );
+      const result = await killAllRunningSubagents(
+        client,
+        killSnapshot(),
+        'conv-1',
+      );
 
-    expect(interrupts.sort()).toEqual(['ora-busy', 'ora-retry']);
-    expect(result).toEqual({ killed: 1, failed: 1, total: 2 });
-    expect(killAllSummaryMessage(result)).toContain('2 running subagents');
-    expect(killAllSummaryMessage(result)).toContain('1 failed');
-    expect(killAllSummaryMessage({ killed: 2, failed: 0, total: 2 })).toBe(
-      'Kill-all sent to 2 running subagents.',
-    );
-    expect(killAllSummaryMessage({ killed: 1, failed: 0, total: 1 })).toBe(
-      'Kill-all sent to 1 running subagent.',
-    );
-  });
+      expect(interrupts.sort()).toEqual(['ora-busy', 'ora-retry']);
+      expect(result).toEqual({ killed: 1, failed: 1, total: 2 });
+      expect(killAllSummaryMessage(result)).toContain('2 running subagents');
+      expect(killAllSummaryMessage(result)).toContain('1 failed');
+      expect(killAllSummaryMessage({ killed: 2, failed: 0, total: 2 })).toBe(
+        'Kill-all sent to 2 running subagents.',
+      );
+      expect(killAllSummaryMessage({ killed: 1, failed: 0, total: 1 })).toBe(
+        'Kill-all sent to 1 running subagent.',
+      );
+    },
+  );
 
-  test('v2 TUI client interrupts each target and counts failures', async () => {
-    const calls: Array<{ sessionID: string; resume: boolean }> = [];
-    const client = {
-      session: {
-        interrupt: async (args: { sessionID: string; resume: boolean }) => {
-          calls.push(args);
-          return args.sessionID === 'ora-retry' ? { error: 'busy' } : true;
+  testWithData(
+    'v2 TUI client interrupts each target and counts failures',
+    async () => {
+      const calls: Array<{ sessionID: string; resume: boolean }> = [];
+      const client = {
+        session: {
+          interrupt: async (args: { sessionID: string; resume: boolean }) => {
+            calls.push(args);
+            return args.sessionID === 'ora-retry' ? { error: 'busy' } : true;
+          },
         },
-      },
-    };
+      };
 
-    expect(
-      await killAllRunningSubagents(client, killSnapshot(), 'conv-1'),
-    ).toEqual({ killed: 1, failed: 1, total: 2 });
-    expect(calls).toEqual([
-      { sessionID: 'ora-busy', resume: false },
-      { sessionID: 'ora-retry', resume: false },
-    ]);
-  });
+      expect(
+        await killAllRunningSubagents(client, killSnapshot(), 'conv-1'),
+      ).toEqual({ killed: 1, failed: 1, total: 2 });
+      expect(calls).toEqual([
+        { sessionID: 'ora-busy', resume: false },
+        { sessionID: 'ora-retry', resume: false },
+      ]);
+    },
+  );
 
-  test('absent client fails soft with every target counted as failed', async () => {
-    const result = await killAllRunningSubagents(
-      undefined,
-      killSnapshot(),
-      'conv-1',
-    );
+  testWithData(
+    'absent client fails soft with every target counted as failed',
+    async () => {
+      const result = await killAllRunningSubagents(
+        undefined,
+        killSnapshot(),
+        'conv-1',
+      );
 
-    expect(result).toEqual({ killed: 0, failed: 2, total: 2 });
-    expect(killAllSummaryMessage(result)).toContain('2 failed');
-  });
+      expect(result).toEqual({ killed: 0, failed: 2, total: 2 });
+      expect(killAllSummaryMessage(result)).toContain('2 failed');
+    },
+  );
 });
 
 describe('status glyph', () => {
