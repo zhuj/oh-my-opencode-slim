@@ -86,7 +86,7 @@ Pane behavior is fixed per host mode:
 | `opencode run` | no TUI host | — | No pane (child runs in the host's native background mode) |
 | `opencode mini` | TUI host does not load plugins | — | No pane |
 | shared background service (default) | TUI client of the user-level shared service | discovered via the service registration | Supported: default viewers run `opencode mini --session <id>` and rediscover the same service; `viewer: "tui"` uses `opencode --session <id> <dir>` |
-| `--server <url>` | TUI client of an explicit server | `--server` URL | Supported where the adapter can transport any required credentials: default viewers run `opencode mini --server <url> --session <id>`; `viewer: "tui"` uses `opencode --server <url> --session <id> <dir>`. The `OPENCODE_PASSWORD` secret comes from the parent process environment and is injected at pane creation through the multiplexer's spawn-time environment mechanism (see [Secret handling](#known-limitations)), never through the viewer's command line. Rex refuses password-bearing viewers before splitting |
+| `--server <url>` | TUI client of an explicit server | `--server` URL | Supported where the adapter can transport any required credentials: default viewers run `opencode mini --server <url> --session <id>`; `viewer: "tui"` uses `opencode --server <url> --session <id> <dir>`. The `OPENCODE_PASSWORD` secret comes from the parent process environment and is injected at pane creation through the multiplexer's spawn-time environment mechanism (see [Secret handling](#known-limitations)), never through the viewer's command line. Adapters without credential transport refuse password-bearing viewers before splitting |
 | `--standalone` | private stdio server (no registration, random password, exits with the parent) | ephemeral loopback | **Not supported**: fail-closed + exactly one diagnostic; `/subagent` navigates to the latest child session, or use the host's native subagent picker |
 
 If the v2 shared service cannot initially resolve its URL, pane setup retries
@@ -232,14 +232,13 @@ session from the full block ID.
 The shared viewer helpers select full TUI or mini for the host version.
 Layout settings select a direction and new-pane percentage only; there is no
 dedicated agent area, equalization or layout rebalancing. Close targets the
-returned child block in its original Rex session.
+returned child block using the original parent block as its session scope.
 
-Windows is unsupported. Rex's CLI has no spawn-time environment injection:
-v2 remote viewers with a defined `viewerPassword`, and v1 viewers with a
-defined `OPENCODE_SERVER_PASSWORD`, fail closed before any split, including
-when the value is empty. No password is put in command text, argv or labels.
-Shared-service viewers do not need this transport. Crash-leftover sweeping
-is not implemented; close leftover Rex views manually.
+Windows is unsupported. Rex’s CLI has no spawn-time environment injection.
+A remote viewer that supplies a credential fails closed before any split,
+including when the supplied value is empty. No password is put in command
+text, argv or labels. Shared-service viewers do not need this transport.
+Crash-leftover sweeping is not implemented; close leftover Rex views manually.
 
 After a dispatched split times out or returns an unusable response, the
 client suppresses automatic splits for that child, including reconciliation
@@ -365,14 +364,29 @@ child session; only its pane is skipped. Restart the OpenCode TUI after changing
 |---------|------|---------|-------------|
 | `type` | string | `"none"` | `"auto"`, `"tmux"`, `"zellij"`, `"herdr"`, `"rex"`, `"cmux-tui"`, `"kitty"`, `"wezterm"`, `"orca"`, or `"none"` |
 | `agents` | string[] | `["*"]` | Which subagents get a pane, using `"*"` / `"!name"` list syntax: `["*"]` opens a pane for every child, `["*", "!explorer"]` opens one for every child except the excluded names, and `["oracle", "fixer"]` opens one only for the listed names. A filtered-out subagent still runs normally — only its pane is skipped |
-| `layout` | string | `"main-vertical"` | Layout preset: `main-vertical`, `main-horizontal`, `tiled`, `even-horizontal`, `even-vertical`. Each adapter maps it to its nearest native expression; cmux-tui ignores it, Orca uses split direction only, and Rex uses split direction and percentage (see [Layouts](#layouts)). Legacy Herdr builds an agent area for both `main-*` layouts and re-equalizes only its agent panes after each spawn/close; Herdr Desktop ignores it |
-| `main_pane_size` | number | `60` | Main pane size percentage (`20`–`80`). Applied by tmux for the `main-*` layouts, and by Zellij 0.45.0+ (first `main-vertical` split, approximate), legacy Herdr (first agent-area split; subsequent agent panes are re-equalized), WezTerm (first agent split), and Rex (each parent split uses `100 - main_pane_size` as the new-pane percentage); ignored by Herdr Desktop, kitty, cmux-tui, and Orca |
-| `equalize_panes` | boolean | `true` | Herdr only: after each spawn and agent-pane close, equalize the `main-*` agent panes and re-assert the main pane's `main_pane_size` share through Herdr's socket API. Set `false` to keep manual pane sizes |
+| `layout` | string | `"main-vertical"` | Layout preset: `main-vertical`, `main-horizontal`, `tiled`, `even-horizontal`, `even-vertical`. Each adapter maps it to its nearest native expression (see [Layouts](#layouts)). Herdr Desktop applies `main-*` only in managed placement mode with `equalize_panes` enabled |
+| `main_pane_size` | number | `60` | Main pane size percentage (`20`–`80`). Applied by tmux for `main-*` layouts, Zellij 0.45.0+ (first `main-vertical` split, approximate), legacy Herdr (first agent-area split), Herdr Desktop (managed placement with `equalize_panes` enabled), WezTerm (first agent split), and Rex (each parent split uses `100 - main_pane_size` as the new-pane percentage). Ignored by kitty, cmux-tui, and Orca |
+| `equalize_panes` | boolean | `true` | Herdr only: equalize owned agent panes and re-assert the main pane’s `main_pane_size` share. Legacy Herdr uses its socket API; Herdr Desktop uses managed placement only on eligible tabs. Set `false` to keep manual pane sizes |
 | `cmux_tui_binary` | string | omitted | Explicit path to the cmux-tui binary. When omitted, the client resolves `cmux-tui` first, then `cmux`, on `PATH` |
-| `viewer` | string | v1 `"tui"`, v2 `"mini"` | Subagent pane surface: `"tui"` (full interface) or `"mini"` (lightweight interface). Explicit values override the host default. On v2 the mini viewer runs `opencode mini` without a positional directory, so adapters pin the cwd (Herdr/Rex/kitty/WezTerm natively, tmux `-c`, Zellij `--cwd`, cmux-tui and Orca `cd` for POSIX shells and fish). Changing the value takes effect on the next opencode start |
+| `viewer` | string | `"mini"` | Subagent pane surface: `"mini"` (lightweight interface) or `"tui"` (full interface). See [Pane viewer](#pane-viewer). Restart the TUI after changing this setting |
 
 All `multiplexer.*` values are read by the client only. An invalid value
 disables pane management (fail-closed) with a once-per-process diagnostic.
+
+### Pane viewer
+
+The viewer always attaches to the same existing child session. Selecting
+`"tui"` instead of the default `"mini"` changes the interface, not the
+connection mode or the child. See [Deployment Modes](#deployment-modes)
+for the shared-service and explicit-server commands.
+
+`opencode mini` has no directory argument. The adapters pass the child’s
+working directory at pane creation: Herdr, Rex, kitty and WezTerm use their
+native cwd options; tmux uses `split-window -c`; Zellij uses `new-pane --cwd`.
+cmux-tui and Orca use a `cd` wrapper in POSIX shells and fish, and otherwise
+inherit the anchor’s working directory. Full TUI viewers carry the directory
+in the command. The cwd options are not added to full TUI viewers that did
+not already use them.
 
 ## Layouts
 

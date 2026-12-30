@@ -6,14 +6,14 @@
  * The wiring imports no TUI rendering code, so these tests run headless.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import {
   type MultiplexerConfig,
   MultiplexerConfigSchema,
 } from '../../config/schema';
+import { withTmpDir } from '../../test-utils';
 import type { Multiplexer, PaneResult, PaneSpawnOptions } from '../types';
 import {
   createOnceGate,
@@ -220,6 +220,7 @@ function createClientState(
 
 function defaultConfig(
   type: MultiplexerConfig['type'] = 'auto',
+  viewer?: MultiplexerConfig['viewer'],
 ): LoadedPaneConfig {
   return {
     multiplexer: {
@@ -227,6 +228,7 @@ function defaultConfig(
       layout: 'main-vertical',
       main_pane_size: 60,
       agents: ['*'],
+      ...(viewer === undefined ? {} : { viewer }),
     },
     invalid: false,
   };
@@ -554,18 +556,85 @@ describe('v2 host seams (FR-2/FR-3)', () => {
     await h.wiring.dispose();
   });
 
-  test('the wiring hands the viewer flavor and password to the adapter', async () => {
+  test('passes a remote viewer credential only when the child matches the parent and directory', async () => {
     const feed = createV2EventFeed();
     const h = await createHarness({
       baseUrl: SERVER_URL,
       sessionEvents: (handler) => subscribeV2SessionEvents(feed.data, handler),
-      viewers: { flavor: 'v2-remote', password: 'pw-1' },
+      viewers: { flavor: 'v2-remote', password: 'synthetic-viewer-token' },
+    });
+
+    try {
+      feed.emit('session.created', v2Created(CHILD, '/elsewhere'));
+      feed.emit('session.created', {
+        data: { sessionID: CHILD, parentID: 'other-parent' },
+        location: { directory: DIRECTORY },
+      });
+      await flush();
+      const adapter = h.adapters.get('tmux');
+      expect(adapter?.spawns).toEqual([]);
+
+      feed.emit('session.created', v2Created());
+      await flush();
+      expect(adapter?.spawns).toHaveLength(1);
+      expect(adapter?.spawns[0]).toMatchObject({
+        parentSessionId: PARENT,
+        directory: DIRECTORY,
+        viewerFlavor: 'v2-remote',
+        viewerPassword: 'synthetic-viewer-token',
+      });
+    } finally {
+      await h.wiring.dispose();
+    }
+  });
+
+  // `multiplexer.viewer` is orthogonal to the host flavor: it comes from
+  // config alone, independent of the connection flavor.
+  test('multiplexer.viewer: mini reaches the adapter as viewerSurface', async () => {
+    const feed = createV2EventFeed();
+    const h = await createHarness({
+      baseUrl: SERVER_URL,
+      sessionEvents: (handler) => subscribeV2SessionEvents(feed.data, handler),
+      config: defaultConfig('tmux', 'mini'),
     });
 
     feed.emit('session.created', v2Created());
     await flush();
-    expect(h.adapters.get('tmux')?.spawns[0]?.viewerFlavor).toBe('v2-remote');
-    expect(h.adapters.get('tmux')?.spawns[0]?.viewerPassword).toBe('pw-1');
+    expect(h.adapters.get('tmux')?.spawns[0]?.viewerSurface).toBe('mini');
+
+    await h.wiring.dispose();
+  });
+
+  test('an explicit tui viewer never disturbs the flavor', async () => {
+    const feed = createV2EventFeed();
+    const h = await createHarness({
+      baseUrl: SERVER_URL,
+      sessionEvents: (handler) => subscribeV2SessionEvents(feed.data, handler),
+      viewers: { flavor: 'v2-remote', password: 'pw-2' },
+      config: defaultConfig('tmux', 'tui'),
+    });
+
+    feed.emit('session.created', v2Created());
+    await flush();
+    const spawn = h.adapters.get('tmux')?.spawns[0];
+    expect(spawn?.viewerSurface).toBe('tui');
+    expect(spawn?.viewerFlavor).toBe('v2-remote');
+    expect(spawn?.viewerPassword).toBe('pw-2');
+
+    await h.wiring.dispose();
+  });
+
+  test('an omitted viewer flavor retains the attach command compatibility option', async () => {
+    const h = await createHarness({
+      config: defaultConfig('tmux', 'mini'),
+    });
+
+    h.bus.emit(createdEvent());
+    await flush();
+    const spawn = h.adapters.get('tmux')?.spawns[0];
+    // Native v2 clients always pass an explicit connection flavor.
+    expect(spawn?.viewerFlavor).toBe('v1');
+    expect(spawn?.viewerSurface).toBe('mini');
 
     await h.wiring.dispose();
   });
@@ -707,20 +776,18 @@ describe('admission decision (FR-9)', () => {
 });
 
 describe('project config reading (FR-12)', () => {
-  let originalEnv: typeof process.env;
-  let configHome: string;
-
-  beforeEach(() => {
-    originalEnv = { ...process.env };
-    delete process.env.OPENCODE_CONFIG_DIR;
-    configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-pane-config-'));
-    process.env.XDG_CONFIG_HOME = configHome;
-  });
-
-  afterEach(() => {
-    fs.rmSync(configHome, { recursive: true, force: true });
-    process.env = originalEnv;
-  });
+  async function withTestConfig(run: (root: string) => Promise<void>) {
+    await withTmpDir('tui-pane-config-', async (root) => {
+      const originalEnv = { ...process.env };
+      try {
+        delete process.env.OPENCODE_CONFIG_DIR;
+        process.env.XDG_CONFIG_HOME = path.join(root, 'xdg-config');
+        await run(root);
+      } finally {
+        process.env = originalEnv;
+      }
+    });
+  }
 
   function writeProjectConfig(root: string, content: string): string {
     const projectDir = path.join(root, 'project');
@@ -730,13 +797,17 @@ describe('project config reading (FR-12)', () => {
     return projectDir;
   }
 
-  test('reads multiplexer type/layout/main_pane_size from the project config', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-pane-project-'));
-    try {
+  test('reads multiplexer type/layout/main_pane_size/viewer from the project config', async () => {
+    await withTestConfig(async (root) => {
       const projectDir = writeProjectConfig(
         root,
         JSON.stringify({
-          multiplexer: { type: 'tmux', layout: 'tiled', main_pane_size: 70 },
+          multiplexer: {
+            type: 'tmux',
+            layout: 'tiled',
+            main_pane_size: 70,
+            viewer: 'tui',
+          },
         }),
       );
 
@@ -747,17 +818,15 @@ describe('project config reading (FR-12)', () => {
         type: 'tmux',
         layout: 'tiled',
         main_pane_size: 70,
+        viewer: 'tui',
         equalize_panes: true,
         agents: ['*'],
       });
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 
   test('invalid project config forces admission off with one diagnostic', async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'omos-pane-project-'));
-    try {
+    await withTestConfig(async (root) => {
       const projectDir = writeProjectConfig(root, '{ not json');
       const h = await createHarness({
         loadConfig: () => loadPaneConfig(projectDir),
@@ -768,9 +837,7 @@ describe('project config reading (FR-12)', () => {
         configInvalid: true,
       });
       expect(h.logger.reasons()).toEqual(['admission-unavailable']);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
+    });
   });
 });
 

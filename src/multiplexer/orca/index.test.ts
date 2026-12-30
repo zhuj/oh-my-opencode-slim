@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import type { MultiplexerLayout } from '../../config/schema';
+import { withTmpDir } from '../../test-utils';
 import { createTimerHarness } from '../../utils/test-timers';
 
 type SpawnResult = {
@@ -15,7 +16,9 @@ type SpawnResult = {
 const logMock = mock((..._args: unknown[]) => {});
 const crossSpawnMock = mock((_command: string[]) => createSpawnResult());
 
+const actualLogger = await import('../../utils/logger');
 mock.module('../../utils/logger', () => ({
+  ...actualLogger,
   log: logMock,
 }));
 
@@ -190,20 +193,16 @@ describe('OrcaMultiplexer', () => {
   });
 
   test('isAvailable prefers $ORCA_CLI_BIN_DIR/orca over PATH', async () => {
-    const dir = `/tmp/opencode/omo-orca-test-${process.pid}`;
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(`${dir}/orca`, '');
-    process.env.ORCA_CLI_BIN_DIR = dir;
-    try {
+    await withTmpDir(async (dir) => {
+      writeFileSync(`${dir}/orca`, '');
+      process.env.ORCA_CLI_BIN_DIR = dir;
       const { OrcaMultiplexer } = await importFreshOrca();
       expect(await new OrcaMultiplexer().isAvailable()).toBe(true);
       expect(orcaCommands()[0]?.[0]).toBe(`${dir}/orca`);
       expect(
         crossSpawnMock.mock.calls.some((call) => call[0][0] === 'which'),
       ).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
   });
 
   test('isInsideSession needs the handle and TERM_PROGRAM=Orca', async () => {

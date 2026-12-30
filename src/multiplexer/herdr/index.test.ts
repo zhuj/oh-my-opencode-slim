@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { withTmpDir } from '../../test-utils';
 import { createTimerHarness } from '../../utils/test-timers';
 import type { EqualizeAgentPanesOptions } from './layout-equalize';
 
@@ -25,7 +25,9 @@ mock.module('../../utils/logger', () => ({
   log: loggerMock,
 }));
 
+const actualCompat = await import('../../utils/compat');
 mock.module('../../utils/compat', () => ({
+  ...actualCompat,
   crossSpawn: crossSpawnMock,
 }));
 
@@ -242,26 +244,26 @@ async function spawnRunCommand(platform: NodeJS.Platform): Promise<string> {
     return createSpawnResult();
   });
   const { HerdrMultiplexer } = await importFreshHerdr();
-  const dir = mkdtempSync(join(tmpdir(), 'omos-pane-'));
-  const bin = join(dir, 'opencode.exe');
-  writeFileSync(bin, '');
-  const originalBin = process.env.OPENCODE_BIN;
-  process.env.OPENCODE_BIN = bin;
-  try {
-    const herdr = new HerdrMultiplexer('main-vertical', 60);
-    await herdr.spawnPane(
-      'session-1',
-      'Herdr worker',
-      'http://localhost:4096',
-      '/repo',
-    );
-    const run = commands().find((command) => command.includes('run'));
-    return run?.at(-1) ?? '';
-  } finally {
-    if (originalBin === undefined) delete process.env.OPENCODE_BIN;
-    else process.env.OPENCODE_BIN = originalBin;
-    rmSync(dir, { recursive: true, force: true });
-  }
+  return withTmpDir('herdr-viewer-bin-', async (dir) => {
+    const bin = join(dir, 'opencode.exe');
+    writeFileSync(bin, '');
+    const originalBin = process.env.OPENCODE_BIN;
+    process.env.OPENCODE_BIN = bin;
+    try {
+      const herdr = new HerdrMultiplexer('main-vertical', 60);
+      await herdr.spawnPane(
+        'session-1',
+        'Herdr worker',
+        'http://localhost:4096',
+        '/repo',
+      );
+      const run = commands().find((command) => command.includes('run'));
+      return run?.at(-1) ?? '';
+    } finally {
+      if (originalBin === undefined) delete process.env.OPENCODE_BIN;
+      else process.env.OPENCODE_BIN = originalBin;
+    }
+  });
 }
 
 function createEqualizer() {
@@ -2726,65 +2728,64 @@ describe('HerdrMultiplexer', () => {
 
   test('desktop sweep recovers a journaled unverified spawn with verified ownership', async () => {
     process.env.HC_TERMINAL_ID = 't-parent';
-    const dir = mkdtempSync(join(tmpdir(), 'omos-herdr-journal-'));
-    const journalPath = join(dir, 'recovery.json');
-    const spawnToken = '11111111-1111-4111-8111-111111111111';
-    const title = `omosc:${process.pid - 1}:session-old`;
-    writeFileSync(
-      journalPath,
-      JSON.stringify([
-        {
-          spawnToken,
-          parentId: 't-parent',
-          title,
-          spaceId: 'space-1',
-          tabId: 'tab-1',
-          createdAt: Date.now(),
-        },
-      ]),
-    );
+    await withTmpDir('herdr-journal-', async (dir) => {
+      const journalPath = join(dir, 'recovery.json');
+      const spawnToken = '11111111-1111-4111-8111-111111111111';
+      const title = `omosc:${process.pid - 1}:session-old`;
+      writeFileSync(
+        journalPath,
+        JSON.stringify([
+          {
+            spawnToken,
+            parentId: 't-parent',
+            title,
+            spaceId: 'space-1',
+            tabId: 'tab-1',
+            createdAt: Date.now(),
+          },
+        ]),
+      );
 
-    crossSpawnMock.mockImplementation((command: string[]) => {
-      if (command[0] === 'which') {
-        return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
-      }
-      if (
-        command[1] === 'ls' &&
-        command.includes('--label') &&
-        command.includes('omosc.owner=t-parent')
-      ) {
-        return createSpawnResult(0, JSON.stringify({ terminals: [] }));
-      }
-      if (
-        command[1] === 'ls' &&
-        command.includes(`omosc.spawn=${spawnToken}`)
-      ) {
-        return createSpawnResult(
-          0,
-          JSON.stringify({ terminals: [{ address: 't-orphan' }] }),
-        );
-      }
-      if (command[1] === 'get' && command[2] === 't-orphan') {
-        return createSpawnResult(
-          0,
-          JSON.stringify({
-            address: 't-orphan',
-            parent: 't-parent',
-            state: 'live',
-            labels: {
-              'herdr.space': 'space-1',
-              'herdr.tab': 'tab-1',
-              'omosc.owner': 't-parent',
-              omosc: title,
-              'omosc.spawn': spawnToken,
-            },
-          }),
-        );
-      }
-      return createSpawnResult();
-    });
+      crossSpawnMock.mockImplementation((command: string[]) => {
+        if (command[0] === 'which') {
+          return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
+        }
+        if (
+          command[1] === 'ls' &&
+          command.includes('--label') &&
+          command.includes('omosc.owner=t-parent')
+        ) {
+          return createSpawnResult(0, JSON.stringify({ terminals: [] }));
+        }
+        if (
+          command[1] === 'ls' &&
+          command.includes(`omosc.spawn=${spawnToken}`)
+        ) {
+          return createSpawnResult(
+            0,
+            JSON.stringify({ terminals: [{ address: 't-orphan' }] }),
+          );
+        }
+        if (command[1] === 'get' && command[2] === 't-orphan') {
+          return createSpawnResult(
+            0,
+            JSON.stringify({
+              address: 't-orphan',
+              parent: 't-parent',
+              state: 'live',
+              labels: {
+                'herdr.space': 'space-1',
+                'herdr.tab': 'tab-1',
+                'omosc.owner': 't-parent',
+                omosc: title,
+                'omosc.spawn': spawnToken,
+              },
+            }),
+          );
+        }
+        return createSpawnResult();
+      });
 
-    try {
       const { HerdrMultiplexer } = await importFreshHerdr();
       const adapter = new HerdrMultiplexer(undefined, undefined, {
         desktopAdoptionWait: async () => {},
@@ -2792,67 +2793,64 @@ describe('HerdrMultiplexer', () => {
       });
       const panes = await adapter.listPanesWithTitles();
       expect(panes).toEqual([{ paneId: 't-orphan', title }]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
   });
 
   test('desktop sweep journal recovery ignores candidates without verified ownership', async () => {
     process.env.HC_TERMINAL_ID = 't-parent';
-    const dir = mkdtempSync(join(tmpdir(), 'omos-herdr-journal-'));
-    const journalPath = join(dir, 'recovery.json');
-    const spawnToken = '22222222-2222-4222-8222-222222222222';
-    writeFileSync(
-      journalPath,
-      JSON.stringify([
-        {
-          spawnToken,
-          parentId: 't-parent',
-          title: `omosc:${process.pid - 1}:session-old`,
-          spaceId: 'space-1',
-          tabId: 'tab-1',
-          createdAt: Date.now(),
-        },
-      ]),
-    );
+    await withTmpDir('herdr-journal-', async (dir) => {
+      const journalPath = join(dir, 'recovery.json');
+      const spawnToken = '22222222-2222-4222-8222-222222222222';
+      writeFileSync(
+        journalPath,
+        JSON.stringify([
+          {
+            spawnToken,
+            parentId: 't-parent',
+            title: `omosc:${process.pid - 1}:session-old`,
+            spaceId: 'space-1',
+            tabId: 'tab-1',
+            createdAt: Date.now(),
+          },
+        ]),
+      );
 
-    crossSpawnMock.mockImplementation((command: string[]) => {
-      if (command[0] === 'which') {
-        return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
-      }
-      if (command[1] === 'ls' && command.includes('omosc.owner=t-parent')) {
-        return createSpawnResult(0, JSON.stringify({ terminals: [] }));
-      }
-      if (
-        command[1] === 'ls' &&
-        command.includes(`omosc.spawn=${spawnToken}`)
-      ) {
-        return createSpawnResult(
-          0,
-          JSON.stringify({ terminals: [{ address: 't-foreign' }] }),
-        );
-      }
-      if (command[1] === 'get' && command[2] === 't-foreign') {
-        return createSpawnResult(
-          0,
-          JSON.stringify({
-            address: 't-foreign',
-            parent: 't-other',
-            state: 'live',
-            labels: {
-              'herdr.space': 'space-1',
-              'herdr.tab': 'tab-1',
-              'omosc.owner': 't-other',
-              omosc: `omosc:${process.pid - 1}:someone-else`,
-              'omosc.spawn': spawnToken,
-            },
-          }),
-        );
-      }
-      return createSpawnResult();
-    });
+      crossSpawnMock.mockImplementation((command: string[]) => {
+        if (command[0] === 'which') {
+          return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
+        }
+        if (command[1] === 'ls' && command.includes('omosc.owner=t-parent')) {
+          return createSpawnResult(0, JSON.stringify({ terminals: [] }));
+        }
+        if (
+          command[1] === 'ls' &&
+          command.includes(`omosc.spawn=${spawnToken}`)
+        ) {
+          return createSpawnResult(
+            0,
+            JSON.stringify({ terminals: [{ address: 't-foreign' }] }),
+          );
+        }
+        if (command[1] === 'get' && command[2] === 't-foreign') {
+          return createSpawnResult(
+            0,
+            JSON.stringify({
+              address: 't-foreign',
+              parent: 't-other',
+              state: 'live',
+              labels: {
+                'herdr.space': 'space-1',
+                'herdr.tab': 'tab-1',
+                'omosc.owner': 't-other',
+                omosc: `omosc:${process.pid - 1}:someone-else`,
+                'omosc.spawn': spawnToken,
+              },
+            }),
+          );
+        }
+        return createSpawnResult();
+      });
 
-    try {
       const { HerdrMultiplexer } = await importFreshHerdr();
       const adapter = new HerdrMultiplexer(undefined, undefined, {
         desktopAdoptionWait: async () => {},
@@ -2860,72 +2858,69 @@ describe('HerdrMultiplexer', () => {
       });
       expect(await adapter.listPanesWithTitles()).toEqual([]);
       expect(commands().some((command) => command[1] === 'kill')).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
   });
 
   test('desktop journal recovery closes an owned child with pending placement labels', async () => {
     process.env.HC_TERMINAL_ID = 't-parent';
-    const dir = mkdtempSync(join(tmpdir(), 'omos-herdr-journal-'));
-    const journalPath = join(dir, 'recovery.json');
-    const spawnToken = '33333333-3333-4333-8333-333333333333';
-    const title = `omosc:${process.pid - 1}:session-old`;
-    writeFileSync(
-      journalPath,
-      JSON.stringify([
-        {
-          spawnToken,
-          parentId: 't-parent',
-          title,
-          spaceId: 'space-1',
-          tabId: 'tab-1',
-          createdAt: Date.now(),
-          kept: false,
-        },
-      ]),
-    );
-    let childState: 'live' | 'finished' = 'live';
-    const calls: string[][] = [];
-    crossSpawnMock.mockImplementation((command: string[]) => {
-      calls.push(command);
-      if (command[0] === 'which') {
-        return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
-      }
-      if (command[1] === 'ls' && command.includes('omosc.owner=t-parent')) {
-        return createSpawnResult(0, JSON.stringify({ terminals: [] }));
-      }
-      if (
-        command[1] === 'ls' &&
-        command.includes(`omosc.spawn=${spawnToken}`)
-      ) {
-        return createSpawnResult(
-          0,
-          JSON.stringify({ terminals: [{ address: 't-unplaced' }] }),
-        );
-      }
-      if (command[1] === 'get' && command[2] === 't-unplaced') {
-        return createSpawnResult(
-          0,
-          JSON.stringify({
-            address: 't-unplaced',
-            parent: 't-parent',
-            state: childState,
-            labels: {
-              'omosc.owner': 't-parent',
-              omosc: title,
-              'omosc.spawn': spawnToken,
-            },
-          }),
-        );
-      }
-      if (command[1] === 'kill' && command[2] === 't-unplaced') {
-        childState = 'finished';
-      }
-      return createSpawnResult();
-    });
+    await withTmpDir('herdr-journal-unverified-', async (dir) => {
+      const journalPath = join(dir, 'recovery.json');
+      const spawnToken = '33333333-3333-4333-8333-333333333333';
+      const title = `omosc:${process.pid - 1}:session-old`;
+      writeFileSync(
+        journalPath,
+        JSON.stringify([
+          {
+            spawnToken,
+            parentId: 't-parent',
+            title,
+            spaceId: 'space-1',
+            tabId: 'tab-1',
+            createdAt: Date.now(),
+            kept: false,
+          },
+        ]),
+      );
+      let childState: 'live' | 'finished' = 'live';
+      const calls: string[][] = [];
+      crossSpawnMock.mockImplementation((command: string[]) => {
+        calls.push(command);
+        if (command[0] === 'which') {
+          return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
+        }
+        if (command[1] === 'ls' && command.includes('omosc.owner=t-parent')) {
+          return createSpawnResult(0, JSON.stringify({ terminals: [] }));
+        }
+        if (
+          command[1] === 'ls' &&
+          command.includes(`omosc.spawn=${spawnToken}`)
+        ) {
+          return createSpawnResult(
+            0,
+            JSON.stringify({ terminals: [{ address: 't-unplaced' }] }),
+          );
+        }
+        if (command[1] === 'get' && command[2] === 't-unplaced') {
+          return createSpawnResult(
+            0,
+            JSON.stringify({
+              address: 't-unplaced',
+              parent: 't-parent',
+              state: childState,
+              labels: {
+                'omosc.owner': 't-parent',
+                omosc: title,
+                'omosc.spawn': spawnToken,
+              },
+            }),
+          );
+        }
+        if (command[1] === 'kill' && command[2] === 't-unplaced') {
+          childState = 'finished';
+        }
+        return createSpawnResult();
+      });
 
-    try {
       const { HerdrMultiplexer } = await importFreshHerdr();
       const adapter = new HerdrMultiplexer(undefined, undefined, {
         desktopAdoptionWait: async () => {},
@@ -2948,70 +2943,67 @@ describe('HerdrMultiplexer', () => {
         't-unplaced',
         '--json',
       ]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
   });
 
   test('desktop journal recovery refuses foreign placement labels', async () => {
     process.env.HC_TERMINAL_ID = 't-parent';
-    const dir = mkdtempSync(join(tmpdir(), 'omos-herdr-journal-'));
-    const journalPath = join(dir, 'recovery.json');
-    const spawnToken = '44444444-4444-4444-8444-444444444444';
-    const title = `omosc:${process.pid - 1}:session-old`;
-    writeFileSync(
-      journalPath,
-      JSON.stringify([
-        {
-          spawnToken,
-          parentId: 't-parent',
-          title,
-          spaceId: 'space-1',
-          tabId: 'tab-1',
-          createdAt: Date.now(),
-          kept: false,
-        },
-      ]),
-    );
-    const calls: string[][] = [];
-    crossSpawnMock.mockImplementation((command: string[]) => {
-      calls.push(command);
-      if (command[0] === 'which') {
-        return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
-      }
-      if (command[1] === 'ls' && command.includes('omosc.owner=t-parent')) {
-        return createSpawnResult(0, JSON.stringify({ terminals: [] }));
-      }
-      if (
-        command[1] === 'ls' &&
-        command.includes(`omosc.spawn=${spawnToken}`)
-      ) {
-        return createSpawnResult(
-          0,
-          JSON.stringify({ terminals: [{ address: 't-foreign' }] }),
-        );
-      }
-      if (command[1] === 'get' && command[2] === 't-foreign') {
-        return createSpawnResult(
-          0,
-          JSON.stringify({
-            address: 't-foreign',
-            parent: 't-parent',
-            state: 'live',
-            labels: {
-              'omosc.owner': 't-parent',
-              omosc: title,
-              'omosc.spawn': spawnToken,
-              'herdr.space': 'foreign-space',
-              'herdr.tab': 'foreign-tab',
-            },
-          }),
-        );
-      }
-      return createSpawnResult();
-    });
+    await withTmpDir('herdr-journal-cleanup-', async (dir) => {
+      const journalPath = join(dir, 'recovery.json');
+      const spawnToken = '44444444-4444-4444-8444-444444444444';
+      const title = `omosc:${process.pid - 1}:session-old`;
+      writeFileSync(
+        journalPath,
+        JSON.stringify([
+          {
+            spawnToken,
+            parentId: 't-parent',
+            title,
+            spaceId: 'space-1',
+            tabId: 'tab-1',
+            createdAt: Date.now(),
+            kept: false,
+          },
+        ]),
+      );
+      const calls: string[][] = [];
+      crossSpawnMock.mockImplementation((command: string[]) => {
+        calls.push(command);
+        if (command[0] === 'which') {
+          return createSpawnResult(0, `/usr/bin/${command[1]}\n`);
+        }
+        if (command[1] === 'ls' && command.includes('omosc.owner=t-parent')) {
+          return createSpawnResult(0, JSON.stringify({ terminals: [] }));
+        }
+        if (
+          command[1] === 'ls' &&
+          command.includes(`omosc.spawn=${spawnToken}`)
+        ) {
+          return createSpawnResult(
+            0,
+            JSON.stringify({ terminals: [{ address: 't-foreign' }] }),
+          );
+        }
+        if (command[1] === 'get' && command[2] === 't-foreign') {
+          return createSpawnResult(
+            0,
+            JSON.stringify({
+              address: 't-foreign',
+              parent: 't-parent',
+              state: 'live',
+              labels: {
+                'omosc.owner': 't-parent',
+                omosc: title,
+                'omosc.spawn': spawnToken,
+                'herdr.space': 'foreign-space',
+                'herdr.tab': 'foreign-tab',
+              },
+            }),
+          );
+        }
+        return createSpawnResult();
+      });
 
-    try {
       const { HerdrMultiplexer } = await importFreshHerdr();
       const adapter = new HerdrMultiplexer(undefined, undefined, {
         desktopAdoptionWait: async () => {},
@@ -3022,9 +3014,7 @@ describe('HerdrMultiplexer', () => {
       expect(await adapter.closePane('t-foreign')).toBe(false);
       expect(calls.some((command) => command[1] === 'kill')).toBe(false);
       expect(calls.some((command) => command[1] === 'rm')).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    });
   });
 
   test('desktop close keeps ownership metadata after a temporary get failure', async () => {

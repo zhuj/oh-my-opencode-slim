@@ -31,9 +31,10 @@ busy rebuilds and reconciliation; Rex adds no parallel lifecycle.
   outcome set `PaneResult.creationUncertain`; the shared lifecycle retains
   that child in its existing watch map and blocks automatic retries until
   authoritative session removal. Preflight failures remain retryable.
-  The in-memory `ownedBlocks` map scopes `rex block close --session <session>
-  <block>` to this instance's returned blocks and their original sessions.
-  Only exit 0 removes the handle; a failed close keeps it tracked.
+  The in-memory `ownedBlocks` map scopes `rex block close --session
+  <original-parent-block> <child-block>` to this instance’s returned blocks
+  and their original parent blocks. Only exit 0 removes the handle; a failed
+  close keeps it tracked.
 - No FR-8 crash-leftover sweep; labels alone do not enable recovery.
 
 ## Integration
