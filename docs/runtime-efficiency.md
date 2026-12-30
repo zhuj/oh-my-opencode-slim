@@ -44,13 +44,11 @@ derivations. Health accounting comes from completed registrations. Inference-onl
 refreshes skip replacement/append prompt discovery and file reads entirely;
 the full registration still checks prompt conflicts.
 
-User permissions live in native OpenCode configuration. Ordinary children no
-longer parse host config files, compile deny tails, read the agent catalog, or
-replace session permissions. One native session read on admission checks whether
-a prior Marketplace ceiling needs restoration. Only a package agent compiles a
-ceiling; its original native rules are retained in host metadata for restart and
-agent-switch recovery. There is no plugin policy cache or second permission
-resolver for ordinary agents.
+Ordinary children do not replace native session permissions. Slim compiles
+specific vetoes with the finalized registry and checks them at whole-action
+and native resource boundaries. Only package agents write session policy;
+the original native rules stay in host metadata for restart and agent-switch
+recovery. See [Agent Permissions](configuration.md#agent-permissions).
 
 On v2 with session preset routing enabled, one prompt admission reuses its
 validated session identity and preset binding for profile capture; the next
@@ -79,10 +77,8 @@ hook, tool or utility barrels:
 
 - `backgroundJobs.mode: "native"` loads thin host-read controls and the child
   report; `"off"` loads neither implementation.
-- `autoUpdate: false` skips loading the v1 update implementation. On v2 the
-  v1 server updater is never loaded
-  (it cannot install there and its toast is a shim no-op); the host owns
-  package management and the TUI notice. Tool guards follow their existing
+- `autoUpdate: false` disables Slim's TUI update notice. OpenCode owns package
+  management. Tool guards follow their existing
   hook switches. When every post-tool consumer is off, the shared v1
   `tool.execute.after` hook is absent; on v2 the bridge keeps that hook only
   while it actually owns admission captures (routing enabled).

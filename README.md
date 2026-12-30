@@ -145,8 +145,8 @@ npx oh-my-opencode-slim@latest install
 
 ### Run from Master
 
-Use this if you want the latest code, easier bug fixes, or a local setup for
-development and contributions:
+Use a source checkout for local development and contributions. This fork
+requires Bun 1.5.0 or newer to build; the published CLI does not require Bun.
 
 ```bash
 git clone https://github.com/alvinunreal/oh-my-opencode-slim.git ~/repos/oh-my-opencode-slim
@@ -240,11 +240,11 @@ The sidebar shows the current session's saved team models and variants.
 A `! live` line flags active subagents using a different provider or model.
 `/preset` marks its bound preset separately from the global default. In Web
 and Desktop, bare `/preset` displays the session binding and configured defaults.
-V2 defaults to `backgroundJobs.mode: "native"`: OpenCode owns the child Job
-lifecycle. Slim adds [child lookup by title](docs/tools.md#background-task-control),
-exact-ID status, cancellation, permission replies and child progress reports.
-V2 applies the old `"managed"` mode as `"native"`
-with a warning.
+OpenCode owns child Jobs. This fork enables Slim admission controls when
+`backgroundJobs.mode` is omitted or is `"managed"`. Explicit `"native"` keeps
+the [native task controls](docs/tools.md#background-task-control) and uses the
+queue only when configured. With the queue and sidebar enabled, the native
+TUI’s `/queue` view is read-only and scoped to the active conversation.
 With `backgroundJobs.mode: "off"`, V2 delegation stays fully native: session
 bindings and all OMOS task tools are disabled by default, while the configured
 global preset still selects the agent settings registered at startup. Set
@@ -660,7 +660,7 @@ activation, and update flow.
 ### Observer: The Silent Witness
 
 > [!NOTE]
-> **Why a separate agent?** If your Orchestrator model is not multimodal, enable Observer to handle images, screenshots, and other visual files. Observer is disabled by default and gives the Orchestrator a dedicated multimodal reader without forcing you to change your main reasoning model. Set `disabled_agents: []` and an `observer` model in your configuration. The bundled `opencode-go` install preset does this automatically because its GLM Orchestrator is not multimodal. Omitting `image_routing` preserves existing conditional Observer behavior. `"auto"` is capability-aware: models that accept image input keep attachments inline for native vision; non-vision chains get attachments saved under `.opencode/images/<session>/` with a delegation nudge by path. `"direct"` always keeps image parts inline. Saved workspace images are not automatically deleted. Remove the whole `.opencode/images/` directory or a single session subdirectory manually when no longer needed (references in old conversations then stop resolving); images from session-less messages are saved at the top level.
+> **Why a separate agent?** If your Orchestrator model is not multimodal, enable Observer by setting `disabled_agents: []` and configuring a vision-capable `observer` model. `image_routing: "auto"` keeps images inline for vision-capable models and saves relayed attachments under `.local/.slim/images/<session>/`. `"direct"` always keeps them inline. Old saved paths are not moved. See [Configuration](docs/configuration.md) before removing saved images that earlier conversations still reference.
 
 > [!NOTE]
 > **`disabled_agents` only skips Slim registration.** It does not delete a host agent with the same ID (default: `observer`). To recreate a disabled agent as a primary, define the exact registered ID in a host `agent/<id>.md` and add `agents.<id>.permissions` in `opencode.json[c]`. Markdown frontmatter is applied after JSON in the same directory, and the last native definition wins; put `disabled: true` in the last definition to suppress it. Run `/reload` and verify with `/api/agent`.
@@ -713,13 +713,9 @@ activation, and update flow.
 
 ## 🧩 Skills
 
-Skills are prompt-based instructions injected into an agent's system prompt to
-guide decisions, workflows, and tool use. Unlike MCPs (which are running
-servers), a skill runs no process — it is a focused playbook an agent activates
-when the task calls for it. The plugin registers its eight bundled skills
-in-process at load — updates apply on restart, nothing is copied to disk. A
-same-named skill directory under `~/.config/opencode/skills/` overrides the
-bundled version.
+Skills are workflows that OpenCode makes available to agents by ID. Slim
+registers its bundled skills in-process on reload unless disabled. A
+same-named user skill can shadow a bundled one.
 
 | Skill | Purpose | Default agent | How to invoke |
 |:-----:|---------|---------------|---------------|
@@ -729,19 +725,17 @@ bundled version.
 | <img src="img/skills/simplify.webp" width="120" alt="Simplify artifact"><br>[`simplify`](src/skills/simplify/SKILL.md) | Behavior-preserving simplification for readability and maintainability | `oracle` | ask for simplification or during review |
 | <img src="img/skills/worktrees.webp" width="120" alt="Worktrees artifact"><br>[`worktrees`](src/skills/worktrees/SKILL.md) | Git worktrees as safe, isolated coding lanes for risky or parallel work | `orchestrator` | `work in a worktree` |
 | <img src="img/skills/clonedeps.webp" width="120" alt="Clonedeps artifact"><br>[`clonedeps`](src/skills/clonedeps/SKILL.md) | Clones dependency source locally so agents can inspect library internals | `orchestrator` | `clone dependencies` |
+| [`delegation`](src/skills/delegation/SKILL.md) | Scope, hand off, and integrate specialist work | `orchestrator` | ask for delegation guidance |
 | <img src="img/skills/step-back.webp" width="120" alt="Step Back artifact"><br>[`step-back`](src/skills/step-back/SKILL.md) | Pauses snowballing patches to reassess direction and propose a cleaner path | `orchestrator` | automatic when fixes start stacking |
 | <img src="img/skills/deanchor.webp" width="120" alt="Deanchor artifact"><br>[`deanchor`](src/skills/deanchor/SKILL.md) | Generalizes from examples instead of copying them with light edits | `orchestrator` | automatic when a request includes examples |
 | <img src="img/skills/ai-estimates.webp" width="120" alt="AI Estimates artifact"><br>[`ai-estimates`](src/skills/ai-estimates/SKILL.md) | Estimates task duration for a human working with AI, not alone | `orchestrator` | ask how long something will take |
 | <img src="img/skills/reflect.webp" width="120" alt="Reflect artifact"><br>[`reflect`](src/skills/reflect/SKILL.md) | Turns repeated workflow friction into reusable skills, agents, or config | `orchestrator` | `/reflect` |
 | <img src="img/skills/oh-my-opencode-slim.webp" width="120" alt="oh-my-opencode-slim artifact"><br>[`oh-my-opencode-slim`](src/skills/oh-my-opencode-slim/SKILL.md) | Configures and safely improves the plugin setup itself | `orchestrator` | ask to tune your setup |
 
-Skill assignments are permission grants — an agent can only activate skills it
-has been given. Configure them per agent in `oh-my-opencode-slim.json[c]` with
-`skills`, `skills_add`, `skills_remove`, and `skills_include_local` (or with
-native `agents.<id>.permissions` `skill` rules in `opencode.json[c]`), and deny
-a Skill globally with an OpenCode `skill.use` policy. Native rules run after
-Slim registration defaults, so prefer per-agent restrictions when you also set a
-global `*` allow.
+Configure role grants using Slim `skills*` selectors or native
+`agents.<id>.permissions` rules in `opencode.json[c]`. Supplemental discovery
+is not a grant. See [Skill commands and access](docs/skills.md) and
+[managed-child restrictions](docs/configuration.md#agent-permissions).
 
 See **[Skills](docs/skills.md)** for full documentation, or browse the
 illustrated overview at
@@ -799,7 +793,7 @@ Use this section as a map: start with installation, then jump to features, confi
 | **[Multiplexer Integration](docs/multiplexer-integration.md)** | Watch agents work live in tmux, Zellij, Herdr, Rex, kitty, WezTerm, or Orca panes, or cmux-tui tabs |
 | **[Codemap](docs/skills.md#codemap)** | Generate hierarchical codemaps to understand large codebases faster |
 | **[Clonedeps](docs/skills.md#clonedeps)** | Clone selected dependency source into an ignored local workspace for inspection |
-| **[Worktrees](docs/skills.md#worktrees)** | Use `.slim/worktrees/` lanes for isolated parallel or risky coding work |
+| **[Worktrees](docs/skills.md#worktrees)** | Use `.local/.slim/worktrees/` lanes for isolated parallel or risky coding work |
 | **[Preset Switching](docs/presets/preset-switching.md)** | Switch agent model presets at runtime with `/preset` |
 | **[Interview](docs/interview.md)** | Turn rough ideas into a structured markdown spec through a browser-based Q&A flow, then implement it with `/implement` |
 | **[Companion](docs/companion.md)** | Floating window companion for parsing, help, and types |
@@ -813,11 +807,11 @@ Use this section as a map: start with installation, then jump to features, confi
 | **[Runtime Efficiency](docs/runtime-efficiency.md)** | Shared configuration reads, request-local facts, optional implementation loading and verification |
 | **[Configuration](docs/configuration.md)** | Config file locations, JSONC support, prompt overrides, and full option reference |
 | **[Marketplace](docs/marketplace.md)** | Install, inspect, activate, and update marketplace agent packages |
-| **[Project Customization](docs/configuration.md)** | Repository-specific custom agents, prompt overrides, per-agent permissions, and precedence |
+| **[Project Customization](docs/project-local-customization.md)** | Repository-specific prompts, rules and supplemental resources |
 | **[Background Orchestration](docs/background-orchestration.md)** | Scheduler-first orchestrator model built around native background subagents |
 | **[Maintainer Guide](docs/maintainers.md)** | Issue triage rules, label meanings, support routing, and repo maintenance workflow |
 | **[Developer Evals](docs/evals.md)** | Source-checkout routing/reliability harness, offline scoring, and advisory model judging |
-| **[Skills](docs/skills.md)** | Bundled skills such as `simplify`, `codemap`, `clonedeps`, `deepwork`, `verification-planning`, `step-back`, `deanchor`, `ai-estimates`, `reflect`, `worktrees`, and `oh-my-opencode-slim` |
+| **[Skills](docs/skills.md)** | Bundled skills, generated slash commands, and per-agent Skill access |
 | **[MCPs](docs/mcps.md)** | `context7`, `gh_grep`, and how to control MCP access with per-agent `mcps` selectors, native permissions, and policies |
 | **[Tools](docs/tools.md)** | What Slim adds: background task control, `ast_grep` search, and the enhanced `webfetch` |
 

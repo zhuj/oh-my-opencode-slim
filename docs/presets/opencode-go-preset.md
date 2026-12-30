@@ -94,12 +94,11 @@ setting the top-level `preset` field:
 
 ## Skill Reference
 
-The generated config carries models only. Each agent keeps its bundled Skill
-and MCP defaults at registration: the Orchestrator keeps every bundled Skill,
-and Explorer keeps `context7` and `gh_grep`. The removed per-agent `skills` and
-`mcps` fields are no longer written; change these grants with native
-`agents.<id>.permissions` rules in `opencode.json[c]`
-([Skills](../skills.md#skills-assignment), [MCPs](../mcps.md)).
+The generated config carries models only. Per-agent `skills` and `mcps` can
+change registration defaults without regenerating a preset. Native
+`agents.<id>.permissions` rules also apply. See
+[Skills](../skills.md#skills-assignment), [MCPs](../mcps.md), and
+[Agent Permissions](../configuration.md#agent-permissions).
 
 | Skill | Description | Source |
 | --- | --- | --- |

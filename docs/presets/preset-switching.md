@@ -35,8 +35,8 @@ To choose a preset for new work, open a new session and run
 `/preset <name>` in it.
 
 > **`backgroundJobs.mode: "off"` disables session bindings by default.** Session
-> bindings remain available in the V2 `native` default; set
-> `sessionPresetRouting: true` to keep them with task controls off. Otherwise
+> bindings remain enabled when the mode is omitted, `managed`, or `native` by
+> default; set `sessionPresetRouting: true` to keep them with task controls off. Otherwise
 > `off` leaves native delegation untouched: no session `/preset` command, RPC,
 > or child snapshot. Children use the registered agent configuration, and the
 > `preset` global default still selects those settings at startup.

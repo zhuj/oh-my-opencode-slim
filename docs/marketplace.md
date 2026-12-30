@@ -167,13 +167,13 @@ its display-name alias. After registry finalization, each request checks only
 its package's requirements; ordinary agents and other packages remain usable,
 so Marketplace management can repair the selection.
 
-Owner Skill and MCP grants do **not** expand the marketplace package's
-core-tool permissions (`tools` manifest) or `external_directory`. Effective
-native rules can further restrict grants, and explicitly named ambiguous MCP
-namespaces are rejected. Only Marketplace package child sessions keep manifest
-capability ceilings (incorporating any explicit owner Skill/MCP grants);
-ordinary agents use the native policy unchanged, with no child replay or
-session writes.
+Owner Skill and MCP grants do **not** expand the package's core-tool permissions
+(`tools` manifest) or `external_directory`. Native rules can further restrict
+these grants. Explicitly named ambiguous MCP namespaces are rejected; an
+ambiguous wildcard-only selection is omitted. Fork disables and host MCP
+selection limits still apply. Only package children write native session rules
+to enforce the manifest ceiling and owner grants. Ordinary managed children
+have [veto-only checks](configuration.md#agent-permissions), not session writes.
 
 For a package child, Slim stores the original native session rules in host
 metadata before applying the manifest ceiling. Switching back to an ordinary
@@ -219,8 +219,7 @@ from the file's `read` or `edit` permission. For example, a rule with
 participate in ordered matching: a later global or per-agent allow, including a
 wildcard-action allow, can open the guard, while a later deny or ask restricts
 an earlier owner allow. Without an owner declaration or an applicable host rule,
-the guard stays denied. Marketplace package child sessions additionally keep
-manifest capability ceilings; ordinary agents receive no child policy replay.
+the guard stays denied. Ordinary children receive no session policy replay.
 
 To customize the agent prompt, use the same global or project-local Markdown
 files as other OMOS agents:

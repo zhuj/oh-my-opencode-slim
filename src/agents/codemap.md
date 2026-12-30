@@ -140,7 +140,7 @@ return {
 2. **Task delegation**: Orchestrator delegates to specialists via the v2 host's `subagent` tool and its `agent` parameter
 3. **Session tracking**: `sessionAgentMap` tracks which agent owns each session for TUI prompts
 4. **Model resolution**: ForegroundFallbackManager handles runtime model switching for rate limits
-5. **Permission system**: Role default and per-agent `skills*`/`mcps` selectors are registered before native `agents.<id>.permissions` rules; MCP access uses `<mcp>_*` actions on configured servers. Removed global `disabled_skills`/`disabled_mcps` leave native `skill.use`/`mcp.use` policies as the global controls; a removed per-agent `permission` field refuses startup. Ordinary agents get no child replay or session writes; Marketplace manifest ceilings still apply (with explicit owner `skills*`/`mcps` opt-in grants bounded by core-tool ceilings)
+5. **Permission system**: Slim projects registration policy into native rules. Managed ordinary children get veto-only tool-before and resource checks, not session rule writes. Marketplace ceilings retain separate baseline and restore handling. See [Agent Permissions](../../docs/configuration.md#agent-permissions).
 
 ### Delegation Guidance
 

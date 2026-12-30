@@ -11,7 +11,7 @@ This document provides guidelines for AI agents operating in this repository.
 oh-my-opencode-slim is a **lightweight harness**. Every change is reviewed against:
 
 - **Lightweight first** — adopt the smallest implementation that meets the requirement; no speculative abstraction, redundant configuration, or unnecessary indirection.
-- **No duplicate design** — when OpenCode v2 already owns a mechanism, reuse or observe it instead of building a parallel plugin-side state machine. Check the pinned host source under `.slim/clonedeps/repos/opencode/` before adding plugin-side machinery.
+- **No duplicate design** — when OpenCode v2 already owns a mechanism, reuse or observe it instead of building a parallel plugin-side state machine. Check the verified host revision before relying on dependency source.
 - **One source of truth for tool instructions** — tool usage lives in tool descriptions; never restate it in agent prompts. When prompt prose and a tool description overlap, deleting the prose is the preferred change.
 - **Model-facing bytes are a budget** — prompts and tool descriptions are paid on every request, in every preset. Removal is the preferred change; an addition must state the behavior it buys, verified by rendering and counting, and must serve the cheapest supported preset, not just the dev default.
 
@@ -130,6 +130,18 @@ oh-my-opencode-slim/
 5. Run `bun test` to verify tests pass
 6. Commit changes. Eval outputs are ignored run artifacts; do not commit edits made by eval sessions.
 
+## Test Safety
+
+Do not start or exercise a real OpenCode process without explicit user
+authorization. Use mock host tests, fixtures and static checks by default.
+
+Use the shared helpers in `src/test-utils.ts` for temporary test fixtures.
+New asynchronous tests use `withTmpDir(prefix, callback)` inside the test body.
+The helper creates a unique lease under the checkout’s real `.tmp/` directory;
+close resources and await fixture work inside the callback. Do not allocate
+scratch directly or use the home directory, OS temp, or the working directory
+as the scratch root. See [Test scratch directories](docs/test-scratch.md).
+
 ## Release Workflow
 
 For plugin or Companion releases, follow `docs/release.md`. It documents the
@@ -225,14 +237,15 @@ same second); TUI client processes use the `tui-` prefix.
 
 ## Cloned Dependency Source
 
-Read-only dependency source repositories are available under
-`.slim/clonedeps/repos/` for inspection; `.slim/clonedeps.json` records their
-remote, ref and package paths. Do not edit these clones.
+Look for read-only clones and their recorded revisions under
+`.local/.slim/clonedeps/repos/` and `.local/.slim/clonedeps.json`. Their presence
+and revision vary by checkout. Do not edit them or assume an installed SDK
+proves which host source was inspected.
 
-- `.slim/clonedeps/repos/opencode/` - `https://github.com/anomalyco/opencode.git` at `v2.3.0@a6b15d33daf6ab7d35569f6d711fdb630b9f04e7` (release tag; active development branch is `dev`); inspect `packages/core` and `packages/server` for the v2 TypeScript runtime (split from the former `packages/opencode`), `packages/plugin` for the v2 plugin/hook API, `packages/sdk` (embedded host) and `packages/client` (HTTP client) for v2 SDK internals, and `packages/core/src/tool/plugin/subagent.ts` for background subagent support.
-- `.slim/clonedeps/repos/anomalyco__opencode-v1.18.13/` - `https://github.com/anomalyco/opencode.git` at `v1.18.13@a105350812f05f914c768e468559dbd6bd508d8e`; inspect `packages/plugin` for the v1 plugin/hook API and `packages/sdk/js` for the v1 SDK types and client.
-- `.slim/clonedeps/repos/modelcontextprotocol__typescript-sdk/` - `https://github.com/modelcontextprotocol/typescript-sdk.git` at `1.30.0@2d889f2b329e46680ec9bdd565de4616c497825a`; inspect it for MCP protocol and server integration internals.
-- `.slim/clonedeps/repos/agentclientprotocol__agent-client-protocol/` - `https://github.com/agentclientprotocol/agent-client-protocol.git` at `main@541daf8fa488c6b93aad4a874ac050b3daf9b282`; inspect it for ACP protocol specification and schema details.
+The runtime baseline is [OpenCode v2.6.0](https://github.com/anomalyco/opencode/tree/9399e28ed575268f8fedd04d790b7c32c0352b54).
+Check `packages/core` and `packages/server` for runtime behavior, `packages/plugin`
+for hooks, and `packages/sdk` / `packages/client` for contracts. See the
+[port record](docs/my-v2-v3.0.11-port.md) for the tested SDK pins and limits.
 
 ## Agent Operating Context
 

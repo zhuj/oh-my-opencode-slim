@@ -5,18 +5,16 @@ eligible skill metadata and loads the full body when invoked. Slim assigns
 permissions and registers bundled skills in-process; it does not maintain a
 second skill catalog or copy new skills into the user directory.
 
-Plugin changes apply after restart/reload. Bundled Skills always register;
-OpenCode policies control their global availability. `autoinvoke_skills` controls whether
-registered bundled skills appear in OpenCode's `<available_skills>` system
-prompt list (`false`, a `"*"` / `"!name"` filter list such as
-`["*", "!deepwork"]`, or a `{ "<skill>": boolean }` map) while keeping them
-registered for manual invocation. A same-named user skill directory overrides
-the bundled version. Legacy unedited copies are cleaned up; edited copies are
-retained.
+Plugin changes apply after reload. Slim skips disabled bundled Skills.
+`autoinvoke_skills` controls advertisement in `<available_skills>`, not manual
+invocation of an otherwise available skill. Same-named native user skills can
+shadow bundled ones. Legacy verified unedited copies are cleaned up; managed
+customized copies are kept, or backed up outside the host skill scan when
+their bundled Skill is disabled and the move succeeds.
 
-To deny a Skill ID from every source, including user and plugin Skills, add an
-OpenCode `skill.use` policy to `opencode.json[c]`. The removed `disabled_skills`
-option is ignored with a warning and is not migrated:
+To deny a Skill from every source, use a native `skill.use` policy. The fork's
+`disabled_skills` list instead disables bundled registration and suppresses
+Slim grants; it does not remove native definitions from the host inventory:
 
 ```jsonc
 {
@@ -28,8 +26,26 @@ option is ignored with a warning and is not migrated:
 
 OpenCode applies this policy to the final Skill registry. Slim's Marketplace
 dependency checks use that same native inventory, so a policy-denied required
-Skill still prevents package use. Per-agent Skill permissions remain independent;
-Slim does not synthesize global Skill denies.
+Skill still prevents package use. Per-agent permissions are separate.
+
+## Skill Slash Commands
+
+For a generated command, use `/<skill-id> <arguments>`, not the skill's display
+name. An existing explicit command takes precedence. Configure `skillCommandMode`
+in Slim or override it per skill with `slim.command` in `SKILL.md` frontmatter:
+
+| Mode | Behavior |
+|---|---|
+| `full` (default) | Inlines the skill body in the submitted prompt, followed by the user arguments. It does not require access to the native Skill tool. |
+| `reference` | Asks the model to load the exact skill ID with the native Skill tool and includes the arguments. Normal tool permissions apply. |
+| `none` | Omits the generated command, not the underlying skill or an explicit command. |
+
+For example, put `command: reference` under `slim:` in YAML frontmatter.
+A missing or invalid override inherits the global mode. A valid override
+also works when the global mode is `none`. Invocation keeps
+the session's agent, attachments and delivery mode. Inventory events refresh
+the current location's registrations. Reload after changing the global mode,
+resource prefixes or which supplemental files are present.
 
 ## Available Skills
 
@@ -38,6 +54,7 @@ Slim does not synthesize global Skill denies.
 | `simplify` | Behavior-preserving readability/complexity reduction | Oracle |
 | `codemap` | Hierarchical repository maps and change tracking | Orchestrator |
 | `clonedeps` | Approved, pinned dependency-source mirrors | Orchestrator |
+| `delegation` | Scope and hand off specialist work; integrate the results | Orchestrator |
 | `deepwork` | Heavy multi-pass coding workflow | Orchestrator |
 | `verification-planning` | Design project-specific evidence before implementation | Orchestrator |
 | `step-back` | Reassess snowballing patches and cleaner alternatives | Orchestrator |
@@ -60,9 +77,9 @@ You can assign Skills per agent in two complementary ways:
 1. **In `oh-my-opencode-slim.json[c]` (registration defaults and presets):**
    Use `skills`, `skills_add`, `skills_remove`, and `skills_include_local` on
    any agent under root `agents` or a preset. Slim compiles these into the
-   agent's initial native `skill` permission map at registration using the
-   shared `"*"` / `"!name"` / `"!*"` syntax (exclusions win regardless of
-   order):
+   agent's registration rules. Use `"*"` to allow all, `"!name"` to deny, and
+   `"?name"` to ask; `skills_remove` wins over `skills_add`. These directive
+   tokens are not literal skill IDs:
 
    ```jsonc
    {
@@ -73,9 +90,9 @@ You can assign Skills per agent in two complementary ways:
    }
    ```
 
-   `skills_include_local: true` adds valid project-local skills discovered under
-   `.opencode/skills` and `.agents/skills` in the current and ancestor project
-   directories (honoring `OPENCODE_DISABLE_PROJECT_CONFIG`).
+   `skills_include_local: true` adds native project names from eligible
+   `.opencode/skills` and `.agents/skills` trees. It does not grant supplemental,
+   global or external Skills. See [Project-local Customization](project-local-customization.md#supplemental-project-skills).
 
 2. **In `opencode.json[c]` (authoritative native rules):**
    OpenCode evaluates native global rules and `agents.<id>.permissions` after
@@ -94,20 +111,18 @@ You can assign Skills per agent in two complementary ways:
    }
    ```
 
-Slim registers each agent with the role default Skill grants above (or your
-configured `skills*` selectors). Because native rules run after Slim
-registration, a native global `*` allow can widen past a Slim `!name`
-exclusion; prefer native per-agent restrictions when you also set a global `*`
-allow. Ordinary child sessions inherit the native rules; Slim does not replay
-or write session permissions. For Marketplace agents, explicit owner `skills*`
-entries opt in to granting extra Skills beyond the manifest default; see
+Native rules govern access after registration. For managed children, specific
+declared denials can additionally veto execution without writing native
+session rules. See [Agent Permissions](configuration.md#agent-permissions).
+Explicit Marketplace owner selectors can grant Skills beyond the default
+manifest set; native rules and global policies can still narrow access. See
 [Marketplace customization](marketplace.md#customize-an-installed-agent) and
 [ADR-006](adr/006-per-agent-skill-and-mcp-selectors.md).
 
 ## codemap
 
 Use for an unfamiliar repository or changed module layout. It creates
-hierarchical `codemap.md` descriptions and `.slim/codemap.json` hashes; agents
+hierarchical `codemap.md` descriptions and `.local/.slim/codemap.json` hashes; agents
 read the maps rather than repeatedly scanning unchanged source.
 
 Ask the Orchestrator to run codemap. Manual commands from the bundled skill
@@ -127,14 +142,14 @@ plugin lifecycle. Source: [Codemap skill](../src/skills/codemap/SKILL.md).
 ## clonedeps
 
 Use when pinned dependency source answers a version-specific question better
-than ordinary documentation. Read `.slim/clonedeps.json` first, propose a small
+than ordinary documentation. Read `.local/.slim/clonedeps.json` first, propose a small
 clone plan for approval, then use direct Git operations. There is no helper
 script or per-request dependency scanner.
 
-- Clones live at `.slim/clonedeps/repos/<owner>__<repo>/`, read-only and ignored.
+- Clones live at `.local/.slim/clonedeps/repos/<owner>__<repo>/`, read-only and ignored.
   One repository path is shared by entries with different `packagePath` values;
   package/version suffixes do not create extra clone copies.
-- The committable `.slim/clonedeps.json` records dependency name/version,
+- The local `.local/.slim/clonedeps.json` records dependency name/version,
   repository URL, pinned ref/commit, path, package path and reason.
 - Root `AGENTS.md` gets a concise **Cloned Dependency Source** section with
   paths and purposes.
@@ -153,8 +168,8 @@ Use isolated writer lanes for parallel/risky work or when another branch is
 unfinished. The Orchestrator proposes slug, path, branch/base, purpose and owner,
 checks workspace state, and coordinates validation/integration.
 
-Worktrees live under `.slim/worktrees/<slug>/`; the ignored
-`.slim/worktrees.json` records slug, branch, path, base, purpose, owner, status,
+Worktrees live under `.local/.slim/worktrees/<slug>/`; the ignored
+`.local/.slim/worktrees.json` records slug, branch, path, base, purpose, owner, status,
 areas and creation time. Branches default to `omos/<slug>` unless the user
 chooses another pattern. Specialists write and test only within their lane.
 
@@ -182,12 +197,12 @@ the command.
 
 Resume state stays small:
 
-- `.slim/deepwork/<session-id>.md`: status/slug router head.
-- `.slim/deepwork/<task-slug>/progress.md`: current pass, next step, decisions,
+- `.local/.slim/deepwork/<session-id>.md`: status/slug router head.
+- `.local/.slim/deepwork/<task-slug>/progress.md`: current pass, next step, decisions,
   lanes, ranked issues and project references; no activity log.
 - Durable research/verdicts belong in existing tracked project documentation;
   generated or pinned assets stay at their producing paths.
-- `.slim/deepwork/` is ignored via `$GIT_COMMON_DIR/info/exclude` (leaving
+- `.local/.slim/deepwork/` is ignored via `$GIT_COMMON_DIR/info/exclude` (leaving
   tracked `.gitignore` untouched). Obsolete receipt artifacts can be removed
   after review; do not bulk-migrate transient process notes into new archives.
 

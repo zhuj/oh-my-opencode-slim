@@ -506,9 +506,9 @@ ping all agents
 > [!NOTE]
 > **Observer를 별도 에이전트로 제공하는 이유는 무엇인가요?** Orchestrator 모델이 멀티모달이 아니라면 Observer를 활성화해 이미지, 스크린샷 등 시각 자료를 처리할 수 있습니다. Observer는 기본적으로 비활성화되어 있습니다. 활성화하면 주 추론 모델을 바꾸지 않고도 전용 멀티모달 에이전트를 사용할 수 있습니다. 설정 파일에서 `disabled_agents: []`와 `observer` 모델을 지정하세요. `opencode-go` 설치 프리셋은 Orchestrator 모델이 멀티모달이 아니므로 Observer를 자동으로 활성화합니다.
 >
-> `image_routing`을 생략하면 기존의 조건부 Observer 동작을 유지합니다. `"auto"`로 설정하면 첨부 파일을 `.opencode/images/<session>/`에 저장하고 경로로 위임합니다. `"direct"`는 이미지 자체를 메시지에 유지해 모델의 기본 이미지 인식 기능을 사용합니다.
+> `image_routing`을 생략하면 기존의 조건부 Observer 동작을 유지합니다. `"auto"`로 설정하면 첨부 파일을 `.local/.slim/images/<session>/`에 저장하고 경로로 위임합니다. `"direct"`는 이미지 자체를 메시지에 유지해 모델의 기본 이미지 인식 기능을 사용합니다.
 >
-> 저장된 이미지는 자동으로 삭제되지 않습니다. 더 이상 필요하지 않으면 `.opencode/images/` 전체나 특정 세션의 하위 디렉터리를 직접 삭제하세요. 삭제하면 이전 대화에서 해당 이미지 경로를 더 이상 사용할 수 없습니다. 세션이 없는 메시지의 이미지는 `.opencode/images/` 바로 아래에 저장됩니다.
+> 저장된 이미지는 자동으로 삭제되지 않습니다. 더 이상 필요하지 않으면 `.local/.slim/images/` 전체나 특정 세션의 하위 디렉터리를 직접 삭제하세요. 삭제하면 이전 대화에서 해당 이미지 경로를 더 이상 사용할 수 없습니다. 세션이 없는 메시지의 이미지는 `.local/.slim/images/` 바로 아래에 저장됩니다.
 
 <table>
   <tr>
@@ -627,7 +627,7 @@ bunx oh-my-opencode-slim@latest companion install
 | **[멀티플렉서 통합](docs/multiplexer-integration.md)** | Tmux, Zellij, Herdr, cmux, kitty 또는 WezTerm 분할 창에서 에이전트 작업을 실시간으로 확인 |
 | **[Codemap](docs/skills.md#codemap)** | 계층형 코드맵을 생성하여 대규모 코드베이스를 빠르게 파악 |
 | **[Clonedeps](docs/skills.md#clonedeps)** | 선택한 의존성 소스를 Git 추적에서 제외된 로컬 작업 공간에 복제해 내부 구현 확인 |
-| **[Worktrees](docs/skills.md#worktrees)** | `.slim/worktrees/`의 독립된 작업 공간에서 병렬·고위험 코딩 작업 수행 |
+| **[Worktrees](docs/skills.md#worktrees)** | `.local/.slim/worktrees/`의 독립된 작업 공간에서 병렬·고위험 코딩 작업 수행 |
 | **[프리셋 전환](docs/presets/preset-switching.md)** | `/preset`으로 실행 중에 에이전트 모델 프리셋 전환 |
 | **[Interview](docs/interview.md)** | 브라우저 기반 질의응답으로 아직 구체화되지 않은 아이디어를 구조화된 마크다운 명세로 변환 |
 | **[Companion](docs/companion.md)** | 파싱, 도움말, 타입을 위한 플로팅 창 Companion |

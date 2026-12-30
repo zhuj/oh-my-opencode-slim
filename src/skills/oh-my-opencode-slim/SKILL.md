@@ -30,11 +30,10 @@ A user `skills/<name>/SKILL.md` can shadow a bundled skill.
   Enable optional agents by removing them from `disabled_agents`.
 - Set per-lineup models/variants under `presets.<preset>.<agent>`; use root
   `agents.<name>` for settings shared across lineups. Explain spend changes.
-- Per-agent `skills*`/`mcps` set registration defaults (and Marketplace owner
-  grants) using `"*"`/`"!name"`; native `agents.<id>.permissions` run after
-  (last match wins; a global `*` allow overrides Slim denies). Deny globally
-  with `skill.use`/`mcp.use` policies; `disabled_skills`/`disabled_mcps` are
-  removed and `autoinvoke_skills` only gates advertisement.
+- Use `skills*` / `mcps` for Slim registration defaults and Marketplace owner
+  grants, and native rules for host-wide access. Check the active build’s
+  configuration reference for fork-only global disables and managed child
+  vetoes. `autoinvoke_skills` controls advertisement, not permission.
 - Add a specialist only for recurring work. Set its model, focused `prompt`
   and `description` with when to delegate. Use `orchestratorPrompt` only for
   cross-agent guidance. Built-ins also support inline `prompt`.

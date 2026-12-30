@@ -77,6 +77,15 @@ uncertainty (admission mismatch, embedded host with no listener, missing
 anchor, readiness timeout, adapter failure) is **fail-closed**: no pane is
 created and a structured reason is logged.
 
+### Sidebar queue
+
+In the native TUI, `/queue` reads the active conversation's admission mirror.
+It requires Slim's TUI, sidebar and admission queue to be enabled and is not a
+server, Web, or Desktop command. It cannot reorder, launch or cancel work.
+Paused entries need not have a queue position. Switching the session or
+project clears the prior projection. The sidebar still lets you expand a
+single run. For queue management see [Tools](tools.md#background-task-control).
+
 ## Deployment Modes
 
 Pane behavior is fixed per host mode:

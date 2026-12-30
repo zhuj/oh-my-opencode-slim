@@ -31,7 +31,10 @@ Use `"random"` to pick an available provider automatically, or set `"websearch":
 
 ### User-defined entries win
 
-If you define an MCP server with the same name in the host configuration, your entry is used as-is and the plugin does not inject its built-in for that key. A partial entry is used as-is too: fields missing from your entry are not back-filled from the built-in. Slim's built-in MCP servers always register in-process; control their use with the OpenCode permissions and policies below. Disable a server you declared yourself in the host MCP configuration with `mcp.servers.<name>.disabled`.
+If a host MCP entry uses the same name, Slim does not replace it or fill in
+its fields. Fork `disabled_mcps` suppresses Slim's built-in registration and
+selection of those names. Use native configuration or `mcp.use` to disable a
+host-defined entry or to deny access across the final inventory.
 
 ---
 
@@ -94,12 +97,10 @@ non-MCP tools:
 - Slim compiles `mcps` (or the role defaults above) into `<mcp>_*` entries at
   registration time. OpenCode then appends native global `permissions` and
   `agents.<id>.permissions`; the last matching rule wins.
-- **Global `*` allow caveat:** Because native rules run after Slim
-  registration, a trailing native global `{ "action": "*", "resource": "*", "effect": "allow" }`
-  overrides Slim `!name` exclusions (including Orchestrator's default
-  `["*", "!context7"]`). Add an explicit native per-agent deny in
-  `opencode.json[c]` (for example `{ "action": "context7_*", "resource": "*", "effect": "deny" }`)
-  when you also use a global `*` allow.
+- Native rules can change registration defaults. They cannot bypass the
+  [managed-child veto](configuration.md#agent-permissions) on a specific
+  denial or restore a server denied by `mcp.use`.
+- Only registered, enabled MCP servers can be opened.
 - Only registered, enabled MCP servers can be opened.
 - A `<mcp>_*` action covers that server's tools. OpenCode's MCP resource and
   event tools use separate native actions (`opencode_list_mcp_resources`,
@@ -130,11 +131,7 @@ To deny an MCP server for every agent, add an OpenCode `mcp.use` policy to
 }
 ```
 
-`resource` is the MCP server name, and OpenCode applies the policy to the final
-MCP registry, so it also covers Marketplace agents and servers you declare
-yourself. The retired root `disabled_mcps` key is ignored with a warning and is
-not migrated. Built-in servers still register; a denied server cannot be used.
-
-Marketplace packages keep their manifest MCP capability ceilings: a package
-still sees only the servers its manifest declares, and the native policy can
-narrow that set further.
+OpenCode applies this policy to the final registry, including Marketplace
+agents and host-defined servers. Fork `disabled_mcps` is not a substitute for
+that policy. Marketplace Skill/MCP capabilities default to the manifest;
+explicit owner selectors can expand them without expanding core tools.

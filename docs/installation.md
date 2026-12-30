@@ -125,36 +125,25 @@ Native agent replacement prompts and literal user text now reach the model
 without Slim reappending its registered system prompt or rewriting display-name
 mentions.
 
-OpenCode now owns child execution, same-session continuation, steering, durable
-Jobs, restart recovery and completion notifications. Slim has no job board,
-short aliases, reusable-session pool, periodic idle TODO scheduler or managed
-limits. The default task mode is `native`; `off` removes Slim task tools and
-session-preset routing by default. `sessionPresetRouting` remains independently
-selectable.
+OpenCode owns execution, continuation, steering, durable Jobs, restart recovery
+and completion notices. The fork adds an optional admission queue before
+native execution, not a separate Job ledger. See
+[Background Orchestration](background-orchestration.md#lifecycle-modes).
 
-| Older setting                                                             | Current behavior                                                                                                                                                                                              |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backgroundJobs.mode: "managed"`                                          | Existing loader applies `native` with a warning; choose `off` if no Slim task controls are wanted                                                                                                             |
-| `backgroundJobs.enabled: false` without `mode`                            | Existing loader preserves the opt-out as `off`, with a warning                                                                                                                                                |
-| Positive `backgroundJobs.concurrency` limits                              | Startup refused: Slim cannot enforce them on the native host                                                                                                                                                  |
-| Positive `backgroundJobs.wallClockTimeoutMs`                              | Startup refused for the same reason                                                                                                                                                                           |
-| Old board/reuse/wake/deadline settings                                    | Removed; no equivalent plugin mechanism is created                                                                                                                                                            |
-| Root `webfetch` block                                                     | Removed; use `disabled_tools: ["webfetch"]` to retain native fetch only                                                                                                                                       |
-| Disabled `auto-update-checker` hook                                       | Removed; use `autoUpdate: false`                                                                                                                                                                              |
-| `fallback.continuationPolicy`, `fallback.initialRetryDelayMs`             | Startup refused: neither controls native V2 fallback; remove the keys, even with task mode/hook off                                                                                                           |
-| `routingBlock`                                                            | Remove the key. Native `subagent` lists the permitted agents and their descriptions; Slim no longer renders a separate `<Agents>` block                                                                       |
-| Root `disabled_skills`                                                    | Removed; dropped with a warning; use an OpenCode `skill.use` policy to deny Skills globally                                                                                                                   |
-| Root `disabled_mcps`                                                      | Removed; dropped with a warning; use an OpenCode `mcp.use` policy to deny MCP servers globally                                                                                                                |
-| Per-agent `skills`, `skills_add`, `skills_remove`, `skills_include_local`, `mcps` | Supported as registration defaults (and explicit owner grants for Marketplace agents); native `agents.<id>.permissions` rules still run after registration with last-match-wins semantics |
-| Per-agent `permission` in Slim `agents` or presets                        | Startup refused: replace with native `agents.<id>.permissions` rules in `opencode.json[c]`, then remove the key                                  |
-| Slim `agents.<name>.subagents` and preset equivalents                     | Replace required restrictions with [native subagent permissions](configuration.md#native-delegation-permissions), then remove the key. Loading fails rather than dropping the layer and loosening permissions |
-
-Explicit host limits are checked before merging, even if a closer layer selects
-`off`. Errors name the source file and setting. For example:
-
-```text
-<config path>: Unsupported backgroundJobs.concurrency.providerConcurrency.openai = 2 on OpenCode v2: Slim no longer enforces this limit. Remove the key or set it to 0, then run /reload.
-```
+| Older setting | Behavior in this fork |
+|---|---|
+| `backgroundJobs.mode: "managed"` | Native execution with the Slim admission queue enabled by default, as when mode is omitted |
+| `backgroundJobs.enabled: false` without `mode` | Loader preserves the opt-out as `off`, with a warning |
+| Positive `backgroundJobs.concurrency` limits | Apply to admission when the Slim queue is enabled |
+| Positive `backgroundJobs.wallClockTimeoutMs` | Rejected with the source path, even if a closer layer selects `off` |
+| Old board/reuse/wake/deadline settings | Removed; no equivalent plugin mechanism is created |
+| Root `webfetch` block | Removed; use `disabled_tools: ["webfetch"]` to retain native fetch only |
+| Disabled `auto-update-checker` hook | Removed; use `autoUpdate: false` |
+| `fallback.continuationPolicy`, `fallback.initialRetryDelayMs` | Rejected even with the fallback hook or task controls off |
+| `routingBlock` | Optional static Orchestrator inventory; the native tool always supplies the permission-filtered roster |
+| `disabled_skills` / `disabled_mcps` | Fork-side disables, not replacements for native `skill.use` / `mcp.use` policies |
+| Per-agent `skills*`, `mcps` and `permission` | Registration policy; see [permission precedence](configuration.md#agent-permissions) and Marketplace owner grants |
+| Slim `agents.<name>.subagents` and preset equivalents | Exact delegate scope for a primary; use [native permissions](configuration.md#native-delegation-permissions) for wildcard scopes |
 
 When activation is refused, use `/plugins` → view error or `doctor`, correct the
 named file and `/reload`. Disabled features and invalid limits are different:

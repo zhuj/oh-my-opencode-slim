@@ -198,7 +198,7 @@ This allows consumers to import directly from `src/config` rather than individua
 - `temperature`: Sampling temperature (0-2)
 - `variant`: Model variant identifier
 - `skills`, `skills_add`, `skills_remove`, `skills_include_local`, `mcps`: Per-agent registration-time Skill and MCP selectors (`"*"` / `"!name"` / `"!*"`, plus project-local `.opencode/skills` / `.agents/skills` opt-in); for Marketplace agents, explicit owner grants beyond the manifest default without expanding core tools
-- Per-agent `permission` removed: native `agents.<id>.permissions` rules in `opencode.json[c]` own raw tool permissions (`skill` actions select Skill IDs, `<mcp>_*` actions select MCP namespaces); the old key refuses startup. Native `skill.use`/`mcp.use` policies remain global controls
+- Slim supports its registration-time `permission` map; native OpenCode rules still govern authorization. See [Agent Permissions](../../docs/configuration.md#agent-permissions).
 - `prompt`: Custom agent prompt override
 - `orchestratorPrompt`: Custom orchestrator prompt override
 - `options`: Provider-specific model options
@@ -223,7 +223,7 @@ This allows consumers to import directly from `src/config` rather than individua
 
 ## Backward Compatibility
 
-- Removed keys (`REMOVED_CONFIG_KEYS` in `removed-keys.ts`: top-level `tmux`, `council.master*`, council preset `master` / `councillors`, `backgroundJobs.continueOnIdle`, `disabled_skills`, `disabled_mcps`, `agents.*.primary`, `fallback.timeoutMs|retry_on_empty|runtimeOverride`, `multiplexer.zellij_pane_mode`, root `webfetch`): stripped from each raw layer before validation with a `removed-key` warning. The removed per-agent `permission` field instead refuses startup. Native `skill.use`/`mcp.use` policies replace global `disabled_skills`/`disabled_mcps`; per-agent `skills*` and `mcps` selectors, `autoinvoke_skills`, `disabled_tools`, and Marketplace manifest ceilings (with explicit owner Skill/MCP opt-in) are retained.
+- `stripRemovedConfigKeys` drops retired keys from raw layers with a warning. The fork keeps `disabled_skills`, `disabled_mcps`, `skills*`, `mcps`, and `permission`; native policies and Marketplace ceilings still apply. See [Upgrading](../../docs/installation.md#upgrading).
 - Invalid `multiplexer` values disable pane management (`type: "none"`) with one diagnostic
 
 ## Error Handling
