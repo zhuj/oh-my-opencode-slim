@@ -4,8 +4,10 @@ Slim requires **OpenCode 2.6.0+**. `src/plugin.ts` exports `{ id, setup }`
 and loads `setup.ts`, which adapts the shared factory's V1-shaped hooks into
 OpenCode 2 registrations. This is an internal calling convention, not a V1
 runtime entry point. `types.ts` mirrors the consumed Promise hook surface;
-`mirror-conformance.ts` checks it against `@opencode/plugin` 2.6.0 at typecheck.
-That pin is not integration coverage for every provider or unreleased host.
+`mirror-conformance.ts` checks it against the installed `@opencode/plugin`
+and `@opencode/client` 2.6.7 declarations at typecheck. This SDK pin is not the
+2.6.0 runtime floor or live certification. The exact 2.6.0 local host clone
+was absent during the port checks.
 
 [Installation](../../docs/installation.md) covers package loading and upgrades;
 [Background Orchestration](../../docs/background-orchestration.md) and
@@ -99,7 +101,13 @@ shares native command-marker submission between command and Interview paths.
 - `retry` steers native decisions when foreground fallback is available,
   including content-filter refusals. Terminal refusal recovery correlates the
   failed step; no-route recovery correlates the execution with its anchor.
-  Both reuse the session, and child completion stays native.
+  Matching request-local `CONTINUE` application confirms recovery even if the
+  synthetic receipt does not return. Admission still needs the matching native
+  terminal to settle. If neither application nor receipt is confirmed by the
+  deadline, Slim logs and ends local attribution without interrupting the host
+  or concluding success. An unresolved tracked wake keeps its reservation
+  until proof or lifecycle invalidation. Child completion stays native. See
+  [continuation evidence](../../docs/my-v2-v3.0.11-port.md#native-continuation-fix).
 
 ## Delegation and events
 

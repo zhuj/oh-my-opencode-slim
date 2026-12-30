@@ -8,7 +8,7 @@
 | Fork input (S) | `d03fc6b484c9995a09f68c8f064a8b612be61d45`, `refs/heads/my-v2/v3.0.10-fixes`; identical recovery tip at `refs/port-inputs/20261229-d03fc6b4-554b8af1/source` |
 | Pinned target (T) | `e630bf1b89e033e7662d73b50f36868feb71df71`, peeled from `refs/port-inputs/20261229-d03fc6b4-554b8af1/upstream/tags/v3.0.11^{commit}` (annotated object `784b8cae8f186716736b6805ca9bb04c36c1011f`) |
 | Release | Official stable [v3.0.11](https://github.com/alvinunreal/oh-my-opencode-slim/releases/tag/v3.0.11), GitHub release ID `498705919`, repository `alvinunreal/oh-my-opencode-slim`. The Companion has a separate release stream. |
-| Destination | `my-v2/v3.0.11-fixes`, worktree `.local/.slim/worktrees/v3.0.11-fixes`, directly above T. Runtime evidence below identifies the 22 implementation commits through H = `d6e506fa14cd0fabd2f6e986f14c1d4089d9a93e`. |
+| Destination | `my-v2/v3.0.11-fixes`, worktree `.local/.slim/worktrees/v3.0.11-fixes`, based directly on T. Evidence is labeled by the checkout on which it was obtained. |
 
 `git merge-base --all S T` returned B. `git rev-list --left-right --count
 S...T` returned 27 source-only and 15 target-only commits. All are on their
@@ -31,12 +31,16 @@ uses behavior at the pinned target. Source and recovery were not rewritten;
 work was scoped to the destination. No release or installed configuration was
 changed and nothing was published.
 
-We reconstructed the overlapping policy and native lifecycle on T and carried
-isolated changes by topic. We did not replay the old integration or merge the
-fork into T. T owns the v3.0.11 package identity, generated build stamp,
-release guard, localization and public Plugin 2 entries. The 22 accepted
-implementation commits form one linear series. C10 is the documentation commit
-introducing this record, not a later bookkeeping commit.
+We reconstructed the overlapping policy and native lifecycle on T without
+merging or replaying the old integration. T owns the v3.0.11 package identity,
+build stamp, release guard, localizations and public Plugin 2 entries.
+
+| Evidence checkpoint | Revision |
+| --- | --- |
+| C9, end of the initial 22-commit implementation series | `d6e506fa14cd0fabd2f6e986f14c1d4089d9a93e` |
+| C10, initial port record and first settled validation | `088b8e9c9b70784bb2de5514c2bc6a8d592e54c6` |
+| Compatibility test repairs and affected core rerun | `03e5c388c099f7496b45c302ce93755a8714bbb3` |
+| Native continuation receipt fix and focused verification | `97f06e3dcb33f6a48ca719ff0dfae73ef9c8284c` |
 
 ## Target changes retained
 
@@ -50,11 +54,11 @@ introducing this record, not a later bookkeeping commit.
 - **#2074** (`df86948cbc10cc62cc98e5d897286961033b4097`): Keep native
   refusal/no-route correlation, request-local `CONTINUE`, hidden continuation
   wakes and prompt/profile capture. A reservation is tied to the exact observed
-  failed execution, not shared error text. The mocked regression at `fd3ec71d`
-  shows a matching continuation landing before the synthetic response while the
-  reservation remains running until the resumed execution settles. The native
-  wake endpoint is not a guarded admission notice: production holds the original
-  blocked call rather than returning an activation token or waking a stopped parent.
+  failed execution, not shared error text. [Continuation evidence](#native-continuation-fix)
+  distinguishes application, wake receipts and the matching native terminal.
+  The native wake endpoint is not a guarded admission notice: a blocked dispatch
+  holds the original call rather than returning an activation token or waking a
+  stopped parent.
 - **#2093** (`72ecedffa6481effada7c07c232965143e78ac75`): Keep the whole-line
   closing delimiter in `src/utils/frontmatter.ts` and status update handling in
   `src/interview/document.ts` alongside document caching and the new spec root.
@@ -93,18 +97,18 @@ final settled gates. "None" means no separate replay for that requirement.
 | R10. Reuse Marketplace integrity reads only within a lease | `67c9b3eb`: `S:src/marketplace/store.ts#withLease` and `store-cost.test.ts` | T store equals B; lazy setup does not reuse verification within a lease. Preserve restore invalidation. | PORT | `9f820c00` | Marketplace suite: 282 passed, including store/lease/corruption cases |
 | R11. Validate literal Skill IDs and preserve customized legacy copies | `4748058c`, `67c9b3eb`, `b950b177`, `e3fa363d`: policy ingress, manifests, bundled IDs and backup | T selectors lack the shared policy ingress validator and disabled-copy backup. Keep native autoinvoke and ensure Skill directives do not masquerade as IDs or MCP names. | ADAPT | `44248337`, `9f820c00`, `75ab8274`, `a6c74306`, `fd3ec71d` | Custom-skill, ingress, Marketplace preflight and mocked setup fixtures |
 | R12. Canonical executable model refs, discovery and live inheritance | `02a8780f`, `b950b177`, `e3fa363d`: model schema, sentinel, catalog shim and `resolve_model` | T exposes a native model domain but does not have the fork resolver or full selectable-ID/variant normalization. Keep native selection and distinguish an empty catalog from an unavailable one. | ADAPT | `78275c4f`, `a6c74306`, `174e8e4c`, `fd3ec71d` | Resolver, live/draft model, profile and fallback groups |
-| R13. Scoped fallback and exact retry-outcome admission attribution | `02a8780f`, `94351d60`, `9648d181`: `S:src/hooks/foreground-fallback/index.ts#pendingExecutionOutcome` and setup | T #2074 recovers refusals/no-route and correlates host inputs, but cannot associate outcomes with a local reservation. Keep native wakes and correlate exact events, including the landed-before-receipt case. | ADAPT | `fd3ec71d` | Target refusal/no-route fixtures and mocked exact recovery RED/GREEN; mutation blocked before scoring |
+| R13. Scoped fallback and exact retry-outcome admission attribution | `02a8780f`, `94351d60`, `9648d181`: `S:src/hooks/foreground-fallback/index.ts#pendingExecutionOutcome` and setup | T #2074 correlates host inputs but has no local reservation to settle. Match the raw failure and pending request; confirmed application does not require a synthetic receipt and does not itself settle admission. | ADAPT | `fd3ec71d`, `97f06e3d` | [Missing-receipt RED/GREEN and attribution tests](#native-continuation-fix); mutation unscored |
 | R14. Project prefixes and file-triggered rule injection | `f782d5ed`, `e3fa363d`, `7805d6c6`: project-root resolver, rule hook, cache helpers and tool path shim | T lacks prefix-based rules and verified-result injection. #2074's new cache helper serves a different request-local purpose; keep both without rewriting output prefixes. | ADAPT | `94456194`, `a6c74306`, `fd3ec71d` | Project path, cache prefix, tool-result proof, budget and compaction/deletion fixtures |
 | R15. Core registration selectors and explicit Marketplace owner grants | `b950b177`: `S:src/agents/registry.ts`, config/skills | `T:src/config/schema.ts`, `src/config/utils.ts`, `src/agents/registry.ts` and #2094 owner tests implement the five selectors, default manifest cap and explicit owner Skill/MCP additions without core-tool expansion. Fork residuals are R16 and R19. | UPSTREAM | None for core | Target owner/manifest, alias and MCP wildcard/exclusion fixtures preserved in the port's registry tests |
 | R16. Fork-specific ordered policy, global disables and managed-child vetoes | `b950b177`, `e3fa363d`: ordered projections, registry child constraints and native guards | T #2094 retains selector defaults but omits global disables and ordinary vetoes. C7/C8 retain source constraints using native registration, a deny-only permission hook and whole-action check, not ordinary session writes. Package ceilings still restore owned baselines. | ADAPT | `a6c74306`, `fd3ec71d` | Registry, native policy and setup fixtures for order, consent, inherited rules, namespace/path checks and Marketplace restore |
 | R17. Exact legacy Explorer/Librarian MCP repair | `b950b177`: `S:src/config/legacy-preset-defaults.ts#repairLegacyExplorerMcps` and registry fixture | T's same function, loader, doctor and preset editor recognize the exact old pair (empty Explorer MCPs and Librarian's research names), including wrapped presets; warn and repair only in memory. Do not rewrite files or generalize empty selectors. | UPSTREAM | None | Target migration and editor fixtures; inspect call order and exact old shape |
-| R18. Scoped agents, prompt templates and Council fidelity | `b950b177`, `e3fa363d`: prompt layers/sections, `routingBlock`, scopes and Council injection | T owns native agent modes, completion guidance (#2078) and read-only Council; lacks fork scope/templates and shared static layer. Legacy authored `primary` does not create a new primary. | ADAPT | `a6c74306`, `fd3ec71d` | Scoped registry, Council, mock setup and cache snapshots; see [Companion relay regression](#post-c10-test-repairs). No new live prompt-byte measurement claimed. |
+| R18. Scoped agents, prompt templates and Council fidelity | `b950b177`, `e3fa363d`: prompt layers/sections, `routingBlock`, scopes and Council injection | T owns native agent modes, completion guidance (#2078) and read-only Council; lacks fork scope/templates and the shared static layer. Legacy authored `primary` does not create a new primary. | ADAPT | `a6c74306`, `fd3ec71d` | Scoped registry, Council, mock setup and cache snapshots; [relay regression](#post-c10-test-repairs) and [static prompt-byte evidence](#r18-registered-prompt-bytes) |
 | R19. Supplemental Skill discovery without automatic grant | `b950b177`, `29125627`, `e3fa363d`: project loader and native collisions | T discovers native project-local names for selector opt-in, not supplemental roots. Native identities win; register only verified fallback definitions and keep discovery separate from grants (R32). | ADAPT | `d6717094`, `a6c74306`, `fd3ec71d` | Project loader, changed/failed host inventory, non-grant and optional path fixtures |
 | R20. Generated Skill commands with isolated modes and ownership | `0c586fde`, `bad606fd`, `e3fa363d`: mode/template/controller and refresh fixtures | T has native command support but no generated `full` / `reference` / `none` modes, explicit-name collision arbitration or refresh lifecycle. | ADAPT | `ccaed1d1`, `a6c74306`, `fd3ec71d` | Command conformance, setup, refresh and race fixtures; see [native prompt guard regression](#post-c10-test-repairs). |
 | R21. Invocation-time date and opaque session-ID tools | `e691f436`, `e3fa363d`: `current_datetime`, `get_session_id` and native registration | T lacks both tools. Preserve disable behavior and health accounting. | PORT | `9743b979`, `67f8b348`, `fd3ec71d` | Tool/unit, mock registration, health and feature gates |
 | R22. Parent-scoped admission/dependencies, queue and retained controls | `5b8b3107`, `e656d408`, `9648d181`: scheduler, mirrors, graph and task tools | T native Jobs and status do not enforce queue caps or dependencies. T rejects old positive limits; the fork admits supported queue caps without reclaiming execution ownership. | ADAPT | `e1414abc`, `30d44fba`, `a6c74306`, `fd3ec71d` | Scheduler/queue tests: mode matrix, ownership, wait, bounds, nested/resume capacity and dispatch revalidation |
-| R23. Native admission state and recovery | `5b8b3107`, `e656d408`, `9648d181`: `S:src/v2/native-admission*.ts` and prompt/receipt bridge | T #2074 reworks prompt/profile capture, not managed reservations, occupancy or exact scope moves. Source activation helpers remain behind guarded seams; no production guarded wake/activation token is claimed. | ADAPT | `e1414abc`, `fd3ec71d` | Native-admission/Effect mocks: census, Stop, parked prompts, exact inbox/terminal, move proof and queue recovery |
-| R24. Lifecycle wiring, startup diagnostics, optional imports and loop behavior | `e3fa363d`, `9648d181`: setup/event bridges, inventory checks, task-loop resets and health | T has native lifecycle, not the queue/skill event union or local diagnostics. Keep #2074 fallback-only model-selection coverage even when the queue is inactive. Later master loop-guard fix is not input. | ADAPT | `fd3ec71d` | Mock setup/health, event filter, cold loading and loop fixtures; final optional-loading gate pending |
+| R23. Native admission state and recovery | `5b8b3107`, `e656d408`, `9648d181`: `S:src/v2/native-admission*.ts` and prompt/receipt bridge | T #2074 reworks prompt/profile capture, not reservations, occupancy or scope moves. An unresolved tracked wake stays charged until proof or lifecycle invalidation; after application, dependents still require the exact successful native terminal. No production guarded activation token. | ADAPT | `e1414abc`, `fd3ec71d`, `97f06e3d` | Native-admission mocks: census, Stop, parked prompts and moves; [exact terminal releases capacity and dependents](#native-continuation-fix) |
+| R24. Lifecycle wiring, startup diagnostics, optional imports and loop behavior | `e3fa363d`, `9648d181`: setup/event bridges, inventory checks, task-loop resets and health | T has native lifecycle, not the queue/skill event union or local diagnostics. Keep #2074 fallback-only model-selection coverage without a queue. Later master loop-guard fix is not input. | ADAPT | `fd3ec71d` | Mock setup/health, event filters and loop fixtures; optional-loading probe passed at C10 and was reused at the test-only successor |
 | R25. Scoped TUI queue, viewer attachment and single-run disclosure | `c9054e35`, `5b8b3107`, `e3fa363d`: TUI/queue mirror, frames, viewer wiring | T #2082 keeps block-only Rex and client lifecycle. T does not have scoped queue/disclosure or the fork's viewer routing. Keep target Rex code, pass only verified local or remote route data. | ADAPT | `30d44fba`, `983077ec`, `d6e506fa` | TUI, mirror and mock adapters; `src/v2/tui.test.ts:2144` checks route/directory loss and paused label |
 | R26. Report partial installer writes and safe retry | `a75b52b4`: `InstallerConfigResult`, `runInstall`, stage-specific tests | T's installer equals B, losing distinction between completed registration, duplicate cleanup and Slim publication failure. | PORT | `d15e04e1` | Install/config-io tests cover safe no-reset rerun and failure stages |
 | R27. Refresh native SDK, render peers, mutation runner and package contract | `7805d6c6`: manifests, locks, compatibility tests, AST-grep fallback and real mutation tsconfig | T pins native 2.6.0 and SDK 1.18.32, not fork native 2.6.7 / SDK 1.19.6 and render/tooling pins. Keep #2075 behavior and T packaging safeguards. | ADAPT | `ad6b5f66` (pins/contracts); `174e8e4c` (native model adapter) | Dependency contract, frozen install, typecheck and pack; Stryker instrumented 37 mutants but no score |
@@ -208,38 +212,115 @@ These are worker checkpoint results, not reruns at C10:
   (984 passes including tripwire). Typecheck, Knip, changed-file Biome and diff
   checks passed. No live multiplexer was used.
 
-No live OpenCode, provider/cache, browser or multiplexer verification was
-performed. OpenCode 2.6.0 remains the compatibility floor. Worker tests used
-installed 2.6.7 native declarations and a mocked floor, not the exact 2.6.0
-host clone or a live host.
+OpenCode 2.6.0 is the runtime floor. Type conformance uses installed native
+`@opencode/plugin` and `@opencode/client` 2.6.7 declarations. The mock floor
+check is not live certification; the exact 2.6.0 host clone was absent. No
+live OpenCode, provider/cache, browser or multiplexer checks ran. No release
+was published.
+
+### C10 validation
+
+At `088b8e9c9b70784bb2de5514c2bc6a8d592e54c6`, the 318-file host-free test
+run exited 1: 7,100 passed, 2 failed, 1 Windows-only skip on Linux (native
+Windows drive-relative search), 6 snapshots. The two affected files gave
+159 pass / 2 fail versus 161 pass / 0 fail on pristine pinned T, with its
+own frozen dependencies under the same Bun executable. The failures were a
+stale boolean `routingBlock` rejection fixture and a missing guard exception
+for the typed native Skill-command prompt adapter, not proven runtime
+misrouting.
+
+`check:ci`, typecheck, Knip, ordinary build, frozen dependency dry run,
+generated schema/build-info byte checks, fake-client optional loading, fresh
+installed release verification and the inspected pack passed at C10. The
+pack included `dist/tui2.js` and excluded the local `dist/tui.js` symlink.
+See `.tmp/final-validation-088b8e9/REPORT.md` and its
+`H-focused-failures/test.log` and `T-focused-failures/test.log`.
 
 ### Post-C10 test repairs
 
-The full host-free test gate at C10 (`088b8e9c9b70784bb2de5514c2bc6a8d592e54c6`)
-exited 1: 7,100 passed, 2 failed, 1 platform skip, 6 snapshots across all
-318 selected test files. The same two files gave 159 pass / 2 fail at C10
-and 161 pass / 0 fail at pinned T (`e630bf1b89e033e7662d73b50f36868feb71df71`).
-See the local evidence at `.tmp/final-validation-088b8e9/REPORT.md` and
-`{H,T}-focused-failures/test.log` in that directory.
+`03e5c388c099f7496b45c302ce93755a8714bbb3` changed two test files and this
+record, not production inputs. The [Companion relay case](../src/companion/manager.test.ts#L3102)
+checks that a boolean survives a preset switch and a string is rejected with
+unchanged bytes. The [prompt guard cases](../src/utils/prompt-agent.test.ts#L1135)
+allow the proved bound native call, not lookalikes or agent-less v1 calls.
 
-The commit `test: verify fork Companion and native prompt contracts` changes
-two tests, not production behavior:
+The same 90-file core bucket reran: 1,498 pass, 0 fail, 2 snapshots, exit 0,
+including 117 Companion and 51 prompt-agent cases. `check:ci`, typecheck and
+Knip reran and exited 0; the changed tests ran under Bun but are outside the
+project `tsc` input set. The other 26 buckets (228 files, 5,611 passes, 4
+snapshots and the Windows-only skip) were reused: production and shared
+harness inputs were byte-identical, and broad scans touching these files
+were in the rerun core bucket. Combined: **7,109 pass, 0 fail, 1 skip, 6
+snapshots across 318 files**. Build, schema/build-info, frozen lock,
+optional-loading, release and package checks were reused, not re-executed:
+entry graphs, generated/declared inputs and the archive were unchanged, and
+none of the three edits is packed. Evidence:
+`.tmp/final-validation-03e5c388/REPORT.md`, `core/test.log`, `aggregate.tsv` and
+`reuse-inputs.log` in that directory.
 
-- [Companion relay (R18)](../src/companion/manager.test.ts#L3102): T rejected
-  `routingBlock`; the fork accepts booleans. The relay test now verifies a
-  boolean survives a preset switch and a string is rejected without changing
-  the file's bytes. The repair worker reported 117 focused passes, 0 failures.
-- [Native prompt guard (R20)](../src/utils/prompt-agent.test.ts#L1135): the guard
-  recognizes only the bound native call in the generated Skill command. Wrong
-  session IDs or receivers, shadowed names, same-file lookalikes and agent-less
-  v1 bodies are still rejected. The worker reported 166 focused passes, 0
-  failures, and typecheck exit 0. Both repair workers reported Biome and diff
-  checks exiting 0.
+### Native continuation fix
 
-**Pending:** affected settled gate reruns and fresh independent review. The
-C10 pack gate passed: the local `dist/tui.js` symlink was excluded from the
-package. Mutation remains blocked with no score. C10's Stryker sandbox copy
-hit `ENOTSUP` on a validation install-cache link; the separate runner preflight
-rejected a writable `0775` scratch ancestor with `UnsafeTempDirError`. Both
-were environment failures before mutant tests, not product test results. R32
-remains a separate, previously accepted host limitation.
+`97f06e3dcb33f6a48ca719ff0dfae73ef9c8284c` changed the foreground fallback
+implementation and two test files. The [application seam](../src/hooks/foreground-fallback/index.ts#L1047)
+confirms recovery when the exact matching request appends `CONTINUE`, even
+if the synthetic receipt is still missing. That is not admission completion:
+[the integrated case](../src/v2/setup.e2e.test.ts#L3989) verifies stale and
+unrelated terminals do not release capacity or start dependents. The exact
+resumed success releases the slot and admits the dependent; the repeated
+refusal case verifies failure does not launch dependent work.
+
+[Receipt handling](../src/hooks/foreground-fallback/index.ts#L1163) bounds and
+logs an unconfirmed receipt wait and ends local attribution without sending
+a host interrupt. Without proof, a tracked operation stays charged until
+matching proof or lifecycle invalidation. Neither timeout nor application
+alone proves native success or completion. The host owns the execution and
+terminal result.
+
+The fix worker reported RED (0 pass, 1 fail) with the new integrated test
+against the old runtime, then GREEN (1 pass, 0 fail) before and after the
+fix commit using
+`TMPDIR="$PWD/.tmp" CI=1 bun test src/v2/setup.e2e.test.ts -t 'applied CONTINUE settles without a synthetic receipt'`.
+Focused setup: 93 pass, 0 fail, 141 filtered. Native fallback/setup/cache:
+617 pass, 0 fail, 4 snapshots. Changed-file Biome, typecheck and Knip exited
+0. These checks describe the fix revision only. The earlier aggregate and
+package evidence do not certify this changed production build; affected
+settled gate and independent review results are revision-specific and kept
+separately.
+
+### R18 registered prompt bytes
+
+The sanitized Bun 1.5.0 render at `03e5c388` versus pinned T used the same
+installer-generated preset inputs, an empty host snapshot and no project,
+user or Marketplace overrides. It built the agent registry, applied native
+draft adapters and counted UTF-8 bytes in the registered `system` strings.
+The [shared layer](../src/agents/prompt-layers.ts), [registration site](../src/agents/index.ts#L1613)
+and [native assignment](../src/v2/adapters.ts#L286) bound the measurement.
+Reproduce using the literal host-free command, pinned input digests and
+output in `.tmp/r18-prompt-size-evidence.md` (sections “Revisions and inputs,”
+“Literal successful shell invocation” and “Retained combined output”). The
+retained comparison exited 0. The path-limited Git comparison over the
+recipe's renderer inputs is unchanged from `03e5c388` through `97f06e3d`.
+
+| Installer-generated preset | T system bytes | Fork system bytes | Optional Orchestrator roster only |
+| --- | ---: | ---: | ---: |
+| OpenCode Go (6 agents, including Observer) | 9,134 | 11,624 | +95 |
+| OpenAI (5 agents) | 8,346 | 10,421 | +83 |
+
+Each registration adds 415 bytes (413 plus two LF bytes). Removing exactly
+that prefix matches T's hashes for all 11 system strings; repeated complete
+renders within each revision were identical. The optional roster is off by
+default and measured separately. Go is a budget candidate, not a universal
+billing order. The common layer gives every measured agent scope, evidence
+and reporting/completion guidance without repeating it in each role prompt.
+This measures registered bytes, not compliance, permission enforcement,
+provider tokens or charges, full request sizes, or live cache behavior.
+
+### Mutation and retained deferral
+
+Mutation remains blocked and unscored. At C10 Stryker instrumented 37 mutants,
+then sandbox copy hit `ENOTSUP` on a validation install-cache link before
+mutant tests; separately the installed runner preflight rejected a writable
+`0775` worktree ancestor with `UnsafeTempDirError`. Neither safeguard was
+bypassed. See `mutation.log` and `mutation-guard-preflight.log` in the C10
+evidence directory. R32 remains the separate, previously accepted deferral
+of automatic grants for supplemental-only Skill IDs.
