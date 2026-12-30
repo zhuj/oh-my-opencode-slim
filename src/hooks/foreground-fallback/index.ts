@@ -141,11 +141,16 @@ type PrimaryAttempt = {
   attempt?: number;
   retryOffered?: true;
 };
+type ContinueDecision = 'retry' | 'leave';
 type PendingContinue = {
   primary: PrimaryAttempt;
   attempt: number;
   previous?: string;
-  terminal?: string;
+  terminal?: {
+    messageID: string;
+    epoch: TurnEpoch;
+    decision: PromiseWithResolvers<ContinueDecision>;
+  };
   applied?: true;
 };
 const CONTINUE_KEY = 'content-filter-continue/v1/';
@@ -1019,6 +1024,7 @@ export class ForegroundFallbackManager {
     const live = () =>
       this.isCurrentTurn(sessionID, primary.epoch) &&
       this.primaryAttempts.get(sessionID) === primary &&
+      (!pending.terminal || this.pendingContinues.get(sessionID) === pending) &&
       this.canContinue(sessionID, primary);
     return serializeContinue(sessionID, async () => {
       if (!live()) return;
@@ -1040,6 +1046,7 @@ export class ForegroundFallbackManager {
       if (live()) {
         appendRetryContinuation(messages);
         pending.applied = true;
+        pending.terminal?.decision.resolve('retry');
         return true;
       }
       if (previous) await native.storage.set(key, previous);
@@ -1061,7 +1068,7 @@ export class ForegroundFallbackManager {
     };
     this.primaryAttempts.set(sessionID, primary);
     const pending = this.pendingContinues.get(sessionID);
-    this.pendingContinues.delete(sessionID);
+    if (!pending?.terminal) this.pendingContinues.delete(sessionID);
     const current = () =>
       this.primaryAttempts.get(sessionID) === primary &&
       this.isExecutingTurn(sessionID, primary.epoch);
@@ -1075,7 +1082,7 @@ export class ForegroundFallbackManager {
       )
         primary.selection = selection;
       if (previous?.epoch.turn !== primary.epoch.turn) return;
-      let messageID = pending?.terminal;
+      let messageID = pending?.terminal?.messageID;
       if (messageID) {
         if (wake !== messageID) return;
       } else {
@@ -1121,6 +1128,9 @@ export class ForegroundFallbackManager {
         '[foreground-fallback] could not confirm content-filter retry',
         stringifyError(error),
       );
+    } finally {
+      if (pending?.terminal && pending.primary === previous)
+        this.invalidatePendingContinue(sessionID, pending);
     }
   }
 
@@ -1141,6 +1151,92 @@ export class ForegroundFallbackManager {
       return primary;
   }
 
+  private invalidatePendingContinue(
+    sessionID: string,
+    pending = this.pendingContinues.get(sessionID),
+  ): void {
+    if (!pending || this.pendingContinues.get(sessionID) !== pending) return;
+    this.pendingContinues.delete(sessionID);
+    pending.terminal?.decision.resolve('leave');
+  }
+
+  private async wakeTerminalContinue(
+    sessionID: string,
+    session: V2Context['session'],
+    pending: PendingContinue,
+    tracked: boolean,
+  ): Promise<ContinueDecision> {
+    const terminal = pending.terminal;
+    if (!terminal) return 'leave';
+    const attribution = new AbortController();
+    const { signal } = attribution;
+    // The host may already have committed the wake. Stop waiting and tracking
+    // its receipt locally, without interrupting any host-owned execution.
+    const receipt = admitInternalSynthetic(
+      {
+        synthetic: async (input) => {
+          const reply = await session.synthetic(input);
+          signal.throwIfAborted();
+          const metadata = nestedField(
+            nestedField(reply, 'payload'),
+            'metadata',
+          );
+          if (nestedField(metadata, CONTINUE_WAKE) !== terminal.messageID)
+            throw new Error(
+              'Content-filter wake receipt does not match its request',
+            );
+          return reply;
+        },
+      },
+      {
+        sessionID,
+        text: '',
+        metadata: { [CONTINUE_WAKE]: terminal.messageID },
+        delivery: 'steer',
+        resume: true,
+      },
+      () => {
+        throw new Error('Invalid content-filter continuation admission');
+      },
+      signal,
+    ).then(() => 'receipt' as const);
+    try {
+      const outcome = await withTimeout(
+        Promise.race([receipt, terminal.decision.promise]),
+        HOST_CALL_TIMEOUT_MS,
+        'content-filter wake receipt timed out',
+        this.timerSeam,
+      );
+      if (pending.applied) return 'retry';
+      if (outcome !== 'receipt') return outcome;
+      if (
+        this.pendingContinues.get(sessionID) === pending &&
+        this.isCurrentTurn(sessionID, terminal.epoch) &&
+        !pending.primary.selectionChanged
+      )
+        return 'retry';
+      this.invalidatePendingContinue(sessionID, pending);
+      return 'leave';
+    } catch (error) {
+      if (pending.applied) return 'retry';
+      if (this.pendingContinues.get(sessionID) !== pending)
+        return terminal.decision.promise;
+      const refused =
+        nestedField(error, '_tag') === 'Session.SyntheticConflictError';
+      if (refused) this.invalidatePendingContinue(sessionID, pending);
+      log('[foreground-fallback] could not confirm content-filter wake', {
+        sessionID,
+        error: stringifyError(error),
+        retainingAdmission: tracked && !refused,
+      });
+      // A missing receipt cannot settle a tracked failure. Only this pending
+      // request's application or invalidation can settle the recovery decision.
+      return tracked && !refused ? terminal.decision.promise : 'leave';
+    } finally {
+      attribution.abort();
+    }
+  }
+
   private async preparePrimaryFailure(
     sessionID: string,
     epoch: TurnEpoch,
@@ -1148,7 +1244,8 @@ export class ForegroundFallbackManager {
     failure: Failure,
     attempt: number | undefined,
     terminal?: string,
-  ): Promise<'retry' | 'leave' | undefined> {
+    tracked = false,
+  ): Promise<ContinueDecision | undefined> {
     const native = this.nativeContinue;
     if (!native) return;
     const filtered = failure.type === 'provider.content-filter';
@@ -1156,7 +1253,6 @@ export class ForegroundFallbackManager {
       this.isCurrentTurn(sessionID, epoch) &&
       !primary.selectionChanged &&
       this.primaryAttempts.get(sessionID) === primary;
-    let pending: PendingContinue | undefined;
     try {
       const [previous, history] = await Promise.all([
         filtered ? this.continueBalance(sessionID) : undefined,
@@ -1206,51 +1302,28 @@ export class ForegroundFallbackManager {
         !this.canContinue(sessionID, primary)
       )
         return 'leave';
-      pending = {
+      const pending: PendingContinue = {
         primary,
         attempt,
-        terminal,
+        terminal: terminal
+          ? {
+              messageID: terminal,
+              epoch,
+              decision: Promise.withResolvers<ContinueDecision>(),
+            }
+          : undefined,
         previous:
           typeof assistant?.id === 'string' &&
           nestedField(assistant.retry, 'attempt') === attempt
             ? assistant.id
             : undefined,
       };
+      this.invalidatePendingContinue(sessionID);
       this.pendingContinues.set(sessionID, pending);
-      if (terminal) {
-        // Wake the host without committing any text before it resolves the route.
-        await admitInternalSynthetic(
-          native.session,
-          {
-            sessionID,
-            text: '',
-            metadata: { [CONTINUE_WAKE]: terminal },
-            delivery: 'steer',
-            resume: true,
-          },
-          () => {
-            throw new Error('Invalid content-filter continuation admission');
-          },
-        );
-        // The matching request may have consumed the wake before the RPC
-        // returns. Its applied continuation is stronger than this old epoch.
-        if (pending.applied) return 'retry';
-        if (!live()) {
-          if (this.pendingContinues.get(sessionID) === pending)
-            this.pendingContinues.delete(sessionID);
-          return 'leave';
-        }
-      }
-      return 'retry';
+      return terminal
+        ? this.wakeTerminalContinue(sessionID, native.session, pending, tracked)
+        : 'retry';
     } catch (error) {
-      if (pending?.applied) return 'retry';
-      if (
-        terminal &&
-        (!live() ||
-          nestedField(error, '_tag') === 'Session.SyntheticConflictError') &&
-        this.pendingContinues.get(sessionID)?.terminal === terminal
-      )
-        this.pendingContinues.delete(sessionID);
       log(
         '[foreground-fallback] could not confirm primary failure',
         stringifyError(error),
@@ -1587,7 +1660,8 @@ export class ForegroundFallbackManager {
     this.downProviders.clear();
     this.authGrace.clear();
     this.primaryAttempts.clear();
-    this.pendingContinues.clear();
+    for (const sessionID of this.pendingContinues.keys())
+      this.invalidatePendingContinue(sessionID);
   }
 
   private rememberOutcome(key: string, outcome: ChildOutcome) {
@@ -1613,7 +1687,12 @@ export class ForegroundFallbackManager {
       key,
       probe
         ? this.continueAfterProbeRollback(sessionID, step, probe)
-        : this.handleV2Refusal(sessionID, step, failure),
+        : this.handleV2Refusal(
+            sessionID,
+            step,
+            failure,
+            execution !== undefined && this.trackedRefusalSteps.has(execution),
+          ),
     );
     // The transcript anchor still owns retry dedupe. Only the raw failure
     // that actually claimed it may project this outcome onto an admission.
@@ -1921,6 +2000,7 @@ export class ForegroundFallbackManager {
       lifetime,
       turn: executing ? Symbol() : turn,
     });
+    if (executing) this.invalidatePendingContinue(sessionID);
   }
 
   private isCurrentTurn(sessionID: string, epoch: TurnEpoch): boolean {
@@ -1987,7 +2067,7 @@ export class ForegroundFallbackManager {
     this.authGrace.delete(id);
     this.v2Steps.delete(id);
     this.primaryAttempts.delete(id);
-    this.pendingContinues.delete(id);
+    this.invalidatePendingContinue(id);
     // An in-flight switch releases inProgress in its own finally block.
     this.turnEpoch.delete(id);
     this.externalAdmissions.delete(id);
@@ -2455,7 +2535,7 @@ export class ForegroundFallbackManager {
             )
           ) {
             primary.selectionChanged = true;
-            this.pendingContinues.delete(props.sessionID);
+            this.invalidatePendingContinue(props.sessionID);
           }
         }
         break;
@@ -2494,7 +2574,7 @@ export class ForegroundFallbackManager {
         )
           break;
         this.primaryAttempts.delete(sessionID);
-        this.pendingContinues.delete(sessionID);
+        this.invalidatePendingContinue(sessionID);
         await this.handleV2StepEnded(type, props);
         break;
       }
@@ -2588,7 +2668,7 @@ export class ForegroundFallbackManager {
         this.trackedRefusalSteps.get(rawEvent) !== step.assistantMessageID)
     )
       return;
-    this.pendingContinues.delete(sessionID);
+    this.invalidatePendingContinue(sessionID);
     if (
       step?.refusal &&
       failure.type === 'provider.content-filter' &&
@@ -2668,7 +2748,7 @@ export class ForegroundFallbackManager {
     this.v2Steps.delete(sessionID);
     this.advanceTurn(sessionID, false);
     this.primaryAttempts.delete(sessionID);
-    this.pendingContinues.delete(sessionID);
+    this.invalidatePendingContinue(sessionID);
     if (
       !descent ||
       !attempt ||
@@ -3574,6 +3654,7 @@ export class ForegroundFallbackManager {
     sessionID: string,
     step: V2RefusalStep,
     failure: Failure,
+    tracked: boolean,
   ): Promise<string | undefined> {
     if (!this.isExecutingTurn(sessionID, step.epoch)) return;
     const epoch = this.epochFor(sessionID);
@@ -3596,6 +3677,7 @@ export class ForegroundFallbackManager {
         failure,
         (primary.attempt ?? 0) + 1,
         step.assistantMessageID,
+        tracked,
       );
       if (continuation === 'retry') return primary.model.id;
       if (!this.isCurrentTurn(sessionID, epoch) || continuation === 'leave')

@@ -18,7 +18,12 @@ import * as logger from '../../utils/logger';
 import { createTimerHarness } from '../../utils/test-timers';
 import { buildPluginInput } from '../../v2/client-shim';
 import { mapV2EventToV1 } from '../../v2/event-adapter';
-import { recordInternalAdmission } from '../../v2/internal-admissions';
+import {
+  CONTINUE_WAKE,
+  hasPendingSynthetic,
+  isInternalAdmission,
+  recordInternalAdmission,
+} from '../../v2/internal-admissions';
 import { createV2InterviewBridge, markerText } from '../../v2/interview-bridge';
 import { createSessionPromptBridge } from '../../v2/setup';
 import type { V2Session, V2SessionContextEvent } from '../../v2/types';
@@ -1603,6 +1608,143 @@ describe('ForegroundFallbackManager v2 content-filter refusal', () => {
     ]);
     expect(store.has('content-filter-continue/v1/auto')).toBe(false);
   });
+
+  test.each(['application', 'Stop', 'disposal', 'wrong receipt'] as const)(
+    'bounds an unconfirmed tracked wake and preserves ownership through %s',
+    async (resolution) => {
+      const timers = createTimerHarness();
+      const { manager, durable } = fixture({ timers });
+      const sessionID = `tracked-wake-${resolution}`;
+      const step = failed(sessionID);
+      const { assistantMessageID, error } = step.data;
+      const store = new Map<string, unknown>();
+      const entered = deferred<Parameters<V2Session['synthetic']>[0]>();
+      const receipt = Promise.withResolvers<unknown>();
+      const logSpy = spyOn(logger, 'log').mockImplementation(() => {});
+      manager.useNativeContinuations({
+        storage: {
+          get: async (key: string) => store.get(key),
+          set: async (key: string, value: unknown) =>
+            void store.set(key, value),
+          remove: async (key: string) => void store.delete(key),
+        },
+        session: {
+          get: async () => ({
+            id: sessionID,
+            agent: 'orchestrator',
+            model: durable,
+          }),
+          context: async () => [
+            { type: 'assistant', id: assistantMessageID, error },
+          ],
+          synthetic: async (input: Parameters<V2Session['synthetic']>[0]) => {
+            entered.resolve(input);
+            return receipt.promise;
+          },
+        },
+      } as never);
+      const primary: V2SessionContextEvent = {
+        sessionID,
+        agent: 'orchestrator',
+        model: durable,
+        system: [],
+        tools: {},
+        messages: [],
+      };
+      try {
+        await manager.handleV2PrimaryContext(primary);
+        await manager.handleEvent(started(sessionID));
+        await manager.handleEvent(step);
+        const raw = executionFailed(sessionID, error);
+        manager.expectTrackedExecutionStep(raw, assistantMessageID);
+        await manager.handleEvent(raw);
+        const wake = await entered.promise;
+        const outcome = manager.pendingExecutionOutcome(raw);
+        if (!outcome)
+          throw new Error('Expected the raw execution recovery claim');
+        let result: string | undefined = 'waiting';
+        void outcome.then((model) => {
+          result = model;
+        });
+        expect(hasPendingSynthetic(sessionID)).toBe(true);
+        expect(timers.pending()).toBe(1);
+        const response = {
+          id: 'msg_late_wake_receipt',
+          sessionID,
+          type: 'synthetic',
+          delivery: wake.delivery,
+          payload: wake,
+        };
+        if (resolution === 'disposal') manager.dispose();
+        else if (resolution === 'wrong receipt') {
+          receipt.resolve({
+            ...response,
+            payload: {
+              ...wake,
+              metadata: { ...wake.metadata, [CONTINUE_WAKE]: 'different-step' },
+            },
+          });
+        } else await timers.advance(2_000);
+        await timers.tick();
+        expect(timers.pending()).toBe(0);
+        expect(hasPendingSynthetic(sessionID)).toBe(false);
+        expect(result).toBe(resolution === 'disposal' ? undefined : 'waiting');
+        expect(store.size).toBe(0);
+        if (resolution === 'Stop') {
+          await manager.handleEvent({
+            type: 'session.execution.interrupted',
+            data: { sessionID, reason: 'user' },
+          });
+        }
+        const resumed: V2SessionContextEvent = {
+          ...primary,
+          messages: [
+            {
+              id: 'msg_late_wake_receipt',
+              role: 'user',
+              metadata: {
+                ...wake.metadata,
+                [INTERNAL_INITIATOR_METADATA_KEY]: true,
+              },
+              content: [{ type: 'text', text: wake.text }],
+            },
+          ],
+        };
+        await manager.handleV2PrimaryContext(resumed);
+        const applied =
+          resolution === 'application' || resolution === 'wrong receipt';
+        expect(await outcome).toBe(applied ? 'test/a' : undefined);
+        if (resolution !== 'disposal') {
+          expect(resumed.messages).toEqual(
+            applied
+              ? [
+                  {
+                    role: 'user',
+                    content: [{ type: 'text', text: 'CONTINUE' }],
+                  },
+                ]
+              : [],
+          );
+        }
+        expect(store.size).toBe(applied ? 1 : 0);
+        if (resolution === 'application')
+          receipt.reject(new Error('late rejection'));
+        else receipt.resolve(response);
+        await timers.tick();
+        expect(isInternalAdmission(sessionID, response.id)).toBe(false);
+        expect(
+          logSpy.mock.calls.filter(
+            ([message]) =>
+              message ===
+              '[foreground-fallback] could not confirm content-filter wake',
+          ),
+        ).toHaveLength(resolution === 'disposal' ? 0 : 1);
+      } finally {
+        manager.dispose();
+        logSpy.mockRestore();
+      }
+    },
+  );
 
   test('v2 content-filter projects the fallback variant and continues internally as the same agent', async () => {
     const { manager, switchModel, onChanged, mocks } = fixture();

@@ -1425,6 +1425,7 @@ describe('createV2Setup e2e', () => {
       | 'O1: a later failure with identical text is not recovered'
       | 'O1: repeated no-route with a distinct execution is not recovered'
       | 'O1: an exact earlier step refusal retains admission'
+      | 'O1: applied CONTINUE settles without a synthetic receipt'
       | 'O1: a repeated refusal cannot claim another execution'
       | 'U4: a later subscriber cannot replace the step recovery owner'
       | 'U4: the same refusal text from a different step is not credited'
@@ -1493,9 +1494,12 @@ describe('createV2Setup e2e', () => {
     const unrelatedStep = stepOverlap && scenario.includes('different step');
     const repeatedRefusal =
       scenario === 'O1: a repeated refusal cannot claim another execution';
+    const lostWakeReceipt =
+      scenario === 'O1: applied CONTINUE settles without a synthetic receipt';
     const stepRetry =
       stepOverlap ||
       repeatedRefusal ||
+      lostWakeReceipt ||
       scenario === 'O1: an exact earlier step refusal retains admission';
     const repeatedNoRoute =
       scenario ===
@@ -1518,9 +1522,11 @@ describe('createV2Setup e2e', () => {
             ? unrelatedStep
               ? 114
               : 104
-            : repeatedRefusal
-              ? 124
-              : 44
+            : lostWakeReceipt
+              ? 134
+              : repeatedRefusal
+                ? 124
+                : 44
           : laterRetryFailure
             ? repeatedNoRoute
               ? 54
@@ -1878,6 +1884,7 @@ describe('createV2Setup e2e', () => {
       notices.push(input);
       if (retryRace && input.sessionID === 'ses_activate_child_1') {
         retryEntered.resolve();
+        if (lostWakeReceipt) return new Promise<never>(() => {});
         await releaseRetry.promise;
       }
       return {
@@ -3979,6 +3986,40 @@ describe('createV2Setup e2e', () => {
           expect(
             await Promise.race([depend, tick().then(() => 'waiting')]),
           ).toBe('waiting');
+          if (lostWakeReceipt) {
+            await retryEvent(
+              'session.execution.succeeded',
+              retryFailureSeq - 3,
+            );
+            await retryEvent(
+              'session.execution.succeeded',
+              retryFailureSeq + 2,
+              {},
+              'ses_unrelated_retry',
+            );
+            expect(lease.scheduler.holdsReservation(sessionID)).toBe(true);
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+            expect(
+              await Promise.race([depend, tick().then(() => 'waiting')]),
+            ).toBe('waiting');
+
+            await retryEvent(
+              'session.execution.succeeded',
+              retryFailureSeq + 3,
+            );
+            await tick();
+            expect(lease.scheduler.list(parentID)[0]?.state).toBe('completed');
+            expect(lease.scheduler.holdsReservation(sessionID)).toBe(false);
+            await expect(depend).resolves.toMatchObject({
+              output: { sessionID: 'ses_activate_child_2' },
+            });
+            expect(called.map(({ id }) => id)).toEqual([
+              'call_first',
+              'call_recovered_dependent',
+            ]);
+            expect(rawFailures).toBe(1);
+            return;
+          }
           if (earlyRetryTerminal) {
             if (laterRetryFailure) {
               await retryEvent(
@@ -4001,11 +4042,19 @@ describe('createV2Setup e2e', () => {
               );
             }
             expect(status()).toBeUndefined();
-            expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
-            expect(lease.scheduler.snapshot().active).toBe(1);
-            expect(
-              await Promise.race([depend, tick().then(() => 'waiting')]),
-            ).toBe('waiting');
+            if (repeatedRefusal) {
+              // The matching request applied CONTINUE, so the next failure
+              // settles without waiting for the original wake receipt.
+              await expect(depend).rejects.toThrow(/prerequisite failed/i);
+              expect(lease.scheduler.list(parentID)[0]?.state).toBe('error');
+              expect(lease.scheduler.holdsReservation(sessionID)).toBe(false);
+            } else {
+              expect(lease.scheduler.list(parentID)[0]?.state).toBe('running');
+              expect(lease.scheduler.snapshot().active).toBe(1);
+              expect(
+                await Promise.race([depend, tick().then(() => 'waiting')]),
+              ).toBe('waiting');
+            }
           }
           if (retryRace) {
             releaseRetry.resolve();
@@ -4960,6 +5009,7 @@ describe('createV2Setup e2e', () => {
     'O1: a later failure with identical text is not recovered',
     'O1: repeated no-route with a distinct execution is not recovered',
     'O1: an exact earlier step refusal retains admission',
+    'O1: applied CONTINUE settles without a synthetic receipt',
     'O1: a repeated refusal cannot claim another execution',
     'U4: a later subscriber cannot replace the step recovery owner',
     'U4: the same refusal text from a different step is not credited',
